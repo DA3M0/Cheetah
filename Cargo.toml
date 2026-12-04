@@ -1,6 +1,6 @@
 [package]
 name = "cheetah"
-version = "1.3.3"
+version = "1.3.4"
 edition = "2024"
 description = "Local model chat and OpenAI-compatible inference powered by Safetensors."
 license = "Apache-2.0"
@@ -34,6 +34,12 @@ cc = "1.2"
 [features]
 default = []
 vulkan = []
+# Compile-time CPU feature gates: the whole crate compiles with the target
+# features enabled (compiler auto-vectorization + the runtime detection
+# short-circuits to true). OPT-IN — the resulting binary requires a CPU with
+# the feature (illegal instruction otherwise). `avx512-vnni` implies `avx2`.
+avx2 = []
+avx512-vnni = ["avx2"]
 
 [profile.dev]
 debug = "line-tables-only"

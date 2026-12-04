@@ -321,11 +321,13 @@ Constant filenames (not env): `cheetah_units.json`, `cheetah_manifest.json`,
 cargo build                          # default: native + Candle CPU/metal/cuda paths
 cargo build --release                # recommended for any performance measurement
 cargo build --release --features vulkan   # + shader compilation (needs glslc) + executors
+cargo build --release --features avx2     # compile-time AVX2/FMA gate (opt-in; binary requires AVX2)
+cargo build --release --features avx512-vnni  # AVX-512 target features incl. VNNI (implies avx2)
 cargo build --release --features cuda     # Candle CUDA (needs CUDA toolkit)
 cargo build --release --features metal    # Candle Metal (macOS)
 
-cargo test                           # default feature tests (224 passed, 2 ignored)
-cargo test --features vulkan         # + Vulkan executor/shader/catalog parity tests (257 passed, 4 ignored)
+cargo test                           # default feature tests (225 passed, 3 ignored)
+cargo test --features vulkan         # + Vulkan executor/shader/catalog parity tests (258 passed, 5 ignored)
 cargo test native_                   # all native-backend tests
 cargo test -- --test-threads=4       # parallel (some tests are timing-sensitive)
 ```

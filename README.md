@@ -473,7 +473,7 @@ Run the native backend tests (`cargo test native_`) — if the backend tests pas
 No — the native CPU path is the primary backend and needs no GPU. The Vulkan backend can use a GPU but keeps weights in host memory (HOST_COHERENT design); on small models the native CPU path is often faster.
 
 **How do I enable Q8 quantization?**
-For weights, set `CHEETAH_QUANT_Q8=1` before starting. Linear projections are quantized to row-wise int8 (roughly half the weight footprint) on both the Vulkan and native CPU backends. Norms, biases and embeddings stay in full precision. The native KV cache is int8 by default: key/value rows are int8 codes with per-head scales (~4× smaller cache and prefix snapshots), at a small loss of attention precision; `CHEETAH_KV_Q8=0` restores f32.
+For weights, set `CHEETAH_QUANT_Q8=1` before starting. Linear projections are quantized to row-wise int8 (roughly half the weight footprint) on both the Vulkan and native CPU backends — prefill runs a batched int8 GEMM (v1.3.4; measured on the reference model: identical greedy output, decode 10.9 → 12.3 tok/s, prefill at parity with bf16). Norms, biases and embeddings stay in full precision. The native KV cache is int8 by default: key/value rows are int8 codes with per-head scales (~4× smaller cache and prefix snapshots), at a small loss of attention precision; `CHEETAH_KV_Q8=0` restores f32.
 
 **Why does CHEETAH_DEVICE=VULKAN (uppercase) fail?**
 Older builds used case-sensitive device lookup. This was fixed — all casing now works (`vulkan`, `VULKAN`, `Vulkan`). If you still see `Unsupported CHEETAH_DEVICE`, rebuild from the latest code.

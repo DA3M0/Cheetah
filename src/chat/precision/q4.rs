@@ -359,6 +359,7 @@ const fn precision_backends() -> &'static [(&'static str, PrecisionBackend)] {
                 PrecisionBackend::Native(super::NativeOps {
                     quantize: Some(quantize),
                     gemv: gemv,
+                gemm: None,
                 }),
             ),
             (
@@ -381,6 +382,7 @@ const fn precision_backends() -> &'static [(&'static str, PrecisionBackend)] {
             PrecisionBackend::Native(super::NativeOps {
                 quantize: Some(quantize),
                 gemv: gemv,
+                gemm: None,
             }),
         )]
     }

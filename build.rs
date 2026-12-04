@@ -87,6 +87,19 @@ fn main() {
         .extra_warnings(true)
         .compile("cheetah_init");
 
+    // Compile-time CPU feature gates (v1.3.4): `avx2` / `avx512-vnni` enable
+    // the target features crate-wide — the kernels' runtime detection
+    // short-circuits (see `ops::has_avx2`) and LLVM can auto-vectorize the
+    // scalar loops. Opt-in: the binary then requires the feature at runtime.
+    if env::var_os("CARGO_FEATURE_AVX2").is_some() {
+        println!("cargo:rustc-flag=-C");
+        println!("cargo:rustc-flag=target-feature=+avx2,+fma");
+    }
+    if env::var_os("CARGO_FEATURE_AVX512_VNNI").is_some() {
+        println!("cargo:rustc-flag=-C");
+        println!("cargo:rustc-flag=target-feature=+avx512f,+avx512bw,+avx512vl,+avx512dq,+avx512vnni,+avx512bf16");
+    }
+
     let registration_sources =
         discover_registrations(Path::new(MODEL_REGISTRY.source), "model registration");
     generate_registry(&registration_sources, &MODEL_REGISTRY);

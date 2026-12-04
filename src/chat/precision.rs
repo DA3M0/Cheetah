@@ -172,6 +172,11 @@ pub(crate) struct NativeOps {
     /// use the fused bf16 kernel, f16 rows decode half per row, quantized
     /// rows unpack codes × scale).
     pub(crate) gemv: fn(weight: &[u8], rows: usize, cols: usize, x: &[f32], y: &mut [f32]),
+    /// Multi-token `y = W·X^T` over this format's raw weight bytes (the
+    /// prefill batched path); `None` falls back to the per-token gemv loop.
+    /// Wired by the quantized formats (bf16 uses its own blocked kernel in
+    /// `native/ops::gemm`).
+    pub(crate) gemm: Option<fn(&[u8], rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32])>,
 }
 
 /// One inference backend implementation for a weight precision. The enum

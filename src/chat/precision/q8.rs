@@ -198,6 +198,11 @@ pub(crate) fn gemv(weight: &[u8], rows: usize, cols: usize, x: &[f32], y: &mut [
     crate::chat::native::kernels::gemv_q8(weight, rows, cols, x, y);
 }
 
+/// Multi-token batched matmul over the quantized buffer (the prefill path).
+pub(crate) fn gemm(weight: &[u8], rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32]) {
+    crate::chat::native::kernels::gemm_q8(weight, rows, cols, x, n, y);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,6 +304,7 @@ const fn precision_backends() -> &'static [(&'static str, PrecisionBackend)] {
                 PrecisionBackend::Native(super::NativeOps {
                     quantize: Some(quantize),
                     gemv: gemv,
+                gemm: Some(gemm),
                 }),
             ),
             (
@@ -321,6 +327,7 @@ const fn precision_backends() -> &'static [(&'static str, PrecisionBackend)] {
             PrecisionBackend::Native(super::NativeOps {
                 quantize: Some(quantize),
                 gemv: gemv,
+                gemm: Some(gemm),
             }),
         )]
     }

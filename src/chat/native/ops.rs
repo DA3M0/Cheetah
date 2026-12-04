@@ -155,10 +155,16 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 /// intrinsics path (unpack-widen + FMA); otherwise the portable fused loop.
 #[inline]
 fn dot_row_bf16_fused(row: &[u8], x: &[f32]) -> f32 {
+    #[cfg(all(target_arch = "x86_64", feature = "avx512-vnni"))]
+    {
+        if has_avx512_vnni() {
+            // SAFETY: the crate-wide target features cover AVX-512F/BW/DQ.
+            unsafe { return dot_row_bf16_avx512(row, x) }
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-        {
+        if has_avx2() {
             // SAFETY: guarded by the runtime feature detection above; the
             // intrinsics read exactly row/len bytes and x/len floats.
             unsafe { return dot_row_bf16_avx2(row, x) }
@@ -234,6 +240,35 @@ unsafe fn dot_row_bf16_avx2(row: &[u8], x: &[f32]) -> f32 {
             tail_total += widen_bf16(byte_pair[0], byte_pair[1]) * x[x_index];
         }
         total + tail_total
+    }
+}
+
+/// Runtime AVX2+FMA availability. Under the `avx2` compile feature this is
+/// statically true (the build emitted the target features; running the binary
+/// on a CPU without them is the user's opt-in responsibility), otherwise the
+/// standard runtime detection applies.
+fn has_avx2() -> bool {
+    #[cfg(feature = "avx2")]
+    {
+        true
+    }
+    #[cfg(not(feature = "avx2"))]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+}
+
+/// Runtime AVX-512 availability under the `avx512-vnni` compile feature
+/// (implies `avx2`).
+#[cfg(feature = "avx512-vnni")]
+fn has_avx512_vnni() -> bool {
+    #[cfg(feature = "avx512-vnni")]
+    {
+        true
+    }
+    #[cfg(not(feature = "avx512-vnni"))]
+    {
+        false
     }
 }
 
@@ -350,6 +385,7 @@ pub fn gemm(
         }
         return;
     }
+
     // Transposed scratch `y_t[row][token]`: each row-block owns one
     // contiguous slice, so the parallel chunks write disjoint memory while
     // sharing the read-only x.
@@ -406,6 +442,191 @@ fn gemm_row_block(
     }
 }
 
+/// One Q8 row-block against all `n` tokens: per token group of ≤4, each
+/// weight row's int8 codes are read once and dotted against the group's
+/// inputs. `weight` carries the `rows`-entry f32 scale head followed by
+/// row-major int8 codes padded to four bytes.
+/// Multi-token Q8 matmul `y = W·x^T` over the registered quantized buffer
+/// (scale head + row-major int8 codes): the blocked multi-token structure —
+/// each weight row's codes are read once per token group instead of once per
+/// token, fixing the Q8 prefill regression where the per-token gemv loop
+/// re-read every weight row `n` times.
+pub fn gemm_q8(weight: &[u8], rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32]) {
+    assert_eq!(x.len(), n * cols, "gemm_q8 input width mismatch");
+    assert_eq!(y.len(), n * rows, "gemm_q8 output width mismatch");
+    let mut y_t = vec![0f32; rows * n];
+    let block_rows = GEMM_BLOCK_ROWS.min(rows);
+    if rows <= block_rows {
+        gemm_row_block_q8(weight, rows, cols, x, n, 0, rows, &mut y_t);
+    } else {
+        y_t.par_chunks_mut(block_rows * n)
+            .enumerate()
+            .for_each(|(chunk, out)| {
+                let row_start = chunk * block_rows;
+                let rows_in_block = out.len() / n;
+                gemm_row_block_q8(weight, rows, cols, x, n, row_start, rows_in_block, out);
+            });
+    }
+    for index in 0..n {
+        for row in 0..rows {
+            y[index * rows + row] = y_t[row * n + index];
+        }
+    }
+}
+
+fn gemm_row_block_q8(
+    weight: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    n: usize,
+    row_start: usize,
+    block_rows: usize,
+    out: &mut [f32],
+) {
+    let row_bytes = (cols + 3) / 4 * 4;
+    let head_bytes = rows * 4;
+    for token_start in (0..n).step_by(GEMM_TOKEN_GROUP) {
+        let token_count = GEMM_TOKEN_GROUP.min(n - token_start);
+        for index_in_block in 0..block_rows {
+            let row = row_start + index_in_block;
+            let scale = f32::from_le_bytes([
+                weight[row * 4],
+                weight[row * 4 + 1],
+                weight[row * 4 + 2],
+                weight[row * 4 + 3],
+            ]);
+            let codes = unsafe {
+                std::slice::from_raw_parts(
+                    weight[head_bytes + row * row_bytes..]
+                        .as_ptr()
+                        .cast::<i8>(),
+                    cols,
+                )
+            };
+            let out_row = &mut out[index_in_block * n..(index_in_block + 1) * n];
+            let values = dot_row_i8_multi(codes, x, token_start, token_count);
+            for (slot, value) in out_row[token_start..token_start + token_count]
+                .iter_mut()
+                .zip(values)
+            {
+                *slot = scale * value;
+            }
+        }
+    }
+}
+
+/// Dots one int8 weight row against `token_count` (≤ 4) consecutive input
+/// rows at once — the Q8 analogue of [`dot_row_bf16_multi_fused`]: the code
+/// bytes are read once per row and their widening is amortized across the
+/// token group. Falls back to per-token [`dot_i8_f32`] without AVX2.
+fn dot_row_i8_multi(codes: &[i8], x: &[f32], token_start: usize, token_count: usize) -> [f32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2()
+        {
+            // SAFETY: guarded by the runtime feature detection above.
+            unsafe {
+                return dot_row_i8_avx2_multi(codes, x, token_start, token_count);
+            }
+        }
+    }
+    let mut totals = [0f32; 4];
+    for (index, slot) in totals.iter_mut().enumerate().take(token_count) {
+        let token = token_start + index;
+        *slot = dot_i8_f32(codes, &x[token * codes.len()..(token + 1) * codes.len()]);
+    }
+    totals
+}
+
+/// Multi-token int8 row dot over AVX2+FMA: one weight row against
+/// `token_count` (≤ 4) input rows, four explicitly unrolled accumulator
+/// pairs (a runtime-indexed accumulator array spills to the stack on LLVM).
+///
+/// # Safety
+/// Callers must guarantee AVX2 + FMA support (runtime detection).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_row_i8_avx2_multi(
+    codes: &[i8],
+    x: &[f32],
+    token_start: usize,
+    token_count: usize,
+) -> [f32; 4] {
+    unsafe {
+        use std::arch::x86_64::*;
+
+        let (full, _tail) = codes.as_chunks::<32>();
+        let (mut a00, mut a01, mut a10, mut a11, mut a20, mut a21, mut a30, mut a31) = (
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+        );
+        let base0 = x.as_ptr().add(token_start * codes.len());
+        let base1 = if token_count > 1 {
+            x.as_ptr().add((token_start + 1) * codes.len())
+        } else {
+            base0
+        };
+        let base2 = if token_count > 2 {
+            x.as_ptr().add((token_start + 2) * codes.len())
+        } else {
+            base0
+        };
+        let base3 = if token_count > 3 {
+            x.as_ptr().add((token_start + 3) * codes.len())
+        } else {
+            base0
+        };
+        for chunk in full.iter() {
+            // Eight int8 codes widen to one ymm of f32 lanes; the same
+            // widened weights feed all four token accumulators.
+            let raw = _mm_loadl_epi64(chunk.as_ptr() as *const __m128i);
+            let floats = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(raw));
+            for (lane, base) in [base0, base1, base2, base3].into_iter().enumerate() {
+                let product = _mm256_mul_ps(floats, _mm256_loadu_ps(base));
+                match lane {
+                    0 => a00 = _mm256_add_ps(a00, product),
+                    1 => a01 = _mm256_add_ps(a01, product),
+                    2 => a10 = _mm256_add_ps(a10, product),
+                    _ => a11 = _mm256_add_ps(a11, product),
+                }
+            }
+            let raw = _mm_loadl_epi64(chunk.as_ptr().add(8) as *const __m128i);
+            let floats = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(raw));
+            for (lane, base) in [base0, base1, base2, base3].into_iter().enumerate() {
+                let product = _mm256_mul_ps(floats, _mm256_loadu_ps(base.add(8)));
+                match lane {
+                    0 => a20 = _mm256_add_ps(a20, product),
+                    1 => a21 = _mm256_add_ps(a21, product),
+                    2 => a30 = _mm256_add_ps(a30, product),
+                    _ => a31 = _mm256_add_ps(a31, product),
+                }
+            }
+        }
+        let mut totals = [
+            horizontal_sum(a00) + horizontal_sum(a01),
+            horizontal_sum(a10) + horizontal_sum(a11),
+            horizontal_sum(a20) + horizontal_sum(a21),
+            horizontal_sum(a30) + horizontal_sum(a31),
+        ];
+        let tail_codes = &codes[full.len() * 32..];
+        for (index, slot) in totals.iter_mut().enumerate().take(token_count) {
+            let token = token_start + index;
+            for (code_index, code) in tail_codes.iter().enumerate() {
+                *slot += *code as f32
+                    * x[token * codes.len() + full.len() * 32 + code_index];
+            }
+        }
+        totals
+    }
+}
+
 /// Dots one bf16 weight row against `token_count` consecutive input rows at
 /// once, writing the `token_count` results into `out`. The weight bytes and
 /// their bf16→f32 widening are amortized across the token group; each x row
@@ -422,7 +643,7 @@ fn dot_row_bf16_multi_fused(
 ) {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        if has_avx2()
         {
             // SAFETY: guarded by the runtime feature detection above.
             unsafe {
@@ -539,9 +760,16 @@ unsafe fn dot_row_bf16_avx2_multi(
 unsafe fn horizontal_sum(value: std::arch::x86_64::__m256) -> f32 {
     use std::arch::x86_64::*;
     unsafe {
-        let mut storage = std::mem::MaybeUninit::<[f32; 8]>::uninit();
-        _mm256_storeu_ps(storage.as_mut_ptr() as *mut f32, value);
-        storage.assume_init().iter().sum()
+        // SIMD tree reduction (~4 µops) — the Q8 attention score loop calls
+        // this once per 64-element dot, where the old store-and-scalar-sum
+        // (~10 µops × 4 calls per dot) rivaled the dot itself.
+        let hi = _mm256_extractf128_ps(value, 1);
+        let lo = _mm256_castps256_ps128(value);
+        let sum128 = _mm_add_ps(lo, hi);
+        let shuf = _mm_movehdup_ps(sum128);
+        let sums = _mm_add_ps(sum128, shuf);
+        let shuf2 = _mm_movehl_ps(shuf, sums);
+        _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
     }
 }
 
@@ -569,10 +797,16 @@ const PREFILL_CHUNK_ROWS: usize = 256;
 #[inline]
 fn dot_i8_f32(codes: &[i8], x: &[f32]) -> f32 {
     debug_assert_eq!(codes.len(), x.len());
+    #[cfg(all(target_arch = "x86_64", feature = "avx512-vnni"))]
+    {
+        if has_avx512_vnni() {
+            // SAFETY: the crate-wide target features cover AVX-512F/BW/DQ.
+            unsafe { return dot_i8_f32_avx512(codes, x) }
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-        {
+        if has_avx2() {
             // SAFETY: guarded by the runtime feature detection above; the
             // slices have equal length, so every load stays in bounds.
             unsafe { return dot_i8_f32_avx2(codes, x) }
@@ -597,21 +831,163 @@ unsafe fn dot_i8_f32_avx2(codes: &[i8], x: &[f32]) -> f32 {
     unsafe {
         use std::arch::x86_64::*;
 
-        let mut acc = _mm256_setzero_ps();
+        // Four independent accumulator chains: the FMA latency (4-5 cycles on
+        // Haswell) would otherwise bound the single-chain loop to one FMA in
+        // flight — 4 chains keep both FMA ports fed and the int8 widening
+        // (port 5) interleaved off the critical path.
+        let (mut acc0, mut acc1, mut acc2, mut acc3) = (
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+        );
         let mut index = 0usize;
+        while index + 32 <= codes.len() {
+            for lane in 0..4 {
+                let base = index + lane * 8;
+                let raw = _mm_loadl_epi64(codes.as_ptr().add(base) as *const __m128i);
+                let floats = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(raw));
+                let x_vec = _mm256_loadu_ps(x.as_ptr().add(base));
+                match lane {
+                    0 => acc0 = _mm256_fmadd_ps(floats, x_vec, acc0),
+                    1 => acc1 = _mm256_fmadd_ps(floats, x_vec, acc1),
+                    2 => acc2 = _mm256_fmadd_ps(floats, x_vec, acc2),
+                    _ => acc3 = _mm256_fmadd_ps(floats, x_vec, acc3),
+                }
+            }
+            index += 32;
+        }
         while index + 8 <= codes.len() {
             let raw = _mm_loadl_epi64(codes.as_ptr().add(index) as *const __m128i);
-            let widened = _mm256_cvtepi8_epi32(raw);
-            let floats = _mm256_cvtepi32_ps(widened);
-            acc = _mm256_fmadd_ps(floats, _mm256_loadu_ps(x.as_ptr().add(index)), acc);
+            let floats = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(raw));
+            acc0 = _mm256_fmadd_ps(floats, _mm256_loadu_ps(x.as_ptr().add(index)), acc0);
             index += 8;
         }
-        let mut sum = horizontal_sum(acc);
+        let mut sum = horizontal_sum(acc0)
+            + horizontal_sum(acc1)
+            + horizontal_sum(acc2)
+            + horizontal_sum(acc3);
         while index < codes.len() {
             sum += codes[index] as f32 * x[index];
             index += 1;
         }
         sum
+    }
+}
+
+/// 512-bit bf16 row dot (the `avx512-vnni` compile feature): 32 bf16 per
+/// 64-byte chunk widen through the same bf16<<16 trick into 4×16-lane FMA
+/// chains — double the per-iteration width of the AVX2 kernel.
+///
+/// # Safety
+/// The crate must be compiled with the AVX-512 target features (the
+/// `avx512-vnni` feature).
+#[cfg(all(target_arch = "x86_64", feature = "avx512-vnni"))]
+unsafe fn dot_row_bf16_avx512(row: &[u8], x: &[f32]) -> f32 {
+    unsafe {
+    use std::arch::x86_64::*;
+
+    let (full, _tail) = row.as_chunks::<64>(); // 64 bytes = 32 bf16
+    let (mut a0, mut a1, mut a2, mut a3) = (
+        _mm512_setzero_ps(),
+        _mm512_setzero_ps(),
+        _mm512_setzero_ps(),
+        _mm512_setzero_ps(),
+    );
+    for (index, chunk) in full.iter().enumerate() {
+        let w = _mm512_loadu_si512(chunk.as_ptr() as *const _);
+        let lo = _mm512_castsi512_si256(w);
+        let hi = _mm512_extracti64x4_epi64::<1>(w);
+        let base = index * 32;
+        // Widen each 256-bit half straight into 512-bit f32 lanes, then FMA
+        // against two 512-bit x loads per half.
+        let f_lo = _mm512_castsi512_ps(_mm512_slli_epi32(
+            _mm512_cvtepu16_epi32(lo),
+            16,
+        ));
+        let f_hi = _mm512_castsi512_ps(_mm512_slli_epi32(
+            _mm512_cvtepu16_epi32(hi),
+            16,
+        ));
+        a0 = _mm512_fmadd_ps(
+            f_lo,
+            _mm512_loadu_ps(x.as_ptr().add(base)),
+            a0,
+        );
+        a1 = _mm512_fmadd_ps(
+            f_lo,
+            _mm512_loadu_ps(x.as_ptr().add(base + 16)),
+            a1,
+        );
+        a2 = _mm512_fmadd_ps(
+            f_hi,
+            _mm512_loadu_ps(x.as_ptr().add(base + 8)),
+            a2,
+        );
+        a3 = _mm512_fmadd_ps(
+            f_hi,
+            _mm512_loadu_ps(x.as_ptr().add(base + 24)),
+            a3,
+        );
+    }
+    let mut total = _mm512_reduce_add_ps(a0)
+        + _mm512_reduce_add_ps(a1)
+        + _mm512_reduce_add_ps(a2)
+        + _mm512_reduce_add_ps(a3);
+    let tail_bytes = &row[full.len() * 64..];
+    let mut index = full.len() * 32;
+    for pair in tail_bytes.chunks(2) {
+        if pair.len() == 2 {
+            total += widen_bf16(pair[0], pair[1]) * x[index];
+        }
+        index += 1;
+    }
+    total
+    }
+}
+
+/// 512-bit int8 row dot (the `avx512-vnni` compile feature): 32 codes per
+/// iteration, four 16-lane widen chains. When the pair `vpdpbusd`
+/// (AVX-512-VNNI) applies — both operands int8, i.e. once activation
+/// quantization lands — this kernel is where the instruction slots in.
+///
+/// # Safety
+/// The crate must be compiled with the AVX-512 target features (the
+/// `avx512-vnni` feature).
+#[cfg(all(target_arch = "x86_64", feature = "avx512-vnni"))]
+unsafe fn dot_i8_f32_avx512(codes: &[i8], x: &[f32]) -> f32 {
+    unsafe {
+    use std::arch::x86_64::*;
+
+    let (full, tail) = codes.as_chunks::<64>();
+    let (mut a0, mut a1, mut a2, mut a3) = (
+        _mm512_setzero_ps(),
+        _mm512_setzero_ps(),
+        _mm512_setzero_ps(),
+        _mm512_setzero_ps(),
+    );
+    for (index, chunk) in full.iter().enumerate() {
+        for quarter in 0..4 {
+            let base = index * 64 + quarter * 16;
+            let raw = _mm_loadu_si128(chunk[quarter * 16..].as_ptr() as *const __m128i);
+            let floats = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(raw));
+            let x_vec = _mm512_loadu_ps(x.as_ptr().add(base));
+            match quarter {
+                0 => a0 = _mm512_fmadd_ps(floats, x_vec, a0),
+                1 => a1 = _mm512_fmadd_ps(floats, x_vec, a1),
+                2 => a2 = _mm512_fmadd_ps(floats, x_vec, a2),
+                _ => a3 = _mm512_fmadd_ps(floats, x_vec, a3),
+            }
+        }
+    }
+    let mut sum = _mm512_reduce_add_ps(a0)
+        + _mm512_reduce_add_ps(a1)
+        + _mm512_reduce_add_ps(a2)
+        + _mm512_reduce_add_ps(a3);
+    for (index, code) in tail.iter().enumerate() {
+        sum += *code as f32 * x[full.len() * 64 + index];
+    }
+    sum
     }
 }
 
@@ -622,7 +998,7 @@ fn accumulate_i8_f32(codes: &[i8], weight: f32, out: &mut [f32]) {
     debug_assert_eq!(codes.len(), out.len());
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        if has_avx2()
         {
             // SAFETY: guarded by the runtime feature detection above; the
             // slices have equal length, so every load/store stays in bounds.
@@ -668,7 +1044,7 @@ unsafe fn accumulate_i8_f32_avx2(codes: &[i8], weight: f32, out: &mut [f32]) {
 fn dot_q4_codes(row: &[u8], cols: usize, x: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        if has_avx2()
         {
             // SAFETY: guarded by the runtime feature detection above; the
             // packed row carries at least ceil(cols/2) bytes.
@@ -1583,6 +1959,9 @@ pub(crate) struct QuantState {
     /// source unit through the registered operator and drops its source
     /// pages; later steps compute from the quantized buffer.
     pub(crate) buffers: HashMap<String, Arc<dyn PrecisionBuffer>>,
+    /// The registered format's batched multi-token matmul (`None` for the
+    /// formats that ride their own blocked kernels or have no batched path).
+    pub(crate) gemm: Option<fn(&[u8], rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32])>,
 }
 
 /// Stage-wise debug capture of layer 0's attention at the last input
@@ -2162,11 +2541,21 @@ impl OpsToolbox {
         let n = x.len() / cols;
         // Fast path: this unit has already been quantized at least once.
         if let Some(buffer) = self.quant.buffers.get(unit) {
+            let bytes = buffer.buffer();
+            // Prefill (n > 1) routes through the registered batched matmul
+            // when the format wires one — the per-token gemv loop re-reads
+            // every weight row once per token, which was the Q8 prefill
+            // regression.
+            if n > 1
+                && let Some(gemm) = self.quant.gemm
+            {
+                (gemm)(bytes, buffer.rows(), buffer.cols(), x, n, y);
+                return Ok(());
+            }
             let gemv = self
                 .quant
                 .gemv
                 .expect("quantized unit present without a registered gemv operator");
-            let bytes = buffer.buffer();
             for index in 0..n {
                 (gemv)(
                     bytes,
@@ -2793,8 +3182,41 @@ impl QuantState {
         Self {
             quantize: ops.and_then(|ops| ops.quantize),
             gemv: ops.map(|ops| ops.gemv),
+            gemm: ops.and_then(|ops| ops.gemm),
             buffers: HashMap::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod bench_q8 {
+    use super::gemv_q8;
+
+    /// Latency/throughput check for the Q8 matvec (v1.3.4 kernel work).
+    #[test]
+    #[ignore]
+    fn bench_q8_gemv() {
+        let rows = 4864usize;
+        let cols = 896usize;
+        let row_bytes = (cols + 3) / 4 * 4;
+        let mut weight = vec![0u8; rows * 4 + rows * row_bytes];
+        let mut state = 0x12345678u32;
+        for byte in weight.iter_mut().skip(rows * 4) {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *byte = (state >> 24) as u8;
+        }
+        let x: Vec<f32> = (0..cols).map(|i| ((i % 31) as f32 - 15.0) / 32.0).collect();
+        let mut y = vec![0f32; rows];
+        let rounds = 200;
+        let started = std::time::Instant::now();
+        for _ in 0..rounds {
+            gemv_q8(&weight, rows, cols, &x, &mut y);
+        }
+        let per_call = started.elapsed().as_secs_f64() / rounds as f64;
+        println!(
+            "q8 gemv {rows}x{cols}: {per_call:.6}s per call = {:.2} GMACs/s",
+            (rows * cols) as f64 / per_call / 1e9
+        );
     }
 }
 
