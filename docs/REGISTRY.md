@@ -112,6 +112,25 @@ pub(crate) const REGISTRATION: ModelRegistration = ModelRegistration {
   `moe_layout`, and the dense `features: DenseFeatures`). Every registration
   that claims the native backend must carry a family (asserted by a test).
 
+### Generation variants within a family
+
+A model generation does not automatically need a separate registration file
+or registry entry. Keep generations together when they share the family's
+forward structure and backend capability; resolve checkpoint-specific
+differences from explicit config fields and the family profile table. For
+example, the Llama registration uses `(hidden_size, vocab_size)` profiles to
+distinguish Llama 2 7B from Llama 3/3.1 8B, while its tokenizer metadata selects
+the Llama 3 header renderer when those special tokens are present. The Phi
+registration shares one forward assembly and uses profiles for Phi-1.5/Phi-2;
+the config's `partial_rotary_factor` overrides the Phi family's default.
+
+Add a distinct registration only when the model declares an unambiguous
+architecture identifier and needs different registration-level behavior
+(such as a different template, backend loader, or family forward structure).
+Do not duplicate a generic architecture alias across entries: architecture
+names must remain unique. `build.rs` currently expects one `REGISTRATION` per
+file, so separate entries currently use separate files.
+
 The runtime half of the file implements `ModelForward` (+ `AntTierControl`
 where the backend owns real pages): the native struct (e.g. `LlamaNative`)
 composes the `OpsToolbox` ops in the family's order — see

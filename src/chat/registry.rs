@@ -606,6 +606,27 @@ mod tests {
     }
 
     #[test]
+    fn supported_generation_profiles_share_their_family_registration() {
+        let llama = registration_for_architecture("llama").unwrap();
+        assert!(std::ptr::eq(
+            llama,
+            registration_for_architecture("LlamaForCausalLM").unwrap()
+        ));
+        let llama_family = llama.family.unwrap();
+        assert_eq!(llama_family.profile_for(4096, 32_000), Some((32, 32, 128))); // Llama 2 7B
+        assert_eq!(llama_family.profile_for(4096, 128_256), Some((32, 8, 128))); // Llama 3 / 3.1 8B
+
+        let phi = registration_for_architecture("phi").unwrap();
+        assert!(std::ptr::eq(
+            phi,
+            registration_for_architecture("PhiForCausalLM").unwrap()
+        ));
+        let phi_family = phi.family.unwrap();
+        assert_eq!(phi_family.profile_for(2048, 50_257), Some((32, 32, 64))); // Phi-1.5
+        assert_eq!(phi_family.profile_for(2560, 51_200), Some((32, 32, 80))); // Phi-2
+    }
+
+    #[test]
     fn native_backend_serves_llama_and_qwen_families() {
         assert!(backend_loader_for_architecture("llama", "native").is_some());
         assert!(backend_loader_for_architecture("Qwen2ForCausalLM", "native").is_some());
