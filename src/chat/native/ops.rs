@@ -267,6 +267,18 @@ fn has_avx512() -> bool {
     true
 }
 
+#[doc(hidden)]
+#[cfg(all(test, target_arch = "x86_64", feature = "avx512"))]
+pub unsafe fn test_dot_row_bf16_avx512(row: &[u8], x: &[f32]) -> f32 {
+    unsafe { dot_row_bf16_avx512(row, x) }
+}
+
+#[doc(hidden)]
+#[cfg(all(test, target_arch = "x86_64", feature = "avx512"))]
+pub unsafe fn test_dot_i8_avx512(codes: &[i8], x: &[f32]) -> f32 {
+    unsafe { dot_i8_f32_avx512(codes, x) }
+}
+
 /// Row-parallel matrix-vector `y = W · x` over stored-precision weight bytes.
 ///
 /// BF16 rows take the fused widening kernel (AVX2+FMA when the CPU supports
@@ -870,32 +882,32 @@ unsafe fn dot_i8_f32_avx2(codes: &[i8], x: &[f32]) -> f32 {
     }
 }
 
-/// 512-bit bf16 row dot (the `avx512-vnni` compile feature): 32 bf16 per
-/// 64-byte chunk widen through the same bf16<<16 trick into 4×16-lane FMA
-/// chains — double the per-iteration width of the AVX2 kernel.
+/// 512-bit bf16 row dot (the `avx512` compile feature): 32 bf16 per
+/// 64-byte chunk, each 256-bit half widened into a 512-bit f32 vector and
+/// FMA'd against its own aligned 16-element x window (two 512-bit FMAs per
+/// chunk). Correctness is covered by the `avx512_kernels` self-gating tests,
+/// which execute only on AVX-512 hardware — this backend has NOT been
+/// validated on real AVX-512 hardware (no such machine in the development
+/// fleet); one pairing bug was caught by inspection during bring-up.
 ///
 /// # Safety
 /// The crate must be compiled with the AVX-512 target features (the
-/// `avx512-vnni` feature).
+/// `avx512` feature).
 #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 unsafe fn dot_row_bf16_avx512(row: &[u8], x: &[f32]) -> f32 {
     unsafe {
     use std::arch::x86_64::*;
 
     let (full, _tail) = row.as_chunks::<64>(); // 64 bytes = 32 bf16
-    let (mut a0, mut a1, mut a2, mut a3) = (
-        _mm512_setzero_ps(),
-        _mm512_setzero_ps(),
-        _mm512_setzero_ps(),
-        _mm512_setzero_ps(),
-    );
+    let (mut a0, mut a1) = (_mm512_setzero_ps(), _mm512_setzero_ps());
     for (index, chunk) in full.iter().enumerate() {
         let w = _mm512_loadu_si512(chunk.as_ptr() as *const _);
         let lo = _mm512_castsi512_si256(w);
         let hi = _mm512_extracti64x4_epi64::<1>(w);
         let base = index * 32;
-        // Widen each 256-bit half straight into 512-bit f32 lanes, then FMA
-        // against two 512-bit x loads per half.
+        // Widen each 256-bit half into a 512-bit f32 vector, then FMA it
+        // against ITS OWN aligned 16-element x window — lo pairs with
+        // x[base..base+16], hi with x[base+16..base+32].
         let f_lo = _mm512_castsi512_ps(_mm512_slli_epi32(
             _mm512_cvtepu16_epi32(lo),
             16,
@@ -910,25 +922,12 @@ unsafe fn dot_row_bf16_avx512(row: &[u8], x: &[f32]) -> f32 {
             a0,
         );
         a1 = _mm512_fmadd_ps(
-            f_lo,
+            f_hi,
             _mm512_loadu_ps(x.as_ptr().add(base + 16)),
             a1,
         );
-        a2 = _mm512_fmadd_ps(
-            f_hi,
-            _mm512_loadu_ps(x.as_ptr().add(base + 8)),
-            a2,
-        );
-        a3 = _mm512_fmadd_ps(
-            f_hi,
-            _mm512_loadu_ps(x.as_ptr().add(base + 24)),
-            a3,
-        );
     }
-    let mut total = _mm512_reduce_add_ps(a0)
-        + _mm512_reduce_add_ps(a1)
-        + _mm512_reduce_add_ps(a2)
-        + _mm512_reduce_add_ps(a3);
+    let mut total = _mm512_reduce_add_ps(a0) + _mm512_reduce_add_ps(a1);
     let tail_bytes = &row[full.len() * 64..];
     let mut index = full.len() * 32;
     for pair in tail_bytes.chunks(2) {
@@ -941,14 +940,15 @@ unsafe fn dot_row_bf16_avx512(row: &[u8], x: &[f32]) -> f32 {
     }
 }
 
-/// 512-bit int8 row dot (the `avx512-vnni` compile feature): 32 codes per
-/// iteration, four 16-lane widen chains. When the pair `vpdpbusd`
-/// (AVX-512-VNNI) applies — both operands int8, i.e. once activation
-/// quantization lands — this kernel is where the instruction slots in.
+/// 512-bit int8 row dot (the `avx512` compile feature): 64 codes per
+/// iteration in four 16-lane widen chains. Same hardware-validation status
+/// as the bf16 512-bit kernel. When a paired-quantized (int8×int8) dot path
+/// lands, the `vpdpbusd` VNNI instruction slots in here — the
+/// `avx512-vnni` tier makes it legal.
 ///
 /// # Safety
 /// The crate must be compiled with the AVX-512 target features (the
-/// `avx512-vnni` feature).
+/// `avx512` feature).
 #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 unsafe fn dot_i8_f32_avx512(codes: &[i8], x: &[f32]) -> f32 {
     unsafe {
@@ -3184,8 +3184,65 @@ impl QuantState {
 }
 
 #[cfg(test)]
+#[cfg(all(test, feature = "avx512"))]
+mod avx512_kernels {
+    /// The 512-bit kernels vs the portable scalar reference on random data.
+    /// Self-gating: an `avx512`-featured binary only runs on AVX-512 hardware,
+    /// so the tests execute exactly where the kernels execute.
+    #[test]
+    fn dot_row_bf16_avx512_matches_portable() {
+        let mut state = 0x1234_5678u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 16) as f32 / u16::MAX as f32 - 0.5) / 16.0
+        };
+        for cols in [1usize, 7, 16, 31, 64, 129, 896] {
+            let mut row_bytes = Vec::with_capacity(cols * 2 + 2);
+            let reference: Vec<f32> = (0..cols).map(|_| next()).collect();
+            for &value in &reference {
+                // bf16 round-trip: the kernel reads bf16, the reference is the
+                // dequantized value the kernel actually multiplies.
+                let bits = (value.to_bits() >> 16) as u16;
+                row_bytes.extend_from_slice(&bits.to_le_bytes());
+            }
+            let x: Vec<f32> = (0..cols).map(|_| next()).collect();
+            let dequant: Vec<f32> = row_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| {
+                    f32::from_bits((u16::from_le_bytes([pair[0], pair[1]]) as u32) << 16)
+                })
+                .collect();
+            let expected: f32 = dequant.iter().zip(x.iter()).map(|(w, v)| w * v).sum();
+            let got = unsafe { crate::chat::native::ops::test_dot_row_bf16_avx512(&row_bytes, &x) };
+            let scale = expected.abs().max(1.0);
+            assert!(
+                (got - expected).abs() <= 1e-4 * scale * (cols as f32).sqrt(),
+                "cols {cols}: got {got} want {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn dot_i8_avx512_matches_portable() {
+        let mut state = 0x8765_4321u32;
+        let next = move || (state.wrapping_mul(1664525).wrapping_add(1013904223) >> 24) as i8;
+        for cols in [1usize, 7, 16, 31, 64, 129, 896] {
+            let codes: Vec<i8> = (0..cols).map(|_| next()).collect();
+            let x: Vec<f32> = (0..cols).map(|i| ((i % 31) as f32 - 15.0) / 32.0).collect();
+            let expected: f32 = codes.iter().zip(x.iter()).map(|(c, v)| *c as f32 * v).sum();
+            let got = unsafe { crate::chat::native::ops::test_dot_i8_avx512(&codes, &x) };
+            let scale = expected.abs().max(1.0);
+            assert!(
+                (got - expected).abs() <= 1e-4 * scale * (cols as f32).sqrt(),
+                "cols {cols}: got {got} want {expected}"
+            );
+        }
+    }
+}
+
 mod bench_q8 {
-    use super::gemv_q8;
 
     /// Latency/throughput check for the Q8 matvec (v1.3.4 kernel work).
     #[test]
@@ -3205,7 +3262,7 @@ mod bench_q8 {
         let rounds = 200;
         let started = std::time::Instant::now();
         for _ in 0..rounds {
-            gemv_q8(&weight, rows, cols, &x, &mut y);
+            crate::chat::native::ops::gemv_q8(&weight, rows, cols, &x, &mut y);
         }
         let per_call = started.elapsed().as_secs_f64() / rounds as f64;
         println!(
