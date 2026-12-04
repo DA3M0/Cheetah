@@ -202,7 +202,7 @@ cargo build --release --features vulkan
 CHEETAH_DEVICE=vulkan ./target/release/cheetah /path/to/model   # inline = one-shot
 ```
 
-You also need a Vulkan-capable device and its driver. If `glslc` is not on `PATH`, set `GLSLC` to its executable path before building. Vulkan inference is available for Qwen2, Qwen3, Gemma, Llama, Phi, Mistral, and Mixtral when built with `--features vulkan`; support depends on compatible model configuration and weights. Vulkan builds on platforms other than Linux require a compatible Vulkan SDK and loader.
+You also need a Vulkan-capable device and its driver. If `glslc` is not on `PATH`, set `GLSLC` to its executable path before building. Vulkan inference is available for Qwen2, Qwen3, Gemma, Llama, Phi, Mistral, and Mixtral when built with `--features vulkan`; support depends on compatible model configuration and weights. Device parity (every operator output vs the CPU reference) is verified per vendor: Intel Haswell iGPU, NVIDIA GT 730M (driver 470.256.02, re-verified with the v1.3.4 shader optimizations), and Lavapipe. Vulkan builds on platforms other than Linux require a compatible Vulkan SDK and loader.
 
 On Windows, GPU builds under WSL2 additionally require the relevant GPU and driver support to be available inside WSL; the Linux commands alone do not install or configure that support.
 
