@@ -155,9 +155,9 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 /// intrinsics path (unpack-widen + FMA); otherwise the portable fused loop.
 #[inline]
 fn dot_row_bf16_fused(row: &[u8], x: &[f32]) -> f32 {
-    #[cfg(all(target_arch = "x86_64", feature = "avx512-vnni"))]
+    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
     {
-        if has_avx512_vnni() {
+        if has_avx512() {
             // SAFETY: the crate-wide target features cover AVX-512F/BW/DQ.
             unsafe { return dot_row_bf16_avx512(row, x) }
         }
@@ -258,18 +258,13 @@ fn has_avx2() -> bool {
     }
 }
 
-/// Runtime AVX-512 availability under the `avx512-vnni` compile feature
-/// (implies `avx2`).
-#[cfg(feature = "avx512-vnni")]
-fn has_avx512_vnni() -> bool {
-    #[cfg(feature = "avx512-vnni")]
-    {
-        true
-    }
-    #[cfg(not(feature = "avx512-vnni"))]
-    {
-        false
-    }
+/// Runtime AVX-512 availability under the `avx512` compile feature (the
+/// 512-bit kernel variants; `avx512-vnni` implies it and additionally makes
+/// the VNNI int8-dot instructions legal — they slot into this kernel once a
+/// paired-quantized (int8×int8) dot path lands).
+#[cfg(feature = "avx512")]
+fn has_avx512() -> bool {
+    true
 }
 
 /// Row-parallel matrix-vector `y = W · x` over stored-precision weight bytes.
@@ -797,9 +792,9 @@ const PREFILL_CHUNK_ROWS: usize = 256;
 #[inline]
 fn dot_i8_f32(codes: &[i8], x: &[f32]) -> f32 {
     debug_assert_eq!(codes.len(), x.len());
-    #[cfg(all(target_arch = "x86_64", feature = "avx512-vnni"))]
+    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
     {
-        if has_avx512_vnni() {
+        if has_avx512() {
             // SAFETY: the crate-wide target features cover AVX-512F/BW/DQ.
             unsafe { return dot_i8_f32_avx512(codes, x) }
         }
@@ -882,7 +877,7 @@ unsafe fn dot_i8_f32_avx2(codes: &[i8], x: &[f32]) -> f32 {
 /// # Safety
 /// The crate must be compiled with the AVX-512 target features (the
 /// `avx512-vnni` feature).
-#[cfg(all(target_arch = "x86_64", feature = "avx512-vnni"))]
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 unsafe fn dot_row_bf16_avx512(row: &[u8], x: &[f32]) -> f32 {
     unsafe {
     use std::arch::x86_64::*;
@@ -954,7 +949,7 @@ unsafe fn dot_row_bf16_avx512(row: &[u8], x: &[f32]) -> f32 {
 /// # Safety
 /// The crate must be compiled with the AVX-512 target features (the
 /// `avx512-vnni` feature).
-#[cfg(all(target_arch = "x86_64", feature = "avx512-vnni"))]
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 unsafe fn dot_i8_f32_avx512(codes: &[i8], x: &[f32]) -> f32 {
     unsafe {
     use std::arch::x86_64::*;

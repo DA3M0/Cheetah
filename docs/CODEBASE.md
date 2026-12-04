@@ -322,7 +322,8 @@ cargo build                          # default: native + Candle CPU/metal/cuda p
 cargo build --release                # recommended for any performance measurement
 cargo build --release --features vulkan   # + shader compilation (needs glslc) + executors
 cargo build --release --features avx2     # compile-time AVX2/FMA gate (opt-in; binary requires AVX2)
-cargo build --release --features avx512-vnni  # AVX-512 target features incl. VNNI (implies avx2)
+cargo build --release --features avx512   # AVX-512 width (implies avx2; binary requires AVX-512)
+cargo build --release --features avx512-vnni  # + VNNI int8-dot instructions (implies avx512)
 cargo build --release --features cuda     # Candle CUDA (needs CUDA toolkit)
 cargo build --release --features metal    # Candle Metal (macOS)
 

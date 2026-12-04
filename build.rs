@@ -95,9 +95,13 @@ fn main() {
         println!("cargo:rustc-flag=-C");
         println!("cargo:rustc-flag=target-feature=+avx2,+fma");
     }
+    if env::var_os("CARGO_FEATURE_AVX512").is_some() {
+        println!("cargo:rustc-flag=-C");
+        println!("cargo:rustc-flag=target-feature=+avx512f,+avx512bw,+avx512vl,+avx512dq");
+    }
     if env::var_os("CARGO_FEATURE_AVX512_VNNI").is_some() {
         println!("cargo:rustc-flag=-C");
-        println!("cargo:rustc-flag=target-feature=+avx512f,+avx512bw,+avx512vl,+avx512dq,+avx512vnni,+avx512bf16");
+        println!("cargo:rustc-flag=target-feature=+avx512vnni");
     }
 
     let registration_sources =
