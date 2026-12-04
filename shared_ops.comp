@@ -224,15 +224,17 @@ void run_attention(uint query_head_index) {
     uint start = window == 0u || end <= window ? 0u : end - window;
     uint kv_head = query_head / (query_heads / kv_heads);
     uint query_start = query_head_index * head_dim;
+    // Online softmax: the running denominator folds into the max pass with
+    // rescaling, so each QK dot is computed here once and once more in the
+    // value loop — two passes instead of three.
     float max_score = -3.402823466e+38;
-    for (uint position = start; position < end; ++position) {
-        uint key_start = (position * kv_heads + kv_head) * head_dim;
-        max_score = max(max_score, attention_score(query_start, key_start, head_dim));
-    }
     float denominator = 0.0;
     for (uint position = start; position < end; ++position) {
         uint key_start = (position * kv_heads + kv_head) * head_dim;
-        denominator += exp(attention_score(query_start, key_start, head_dim) - max_score);
+        float score = attention_score(query_start, key_start, head_dim);
+        float new_max = max(max_score, score);
+        denominator = denominator * exp(max_score - new_max) + exp(score - new_max);
+        max_score = new_max;
     }
     for (uint dim = 0u; dim < head_dim; ++dim) {
         float result = 0.0;

@@ -23,13 +23,13 @@ layout(push_constant) uniform Dimensions {
     uint row_bytes;
 } dimensions;
 
-float load_q8(uint row, uint column) {
-    float scale = uintBitsToFloat(q.values[row]);
+// Dequantize one int8 code (the per-row scale is applied by the caller once,
+// outside the k loop).
+float load_q8_code(uint row, uint column) {
     uint head = dimensions.n;
     uint packed = q.values[head + row * (dimensions.row_bytes / 4u) + column / 4u];
     uint shift = (column % 4u) * 8u;
-    int quantized = int(packed << (24u - shift)) >> 24u; // sign-extend the i8 lane
-    return scale * float(quantized);
+    return float(int(packed << (24u - shift)) >> 24u); // sign-extend the i8 lane
 }
 
 void main() {
@@ -38,9 +38,11 @@ void main() {
     if (row >= dimensions.m || column >= dimensions.n) {
         return;
     }
+    // Hoisted: the row scale is one buffer read, not k reads.
+    float scale = uintBitsToFloat(q.values[column]);
     float sum = 0.0;
     for (uint index = 0; index < dimensions.k; ++index) {
-        sum += a.values[row * dimensions.k + index] * load_q8(column, index);
+        sum += a.values[row * dimensions.k + index] * load_q8_code(column, index);
     }
-    c.values[row * dimensions.n + column] = sum;
+    c.values[row * dimensions.n + column] = sum * scale;
 }
