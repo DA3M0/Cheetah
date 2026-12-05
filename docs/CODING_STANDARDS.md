@@ -219,7 +219,6 @@ enforces — the source doc comments carry the same story in place.
 
 | `run_inspect_command(args)` | `cheetah inspect`: loads model metadata (shards/manifest), renders text or JSON, optionally writes `-o <file>`. |
 | `write_report(path, report)` | Writes an inspect report to a file (overwrites), appending a trailing newline. |
-| `apply_ant_overrides(settings, ant_options)` | Applies parsed CLI Ant flags onto a settings struct (defaults → preset → CLI order). |
 | `run_chat(path, requested, context, ant)` | `cheetah chat`: loads the engine with a progress spinner, validates/loads the context archive, hands everything to `chat::chat`. |
 | `run_context_command(operation, directory)` | `cheetah context list/delete`: manages saved conversation archives in the archive directory. |
 | `runtime(result)` | Adapts a backend `Result<_, String>` into [`RunError::Runtime`]. |
@@ -251,9 +250,6 @@ enforces — the source doc comments carry the same story in place.
 | `parse_text_option(args, i, option)` | Consumes the next argument as a raw text value (paths, unit ids, prompts). |
 
 | `parse_bool_option(args, i, option)` | Parses a boolean flag value from the accepted literal set (see [`is_boolean_literal`]); anything else is a usage error. |
-| `AntCliOptions::resolve()` | Collapses the parsed Ant flags into concrete settings (unspecified fields fall back to the built-in defaults). |
-| `parse_setup_flag(args, i, option)` | Parses the `--setup`/`--ant-setup` interactive flag without consuming the next token (the caller's loop still applies its trailing `index += 1`). |
-| `parse_ant_args(args)` | Parses all `--ant*` flags into [`AntCliOptions`]; used by both chat and the serve-side pre-extraction. |
 | `parse_float_option(args, i, option, min)` | Parses a float with a lower bound `min` (NaN rejected). |
 | `parse_bounded_float_option(args, i, option, min, max)` | Parses a float constrained to the inclusive range `[min, max]`. |
 | `parse_float_raw(args, i, option)` | Parses the next argument as a finite f64, rejecting NaN up front. |
@@ -386,7 +382,6 @@ enforces — the source doc comments carry the same story in place.
 | `AntUnit::byte_size()` | Payload size used by the planner and budget checks. |
 | `AntUnit::state()` | Effective residency state string; partial layers occur when a layer's units span more than one tier. |
 | `ant_swap_fit(used, budget, unit, allow_swap, evictable)` | Pure swap decision used by the engine's budget-checked swap — decides evictions BEFORE executing (CODEBASE §6 invariant 4). |
-| `ant_filter_known_units(requested, units)` | Filters a requested unit-id list down to known units, deduplicated — used by the `--setup` wizard to validate user-typed pinned ids. |
 | `Ant::new()` | Creates a manager with default settings. |
 | `Ant::with_settings(settings)` | Creates a manager and immediately pushes `settings` to the C side. |
 | `Ant::set_settings(settings)` | Updates settings (cached Rust copy + C pointers). |
@@ -401,15 +396,9 @@ enforces — the source doc comments carry the same story in place.
 | `Ant::not_initialized_warning(model_id, dst_dir)` | Prints the C-side "model not prepared for Ant" advisory. |
 | `Ant::write_settings_for_model(dst_dir, settings)` | Writes the user-managed Ant settings file (`cheetah_ant_settings.json`), pretty-printed JSON. |
 | `Ant::settings_for_model(dst_dir)` | Reads the model's settings file; missing file = pure defaults (only preset tiers are legal). |
-| `Ant::run_interactive_setup(model_dir)` | The `--setup` wizard: walks unit tiers interactively, starting from the saved preset when one exists (unknown ids warn and are dropped). |
 | `Ant::units_for_model(dst_dir)` | Reads the units manifest through the C index (same data `cheetah init` still loads). |
 | `Ant::layer_residency_summary(units, plan)` | Per-layer residency summary for the startup banner, keyed by layer id matching the `cheetah_units.json` manifest. |
 | `Ant::plan_residency(units)` | Layer-ordered greedy tier fill (vram → ram → disk); returns an empty plan when Ant is disabled. |
-| `interactive_prompt(prompt)` | Prints a prompt, flushes, reads one trimmed stdin line. |
-| `interactive_prompt_u64(prompt, default)` | Prompt variant returning u64; empty input takes the default. |
-| `interactive_prompt_usize(prompt, default)` | Prompt variant returning usize; empty input takes the default. |
-| `interactive_prompt_bool(prompt, default)` | Prompt variant accepting true/1/yes/on vs false/0/no/off. |
-| `interactive_prompt_str(prompt, default)` | Prompt variant returning the raw trimmed string; empty input takes the default. |
 | `Ant::drop()` | Releases the C manager handle exactly once (the FFI ownership contract). |
 | 9 tests *(test)* | Cover the tier-fill order and partial-layer tracking, unknown-id filtering, all `ant_swap_fit` decision rules, disabled-Ant plans, user-managed settings files, and the real-model lifecycle. |
 
@@ -897,6 +886,18 @@ vendor: Intel Haswell iGPU, NVIDIA GT 730M (470.256.02), and Lavapipe.
 
 ### 10.23 Coverage notes & regeneration
 
+> **Coverage status (v1.3.4-patch2):** the reference was comprehensively
+> backfilled for every subsystem touched by v1.3.1–v1.3.4 (the operator
+> catalog and reductions, rope scaling, per-layer windows, the batched
+> quantized GEMMs, the compile-time CPU features, the family-owned Vulkan
+> executors + `context.rs`, Ant auto-configuration, tool-call response
+> packaging). Per-section header counts are snapshots of the original
+> audit and may drift from the current tree; the function rows are the
+> maintained substance. Ant is flag-free since v1.3.3 — rows for the
+> removed `--setup` wizard and CLI flag machinery have been deleted.
+
+### 10.23 Coverage notes & regeneration
+
 - **Coverage**: the tables above cover all 924 functions extracted from
   `src/` — 537 runtime functions (including the 16 `extern` FFI entry points
   that bind the C substrate) and 387 test-context functions (test bodies and
@@ -931,7 +932,7 @@ protocol-surface stubs).
 **`src/ant.rs`** (9):
   `unit` `layered_unit` `plan_residency_assigns_vram_then_ram_then_disk`
   `plan_residency_fills_layers_in_order_and_tracks_partial_layers`
-  `ant_filter_known_units_drops_unknown_and_duplicates` `ant_swap_fit_decision_rules`
+  `ant_swap_fit_decision_rules`
   `plan_residency_respects_disabled_ant` `settings_for_model_reads_user_managed_file`
   `ant_lifecycle_against_real_prepared_model`
 

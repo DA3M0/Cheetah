@@ -263,7 +263,6 @@ run_init_command      src/main.rs:90
 | Item | File | Role |
 |------|------|------|
 | `parse_chat_args` / `parse_serve_args` | cli.rs | subcommand option parsing (Ant has no flags — preset file only) |
-| `split_ant_args` | main.rs | value-aware ant-flag extraction for serve |
 | `serve::serve` / `resolve_model` | serve/mod.rs | server lifecycle, model resolution by name/dir |
 | `http.rs` / `openai.rs` / `queue.rs` | serve/ | routing, request schemas, concurrency tickets |
 
