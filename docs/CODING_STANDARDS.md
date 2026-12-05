@@ -561,7 +561,7 @@ Each file has the same skeleton; only the family-specific pieces differ.
 | phi vulkan executor: `VulkanPhiConfig::parse` / `PhiNorm::forward` / `take_phi_norm` / `PhiLayer` / `VulkanPhiExecutor::load` / `load_initialized` / `forward` (+ trait impls) | phi's dedicated GPU compute graph, hosted in the family file (one family, one file on both backends): biased LayerNorms, parallel residual `x + attn + mlp`, partial rotary, plain `fc1`/`fc2` GELU MLP, split projections with `dense` output; bootstraps the substrate through `load_with_substrate` and dispatches operators through the shared weights layer |
 | family Vulkan tests *(test)* | Per-family feature assertions: qwen2 bias/tie + dimension rejection, qwen3 dense layout / window disable / rope-scaling rejection / attention bias, gemma norm+embedding defaults, mixtral MoE layout + count rejection. |
 
-### 10.15 `src/chat/native/ops.rs` — the OpsToolbox (48 runtime + 14 tests)
+### 10.15 `src/chat/native/ops.rs` — the OpsToolbox (v1.3.4: 124 fns, 23 tests)
 
 | Function | Analysis |
 |---|---|
@@ -578,16 +578,26 @@ Each file has the same skeleton; only the family-specific pieces differ.
 | `gemv(weight, dtype, rows, cols, x, y)` | Row-parallel matrix-vector: bf16 rows take the fused kernel, other dtypes dequant-then-dot; ≤128 rows sequential, larger matrices split into rayon chunks. |
 | `gemv_q8(weight, rows, cols, x, y)` | Quantized-domain q8 matvec: per-row f32 scale × int8 codes, f32 accumulate, 4-byte row padding ignored — same math as `matmul_q8.comp`. |
 | `gemv_q4(weight, rows, cols, x, y)` | Quantized-domain q4 matvec: two nibbles per byte (low nibble = even column), scale × code × x accumulated in f32 — same math as `matmul_q4.comp`. |
+| `gemm_q8(weight, rows, cols, x, n, y)` (v1.3.4) | Batched multi-token q8 matmul: blocked structure reads each weight row's int8 codes once per 4-token group instead of once per token (fixed the Q8 prefill regression); wired through `NativeOps.gemm` so `linear_batch` routes prefill through it. |
+| `gemm_q4(weight, rows, cols, x, n, y)` (v1.3.4) | The q4 analogue: nibble unpacking amortized across the token group; isolation test pins bit parity against the per-token gemv path over full groups and odd-width tails. |
+| `dot_row_i8_multi` / `dot_q4_codes_multi` (+ `_avx2` variants) | The four-token row dots behind the batched GEMMs: one unpacked weight lane set feeds four token accumulator chains (explicitly unrolled ymm registers — a runtime-indexed accumulator array spills to the stack on LLVM). |
+| `dot_i8_f32(codes, x)` | The int8×f32 dot: four independent FMA chains (the original single-chain loop was FMA-latency-bound); powers the q8 matvec and the Q8-KV attention score loop. |
+| `horizontal_sum(ymm)` (unsafe) | SIMD tree reduction of one ymm to a scalar (~4 µops) — the Q8 attention score loop calls it once per 64-element dot, where the old store-and-scalar-sum rivaled the dot itself. |
+| `has_avx2()` / `has_avx512()` | CPU-feature probes: the `avx2`/`avx512-vnni` compile features short-circuit them statically (the build emitted the target features), otherwise standard runtime detection. |
+| `dot_row_bf16_avx512` / `dot_i8_f32_avx512` (unsafe, `avx512` feature) | 512-bit kernel variants: 32 bf16 / 64 i8 codes per iteration, four 16-lane FMA chains. Real instructions, but hardware-unvalidated — no AVX-512 machine in the dev fleet; the `avx512_kernels` self-gating tests execute exactly where the kernels execute (one bf16 pairing bug was caught by inspection during bring-up). The VNNI instruction (`vpdpbusd`) slots into the int8 dot once a paired-quantized (int8×int8) path lands — the `avx512-vnni` tier legalizes it. |
 | `dequant_values(bytes, dtype, count)` | Bulk-dequantizes a contiguous weight array to f32 — feeds the registered quantize operators at load time. |
 | `rmsnorm(x, weight, dtype, eps)` | RMSNorm `x / sqrt(mean(x²) + eps) · weight` in place, weights read from stored bytes. |
 | `rmsnorm_offset(x, weight, dtype, eps)` | gemma-flavored RMSNorm applying the affine as `(1 + weight)`. |
 | `layernorm(x, weight, w_dtype, bias, b_dtype, eps)` | LayerNorm with affine weight + bias (phi); an empty bias slice skips the shift. |
 | `rope_in_place(values, heads, head_dim, position, theta)` | NeoX rotate-half rotary: splits each head `[x1 \| x2]`, pairs angle i with both halves (`sin_cos` order noted in a NOTE). |
 | `rope_heads(values, heads, head_dim, rotary_dim, position, theta)` | Per-head rotary over the leading `rotary_dim` dims — full span for llama-shaped families, partial for phi. |
+| `rope_heads_scaled(..., scaling)` (v1.3.4) | The family-forward entry: rotates against the `scaled_freqs` table so rope scaling (linear / llama3) applies without per-call frequency recomputation. |
+| `RopeScaling` / `scaled_freqs(theta, rotary_dim, scaling)` (v1.3.4) | The RoPE frequency table under the config's `rope_scaling` block (None / linear / llama3 NTK-by-parts with high/low wavelen bands and a smooth ramp) — the single source of truth both backends consume (the native kernel rotates against it; the Vulkan shader receives it through buffer b4). |
 | `silu_multiply(gate, up)` | SwiGLU activation `silu(gate) ⊙ up`, written into `gate`. |
 | `gelu(values)` | tanh-approximation GELU in place. |
 | `gelu_multiply(gate, up)` | GeGLU activation `gelu(gate) ⊙ up` (gemma). |
 | `softmax(scores)` | Numerically stable in-place softmax (max-subtracted) over a masked score vector. |
+| `reduce_sum/mean/max/argmax(x, rows, width, axis, out)` (v1.3.1) | Reductions over one axis of a row-major `[rows, width]` buffer (axis 0 = per-row, axis 1 = per-column pooling). NaN propagates; argmax replicates `sample_token`'s `max_by(total_cmp)` greedy scan exactly (later index on ties, NaN ranks highest) and writes the index as f32. Validated against the PyTorch reference — see docs/REDUCTIONS_VALIDATION.md. |
 | `Scratch::new(cfg)` | Preallocates every activation buffer at its maximum capacity for this config. |
 | `OpsToolbox::clone()` | Clone semantics: weights shared through the Arc'd store, but a fresh KV cache, quantized-buffer table, expert-residency map and debug state (the engine clones per generation). |
 | `OpsToolbox::with_store(cfg, store)` | Test/fixture constructor around an already-resolved config + store. |
@@ -598,10 +608,13 @@ Each file has the same skeleton; only the family-specific pieces differ.
 | `OpsToolbox::rmsnorm_offset(unit, target)` | Offset RMSNorm against `{unit}.weight`. |
 | `OpsToolbox::layernorm(unit, target)` | LayerNorm against `{unit}.weight` (+ `.bias` when present). |
 | `OpsToolbox::qk_norm(values, heads, head_dim, unit)` | Per-head RMSNorm on q/k states (qwen3); no-op when the unit is absent so families call it unconditionally. |
+| `OpsToolbox::qk_norm_offset(...)` (v1.3.4) | The zero-centered `(1 + weight)` variant — the norm-weight convention Qwen3.5 checkpoints store. |
+| `OpsToolbox::embedding_row_into_unit(unit, token, out)` | The unit-parameterized embedding gather for VL-wrapped checkpoints (the language backbone nests under `model.language_model.`). |
+| `OpsToolbox::unit_values(unit)` | Dequantizes one small parameter unit to f32 (gated-delta `A_log`/`dt_bias`-shaped tensors); reserved for hybrid-family forwards. |
 | `OpsToolbox::add_bias(values, unit)` | Adds `{unit}.bias` values; no-op when absent (families without biases). |
 | `OpsToolbox::linear(unit, rows, cols, x, y)` | The linear dispatch: quantized buffer (fast path) → lazy load-time quantization (dequant once, quantize, drop source pages) → stored-precision gemv via the precision registry. |
 | `OpsToolbox::cache_append(layer, k, v)` | Appends one position's K/V rows to a layer's cache. |
-| `OpsToolbox::attention(layer, position, q, out)` | GQA attention over the cached keys: per-head scores with `1/sqrt(head_dim)` scale, sliding-window masking (window start clamped so softmax is never all-masked), softmax-weighted value mix; captures head-0 scores when the debug hook is armed. |
+| `OpsToolbox::attention(layer, position, q, out)` | GQA attention over the cached keys: per-head scores with `1/sqrt(head_dim)` scale, the sliding window resolved PER LAYER (global pattern, `sliding_window_pattern` every-Nth-full, or explicit `layer_types`), softmax-weighted value mix; captures head-0 scores when the debug hook is armed. |
 | `OpsToolbox::update_expert_residency(layer, picked)` | RC2-B: evicts experts the router moved away from, pages in newly selected ones; keyed `(layer, expert)`, persists across positions. |
 | `OpsToolbox::set_expert_resident(layer, expert, resident)` | Moves one expert's gate/up/down units together between tiers; unknown unit ids are ignored. |
 | `OpsToolbox::lm_head_into(head_unit, hidden, logits)` | Vocabulary logits via a 16k-row chunked sweep that releases each chunk's pages when the head sits on the disk tier. |
@@ -634,14 +647,15 @@ Each file has the same skeleton; only the family-specific pieces differ.
 | `MmapWeightStore::drop_disk_units_of_layer(layer_id)` | Drops every disk-tier unit of one layer after its step completed. |
 | `madvise_range(ptr, len, advice)` | Page-aligned madvise helper; the kernel rounds as needed. |
 
-### 10.17 `src/chat/native/decoder.rs` — config resolution + tests (5 runtime + 36 tests)
+### 10.17 `src/chat/native/decoder.rs` — config resolution + tests (v1.3.4)
 
 | Function | Analysis |
 |---|---|
 | `MoEExpertLayout::router_unit(prefix)` | Router unit id for one layer (`.weight` suffix included — the manifest names whole tensors). |
 | `MoEExpertLayout::expert_unit(prefix, expert, projection)` | One expert projection's unit id, e.g. `model.layers.3.block_sparse_moe.experts.1.w3.weight`. |
 | `DenseFeatures::default()` | The llama-shaped baseline feature set (every structural delta off, full rope). |
-| `DecoderConfig::resolve(raw, store, family)` | The parameter fallback chain: config.json fields → units-manifest shape derivation → family constants; fails loudly when a shape cannot be recovered (silent guessing would corrupt every matvec). Also enforces the parallel-residual/MoE mutual exclusion and resolves the rotary dim + activation. |
+| `DecoderConfig::resolve(raw, store, family)` | The parameter fallback chain: config.json fields → units-manifest shape derivation → family constants; fails loudly when a shape cannot be recovered (silent guessing would corrupt every matvec). Also enforces the parallel-residual/MoE mutual exclusion, resolves the rotary dim + activation, parses `rope_scaling` (linear / llama3; other types fail loudly), the hybrid-attention fields (`sliding_window_pattern` / `layer_types`), and falls back to the nested `text_config` for VL wrappers (with the family's `unit_prefix` routing the unit probes). |
+| `DecoderConfig::window_for_layer(layer)` (v1.3.4) | The sliding window for one layer: explicit `layer_types` entry wins (true = window), then the hybrid pattern (every `sliding_window_pattern`-th layer is full attention), then the global window (0 = the whole cache). |
 | `count_layer_experts(store, layout)` | Counts layer-0 experts from the manifest (highest index + 1, contiguous-from-zero assumed); zero selects the dense feed-forward path. |
 | 33 tests *(test)* | The native forward test suite: fixtures (dense/MoE/phi tensor sets + shard/manifest writers), residency-parity cycles for dense and MoE, the router-weight mixing reference, router-driven expert residency transitions, sliding-window masking (capture + logits), config resolution for sparse/MoE fields and dense family features, and the gemma/phi full-forward reference-math suites. |
 
@@ -764,52 +778,32 @@ borrows the shared engine instead of loading its own.
 | `DiscardSink` | Drops streamed deltas — the MCP result carries `generation.text` (capture defaults to true). |
 | 7 tests *(test)* | Cover the initialize shape, the two-tool catalog, call routing through the invoker, unknown-tool/unknown-method protocol errors, notification handling, chat_generate argument validation, and the parse-error shape — all without loading a model (the invoker is stubbed). |
 
-### 10.21 `src/chat/vulkan/` — the Vulkan backend
+### 10.21 `src/chat/vulkan/` — the Vulkan backend (v1.3.4 architecture)
 
-`mod.rs` (2 runtime), `transformer.rs` (17 runtime + 9 tests), `weights.rs`
-(17 runtime + 1 test). The phi executor lives in its registration file
-(`src/chat/registrations/phi.rs`, section 10.14) — one family, one file, on
-both backends.
+`mod.rs` (dispatch + substrate bootstrap), `context.rs` (family-free
+machinery), `transformer.rs` (config surface only), `weights.rs` (weight
+layer + precision dispatch), `ops.rs` (the catalog's Vulkan dispatch). The
+decode graphs live in the registration files — each family owns its
+`<Family>VulkanExecutor` (one family, one file, on both backends); the
+former generic executor was retired in v1.3.4 and phi's dedicated executor
+composes the same shared machinery.
 
 | Function | Analysis |
 |---|---|
-| `required_usize(config, name)` | Reads a required usize field from a model config, with a uniform error message. |
-| `load_with_substrate(load_initialized)` (vulkan) | Bootstraps the Vulkan substrate for one executor load and guarantees symmetric teardown: initialize → validate pipelines → run the caller's loader → shut the substrate down on any failure (reporting a second failure if the cleanup itself errors). Both executors' `load` entries call this. |
-| `TransformerFeatures::standard(model_name)` | The baseline executor feature set for one family name (no biases, no qk-norm, dense FFN, default weight layout). |
-| `TransformerWeightLayout::default()` | The standard llama-shaped tensor naming (embedding/norms/projections/MLP suffixes) — families override pieces via their registration. |
-| `VulkanTransformerConfig::from_raw(raw, features)` | Config parsing + validation: derives head_dim/kv heads, applies family defaults, honors `use_sliding_window`, maps `hidden_act`, rejects RoPE scaling and inconsistent MoE counts, and fails loudly on any non-positive or non-finite dimension. |
-| `FeedForward::forward(input, rows, hidden, expert_residency, layer)` | The feed-forward dispatch: dense = gate/up/activation/down; MoE = router logits → per-row `select_experts` → rows bucketed BY EXPERT → per-expert batched matmul → scatter-add weighted outputs; also drives the GPU-bucket expert residency (evict unpicked, upload picked, keyed `(layer, expert)`). |
-| `apply_activation(activation, gate, up)` | Applies the configured activation (silu / gelu / tanh-gelu) to the gate·up pair as a shader call. |
-| `VulkanTransformerExecutor::forward` (ModelForward impl) | Trait entry delegating to the inherent forward. |
-| `VulkanTransformerExecutor::clear_cache` (trait impl) | Clears every layer's KV cache. |
-| `VulkanTransformerExecutor::device_name` | Reports `"Vulkan"`. |
-| `VulkanTransformerExecutor::as_ant_tier_control` | Exposes the executor's GPU-bucket page control. |
-| `VulkanTransformerExecutor::page_weight(unit_id, resident)` | Ant bucketing: page one tensor between the GPU bucket (persistent upload) and the host-streaming bucket; the host copy in `WeightData` is always authoritative, so eviction only releases the device allocation and a page-in re-uploads from it. |
-| `VulkanTransformerExecutor::page_in_unit` / `evict_unit` (AntTierControl impl) | Forward to `page_weight` for the engine's tier hooks. |
-| `VulkanTransformerExecutor::load(paths, config, plan)` | Public load: initializes the substrate, runs `prepare`, then `load_initialized`; on any failure it also shuts the backend down (and reports if that cleanup fails too). |
-| `VulkanTransformerExecutor::load_initialized(paths, config, plan)` | The load graph: take embedding/final norm (offset applied per feature), resolve tied-vs-untied lm head, then per layer take norms (q/k norms by declaration or presence), projections and the dense-or-MoE feed-forward with Ant-bucket uploads per the plan. |
-| `Layer::clear_cache` (inherent) | Per-layer KV reset used by the trait impl. |
-| `VulkanTransformerExecutor::forward(tokens, offset)` (inherent) | The transformer graph: validates ids/positions/cache-offset consistency, embedding gather as a shader, then per layer: input RMSNorm → q/k/v (+ optional qk-norm) → rotary → cache append → attention (sliding window) → o_proj → residual → post norm → feed-forward → residual; final norm + lm head on the last position. |
-| `load_moe_feed_forward(weights, plan, prefix, config, experts, top_k)` | Loads the Mixtral-style sparse feed-forward (router + per-expert gate/up/down) under the fixed MOE_* layout constants. |
-| 9 tests *(test)* | Cover common + MoE config parsing, feature overrides, MoE weight loading from the configured layout, row-tile bounding, tiny dense/MoE forward + cache reset, the env-gated q8 resident forward, and fixture config bytes. |
-| `WeightData::from_view(name, view)` | Converts a Safetensors tensor view into the typed payload (F32/F16/BF16); other dtypes are rejected loudly. |
-| `WeightData::format_id()` | The registered precision id this payload resolves to (quantized buffers report their own). |
-| `WeightData::as_bytes()` | The raw byte view (no copy) the precision-registry operator tables consume. |
-| `WeightData::value(index)` | Flat scalar access (dequantized); quantized payloads fall back to row 0 (flat accessors only serve diagnostics). |
-| `WeightData::add_one()` | Builds the `(1 + weight)` offset copy gemma's norms apply. |
-| `WeightData::len()` | Logical element count. |
-| `WeightData::ffi_parts()` | FFI view for shader operators: `(pointer, weight_format, element_count)` with the shared_ops format codes (0/2/3; quantized formats report their registered code and are served only by their dedicated matmul pipeline). |
-| `WeightData::rms_norm(input, rows, width, eps)` | RMSNorm shader per stored format; quantized payloads error (norms stay in original precision by design). |
-| `WeightData::layer_norm(bias, input, rows, width, eps)` | LayerNorm shader (weight + bias, dtypes must match); quantized payloads error the same way. |
-| `WeightData::linear(input, rows, input_size, output_size)` | The streaming matmul core: row tiles (≤64) × column tiles (bounded by a 16M-element weight tile) for original precisions; quantized buffers stage whole-buffer per row tile through their format's registered streaming operator; validates dimensions up front. |
-| `Linear::forward(input, rows)` | Linear dispatch: resident-bucket path when a slot is bound (format's registered resident matmul, row-tiled), else the streaming path; adds the bias per row when present. |
-| `resident_upload(weight, row_bytes)` | Uploads one weight into the resident bucket through its format's registered operator; None when not servable (streaming stays active). |
-| `upload_slot(name, weight, row_bytes)` | `resident_upload` with the Ant page-in diagnostic line. |
-| `load_weights(paths)` | Mmaps every shard, deserializes Safetensors, skips internal padding tensors, rejects duplicate tensor names across shards. |
-| `take_weight(weights, name, expected_shape)` | Removes one tensor from the pool with exact shape validation. |
-| `validate_shape(name, actual, expected)` | Shape assertion helper. |
-| `take_linear(weights, plan, prefix, in, out, with_bias)` | Builds a `Linear`: shape-validated weight (+ required bias when `with_bias`), load-time quantization when a format is selected (norms/biases/embedding never quantize), and the Ant-bucket resident upload for VRAM-tier units (fallback to streaming with a warning). |
-| `quantized_formats_match_across_backends` *(test)* | The cross-backend contract: every registered quantized format must agree across Vulkan streaming, Vulkan resident and the native gemv. |
+| `context::VulkanForwardContext` | The family-free machinery the executors compose (the Vulkan analogue of the native `OpsToolbox`): the RC2-B routing-aware per-expert residency map plus `sync_expert_residency` (upload/release transitions keyed `(layer, expert)`, extracted verbatim from the former generic executor's MoE block). |
+| `context::page_linear(linear, resident)` | GPU-bucket paging primitive: upload a tensor into the resident bucket or release the device allocation (the host copy in `WeightData` stays authoritative). Shared by the expert transitions and every executor's Ant tier control. |
+| `context::GpuKvCache` | Per-layer keys/values container with append/clear — both executor styles share it. |
+| `context::Expert` | One sparse feed-forward expert: the three projections that page together. |
+| `context::validate_sequence(tokens, offset, ...)` | Shared sequence-level validation: non-empty ids, vocabulary bounds, position limits, cache/offset consistency (uniform error strings across families). |
+| `context::Activation` / `apply_activation(activation, gate, up)` | The gate·up activation dispatch (silu / gelu / tanh-gelu) as one shader call, shared by every executor. |
+| `transformer::VulkanTransformerConfig::from_raw(raw, features)` | Config parsing + validation: derives head_dim/kv heads, applies family defaults, honors `use_sliding_window`, resolves the per-layer window fields, maps `hidden_act`, resolves `rope_scaling` (linear / llama3; other types fail loudly), and fails loudly on inconsistent MoE counts or non-positive dimensions. |
+| `transformer::TransformerFeatures` / `TransformerWeightLayout` | The per-family declarative feature sets and tensor naming the registration files build their configs around. |
+| `<Family>VulkanExecutor::forward` (registrations, all 7) | Each family's own transformer graph: validates, gathers embeddings as a shader, then per layer the family's block (norms, projections, rotary, attention, feed-forward — dense or MoE with routing-aware residency), final norm + lm head on the last position. |
+| `<Family>VulkanExecutor::page_weight` (all 7) | Ant bucketing through the shared `page_linear` primitive. |
+| `phi` executor (registrations/phi.rs) | The phi family's own decode graph (biased LayerNorms, parallel residual, partial rotary, fused `fc1`/`fc2`) composing the same shared machinery. |
+
+Device parity (every operator output vs the CPU reference) is verified per
+vendor: Intel Haswell iGPU, NVIDIA GT 730M (470.256.02), and Lavapipe.
 
 ### 10.22 `src/serve/` — OpenAI-compatible API + MCP endpoint (92 runtime + 46 tests)
 
