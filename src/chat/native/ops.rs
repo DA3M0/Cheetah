@@ -1215,6 +1215,217 @@ pub fn gemv_q8(weight: &[u8], rows: usize, cols: usize, x: &[f32], y: &mut [f32]
 /// scale, f32 accumulate; the weights are never bulk-dequantized into another
 /// storage width (the same math the `matmul_q4.comp` shader performs). The
 /// row dot is AVX2+FMA when available.
+/// Multi-token Q4 matmul `y = W·X^T` over the registered quantized buffer
+/// (scale head + row-major int4 nibble pairs): the blocked multi-token
+/// structure — each weight row's nibbles are unpacked once per token group
+/// instead of once per token, fixing the Q4 prefill regression where the
+/// per-token gemv loop re-read every weight row `n` times.
+pub fn gemm_q4(weight: &[u8], rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32]) {
+    assert_eq!(x.len(), n * cols, "gemm_q4 input width mismatch");
+    assert_eq!(y.len(), n * rows, "gemm_q4 output width mismatch");
+    let row_bytes = (cols + 1).div_ceil(2).div_ceil(4) * 4;
+    let mut y_t = vec![0f32; rows * n];
+    let block_rows = GEMM_BLOCK_ROWS.min(rows);
+    if rows <= block_rows {
+        gemm_row_block_q4(weight, rows, row_bytes, cols, x, n, 0, rows, &mut y_t);
+    } else {
+        y_t.par_chunks_mut(block_rows * n)
+            .enumerate()
+            .for_each(|(chunk, out)| {
+                let row_start = chunk * block_rows;
+                let rows_in_block = out.len() / n;
+                gemm_row_block_q4(weight, rows, row_bytes, cols, x, n, row_start, rows_in_block, out);
+            });
+    }
+    for index in 0..n {
+        for row in 0..rows {
+            y[index * rows + row] = y_t[row * n + index];
+        }
+    }
+}
+
+fn gemm_row_block_q4(
+    weight: &[u8],
+    rows: usize,
+    row_bytes: usize,
+    cols: usize,
+    x: &[f32],
+    n: usize,
+    row_start: usize,
+    block_rows: usize,
+    out: &mut [f32],
+) {
+    let head_bytes = rows * 4;
+    for token_start in (0..n).step_by(GEMM_TOKEN_GROUP) {
+        let token_count = GEMM_TOKEN_GROUP.min(n - token_start);
+        for index_in_block in 0..block_rows {
+            let row = row_start + index_in_block;
+            let scale = f32::from_le_bytes([
+                weight[row * 4],
+                weight[row * 4 + 1],
+                weight[row * 4 + 2],
+                weight[row * 4 + 3],
+            ]);
+            let row_start_byte = head_bytes + row * row_bytes;
+            let values = dot_q4_codes_multi(
+                &weight[row_start_byte..row_start_byte + row_bytes],
+                cols,
+                x,
+                token_start,
+                token_count,
+            );
+            let out_row = &mut out[index_in_block * n..(index_in_block + 1) * n];
+            for (slot, value) in out_row[token_start..token_start + token_count]
+                .iter_mut()
+                .zip(values)
+            {
+                *slot = scale * value;
+            }
+        }
+    }
+}
+
+/// Dots one int4 weight row against `token_count` (≤ 4) consecutive input
+/// rows at once — the Q4 analogue of [`dot_row_i8_multi`]: the nibble
+/// unpacking is amortized across the token group. Falls back to per-token
+/// [`dot_q4_codes`] without AVX2.
+fn dot_q4_codes_multi(
+    row: &[u8],
+    cols: usize,
+    x: &[f32],
+    token_start: usize,
+    token_count: usize,
+) -> [f32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2() {
+            // SAFETY: guarded by the runtime feature detection above; the
+            // packed row carries at least ceil(cols/2) bytes and x carries
+            // token_count rows of cols floats.
+            unsafe {
+                return dot_q4_codes_multi_avx2(row, cols, x, token_start, token_count);
+            }
+        }
+    }
+    let mut totals = [0f32; 4];
+    for (index, slot) in totals.iter_mut().enumerate().take(token_count) {
+        let token = token_start + index;
+        *slot = dot_q4_codes(row, cols, &x[token * cols..(token + 1) * cols]);
+    }
+    totals
+}
+
+/// Multi-token int4 row dot over AVX2+FMA: the nibble unpacking (and/srli/
+/// xor/sub interleave restore) runs once per 64-column vector and its eight
+/// unpacked 8-code lanes feed four token accumulator chains — the unpack
+/// work is amortized across the token group.
+///
+/// # Safety
+/// Callers must guarantee AVX2 + FMA support (runtime detection).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q4_codes_multi_avx2(
+    row: &[u8],
+    cols: usize,
+    x: &[f32],
+    token_start: usize,
+    token_count: usize,
+) -> [f32; 4] {
+    unsafe {
+        use std::arch::x86_64::*;
+
+        let mask = _mm256_set1_epi8(0x0F);
+        let sign = _mm256_set1_epi8(8);
+        let full_vecs = (cols / 2) / 32;
+        let (mut a0, mut a1, mut a2, mut a3) = (
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+        );
+        let base0 = x.as_ptr().add(token_start * cols);
+        let base1 = if token_count > 1 {
+            x.as_ptr().add((token_start + 1) * cols)
+        } else {
+            base0
+        };
+        let base2 = if token_count > 2 {
+            x.as_ptr().add((token_start + 2) * cols)
+        } else {
+            base0
+        };
+        let base3 = if token_count > 3 {
+            x.as_ptr().add((token_start + 3) * cols)
+        } else {
+            base0
+        };
+        let mut column = 0usize;
+        for vector in 0..full_vecs {
+            let packed = _mm256_loadu_si256(row.as_ptr().add(vector * 32) as *const __m256i);
+            let low = _mm256_and_si256(packed, mask);
+            let high = _mm256_and_si256(_mm256_srli_epi16(packed, 4), mask);
+            let even = _mm256_sub_epi8(
+                _mm256_xor_si256(_mm256_unpacklo_epi8(low, high), sign),
+                sign,
+            );
+            let odd = _mm256_sub_epi8(
+                _mm256_xor_si256(_mm256_unpackhi_epi8(low, high), sign),
+                sign,
+            );
+            let even_low = _mm256_castsi256_si128(even);
+            let even_high = _mm256_extracti128_si256::<1>(even);
+            let odd_low = _mm256_castsi256_si128(odd);
+            let odd_high = _mm256_extracti128_si256::<1>(odd);
+            // Columns: even lane 0 = 0..15, odd lane 0 = 16..31,
+            // even lane 1 = 32..47, odd lane 1 = 48..63. Each unpacked
+            // 8-code lane dots against all four token x rows.
+            macro_rules! lane_dot {
+                ($codes:expr, $x_ptr:expr) => {{
+                    let codes8 = $codes;
+                    a0 = fma_i8_lane(a0, codes8, $x_ptr);
+                    a1 = fma_i8_lane(a1, codes8, base1.add(column));
+                    a2 = fma_i8_lane(a2, codes8, base2.add(column));
+                    a3 = fma_i8_lane(a3, codes8, base3.add(column));
+                }};
+            }
+            lane_dot!(even_low, base0.add(column));
+            lane_dot!(_mm_srli_si128::<8>(even_low), base0.add(column + 8));
+            lane_dot!(odd_low, base0.add(column + 16));
+            lane_dot!(_mm_srli_si128::<8>(odd_low), base0.add(column + 24));
+            lane_dot!(even_high, base0.add(column + 32));
+            lane_dot!(_mm_srli_si128::<8>(even_high), base0.add(column + 40));
+            lane_dot!(odd_high, base0.add(column + 48));
+            lane_dot!(_mm_srli_si128::<8>(odd_high), base0.add(column + 56));
+            column += 64;
+        }
+        let mut totals = [
+            horizontal_sum(a0),
+            horizontal_sum(a1),
+            horizontal_sum(a2),
+            horizontal_sum(a3),
+        ];
+        // Scalar tail: the columns the 64-wide vectors did not cover.
+        for (index, slot) in totals.iter_mut().enumerate().take(token_count) {
+            let token = token_start + index;
+            for col in column..cols {
+                let byte = row[col / 2];
+                let nibble = if col % 2 == 0 {
+                    byte & 0x0F
+                } else {
+                    byte >> 4
+                };
+                let code = if nibble >= 8 {
+                    nibble as i8 - 16
+                } else {
+                    nibble as i8
+                };
+                *slot += code as f32 * x[token * cols + col];
+            }
+        }
+        totals
+    }
+}
+
 pub fn gemv_q4(weight: &[u8], rows: usize, cols: usize, x: &[f32], y: &mut [f32]) {
     assert_eq!(x.len(), cols, "gemv_q4 input width mismatch");
     assert_eq!(y.len(), rows, "gemv_q4 output width mismatch");
@@ -3238,6 +3449,50 @@ mod avx512_kernels {
                 (got - expected).abs() <= 1e-4 * scale * (cols as f32).sqrt(),
                 "cols {cols}: got {got} want {expected}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod q4_gemm_parity {
+    use super::*;
+
+    /// The blocked multi-token Q4 GEMM must be bit-identical to the
+    /// per-token gemv path: both unpack the same nibbles in the same column
+    /// order and accumulate per (row, token) in the same order.
+    #[test]
+    fn q4_gemm_matches_per_token_gemv_bit_exact() {
+        let rows = 300usize;
+        let cols = 833usize; // odd width: exercises the nibble tail + padding
+        let row_bytes = (cols + 1).div_ceil(2).div_ceil(4) * 4;
+        let mut weight = vec![0u8; rows * 4 + rows * row_bytes];
+        let mut state = 0xdead_beefu32;
+        for byte in weight.iter_mut().skip(rows * 4) {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *byte = (state >> 24) as u8;
+        }
+        for round in 0..3 {
+            let n = 4 * round + 3; // 3, 7, 11 tokens: full groups + tails
+            let x: Vec<f32> = (0..n * cols)
+                .map(|i| ((i % 29) as f32 - 14.0) / 29.0)
+                .collect();
+            let mut gemm_out = vec![0f32; n * rows];
+            gemm_q4(&weight, rows, cols, &x, n, &mut gemm_out);
+            for token in 0..n {
+                let mut gemv_out = vec![0f32; rows];
+                gemv_q4(
+                    &weight,
+                    rows,
+                    cols,
+                    &x[token * cols..(token + 1) * cols],
+                    &mut gemv_out,
+                );
+                assert_eq!(
+                    &gemm_out[token * rows..(token + 1) * rows],
+                    &gemv_out[..],
+                    "token {token}: 批量 Q4 GEMM 必须与逐 token gemv 比特一致"
+                );
+            }
         }
     }
 }
