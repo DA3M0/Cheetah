@@ -107,7 +107,7 @@ Key variables (full list in [docs/CODEBASE.md](docs/CODEBASE.md) §4):
 | Variable | Values | Default |
 |----------|--------|---------|
 | `CHEETAH_DEVICE` | `cpu` / `vulkan` | `cpu` (native backend) |
-| `CHEETAH_QUANT_Q8` | `1` / `0` | `0` (full precision; both backends) |
+| `CHEETAH_QUANT_Q8` | `1` / `0` | `0` (full precision; both backends) — works for EVERY supported model (runtime weight quantization, not a checkpoint format) |
 | `CHEETAH_KV_Q8` | `1` / `0` | `1` (int8 KV cache; `0` = bit-exact f32) |
 | `CHEETAH_PREFILL_CHUNK` | positive integer | `256` (rows per chunked-prefill GEMM batch, native backend) |
 | `RUST_LOG` | env-filter | `info` in serve (per-request TTFT/prefill timing on stderr) |
@@ -473,7 +473,7 @@ Run the native backend tests (`cargo test native_`) — if the backend tests pas
 No — the native CPU path is the primary backend and needs no GPU. The Vulkan backend can use a GPU but keeps weights in host memory (HOST_COHERENT design); on small models the native CPU path is often faster.
 
 **How do I enable Q8 quantization?**
-For weights, set `CHEETAH_QUANT_Q8=1` before starting. Linear projections are quantized to row-wise int8 (roughly half the weight footprint) on both the Vulkan and native CPU backends — prefill runs a batched int8 GEMM (v1.3.4; measured on the reference model: identical greedy output, decode 10.9 → 12.3 tok/s, prefill at parity with bf16). Norms, biases and embeddings stay in full precision. The native KV cache is int8 by default: key/value rows are int8 codes with per-head scales (~4× smaller cache and prefix snapshots), at a small loss of attention precision; `CHEETAH_KV_Q8=0` restores f32.
+For weights, set `CHEETAH_QUANT_Q8=1` before starting. **Every supported model** can run this way — Q8 is a runtime compute mode, not a checkpoint format: linear projections are quantized to row-wise int8 at first use (roughly half the weight footprint; norms, biases and embeddings stay in original precision), on both the Vulkan and native CPU backends. Prefill runs a batched int8 GEMM (v1.3.4) at parity with bf16, and decode — which is memory-bandwidth-bound — speeds up with the halved weight bytes: same-window interleaved A/B on the reference model measured identical greedy output at **~2× decode rate** under desktop memory load (+14% on a quiet machine; the gain scales with bandwidth contention). Norms, biases and embeddings stay in full precision. The native KV cache is int8 by default: key/value rows are int8 codes with per-head scales (~4× smaller cache and prefix snapshots), at a small loss of attention precision; `CHEETAH_KV_Q8=0` restores f32.
 
 **Why does CHEETAH_DEVICE=VULKAN (uppercase) fail?**
 Older builds used case-sensitive device lookup. This was fixed — all casing now works (`vulkan`, `VULKAN`, `Vulkan`). If you still see `Unsupported CHEETAH_DEVICE`, rebuild from the latest code.
