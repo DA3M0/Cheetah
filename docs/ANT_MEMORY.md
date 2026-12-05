@@ -383,6 +383,20 @@ drop_disk_units_of_layer(0)                     // embed/norm bucket
     accumulators, pure bit arithmetic). On AVX2 hardware LLVM compiles this to
     equivalent vector code (measured parity — see §10), so the portable path
     is the correctness reference and the non-AVX2 fallback in one.
+- `gemm_q8` / `gemm_q4` (v1.3.4) — batched multi-token matmuls over the
+  quantized buffers: each weight row's codes are read once per token group
+  (≤ 4 tokens) instead of once per token, fixing the quantized prefill
+  regression; wired through the precision registry's `NativeOps.gemm` and
+  `OpsToolbox::linear_batch`. Isolation tests pin bit parity against the
+  per-token gemv path.
+- `scaled_freqs` (v1.3.4) — the per-index RoPE frequency table under
+  `RopeScaling` (None / linear / llama3 NTK-by-parts): the single source of
+  truth both backends consume (the native kernel rotates against it; the
+  Vulkan shader receives it through buffer b4).
+- `reduce_argmax` / `reduce_sum` / `reduce_mean` / `reduce_max` (v1.3.1) —
+  reductions over one axis of a row-major buffer; the argmax replicates
+  `sample_token`'s `max_by(total_cmp)` greedy scan exactly. Validated
+  against the PyTorch reference (see docs/REDUCTIONS_VALIDATION.md).
 - `rmsnorm`, `rope_in_place` (rotate-half; **`f32::sin_cos` returns
   `(sin, cos)` — historically swapped, guarded by a comment and tests**),
   `silu_multiply`, `softmax` (stable, in place).

@@ -16,10 +16,10 @@ cargo build --release
 # Run the full test suite (self-contained; no model downloads)
 cargo test -- --test-threads=4
 
-# Try it end to end (skip the wizard prompts with piped defaults)
-printf "16000000\n32000000\n\nlru\n2\ntrue\n\n" | \
-  ./target/release/cheetah init <hf-model-dir> /tmp/my-model --setup
-printf "hi\n/quit\n" | ./target/release/cheetah chat /tmp/my-model --ant --max-tokens 24
+# Try it end to end — init auto-configures Ant (writes the preset file),
+# chat needs no flags
+./target/release/cheetah init <hf-model-dir> /tmp/my-model
+printf "hi\n/quit\n" | ./target/release/cheetah chat /tmp/my-model --max-tokens 24
 ```
 
 Feature builds:
@@ -28,6 +28,12 @@ Feature builds:
 cargo build --release --features vulkan   # needs glslc (Vulkan shader compilation)
 cargo build --release --features cuda     # needs a CUDA toolkit
 cargo build --release --features metal    # macOS only
+# Compile-time CPU feature tiers (opt-in; the binary then requires a CPU
+# with the feature): avx2 < avx512 < avx512-vnni — 512-bit kernel variants
+# light up under avx512 and above
+cargo build --release --features avx2
+cargo build --release --features avx512
+cargo build --release --features avx512-vnni
 ```
 
 Device selection is `CHEETAH_DEVICE` (`cpu` default → native; `cuda`/`metal` →
@@ -63,14 +69,17 @@ Full checklist: [docs/ANT_MEMORY.md](docs/ANT_MEMORY.md) §11 and
 > scope.
 
 1. Implement the forward deltas in the shared native runner
-   (`src/chat/models/native/decoder.rs`) — usually nothing: the
-   `DenseFeatures` flags cover all published dense deltas, and optional units
-   are detected via `store.contains`, so families with missing pieces
-   (biases, q/k norms, separate lm_head) need no fork.
-2. **Add the registration file** `src/chat/models/registrations/<family>.rs`
+   (`src/chat/native/decoder.rs`) — usually nothing: the `DenseFeatures`
+   flags cover all published dense deltas, config accessors fall back to the
+   nested `text_config` for VL wrappers, and optional units are detected via
+   `store.contains`, so families with missing pieces (biases, q/k norms,
+   separate lm_head) need no fork.
+2. **Add the registration file** `src/chat/registrations/<family>.rs`
    (copy the closest existing one): architectures, chat template, stop
-   markers, both backend loaders, family constants + the published-size
-   profile table. build.rs regenerates the registry — no table edits.
+   markers, both backend loaders, family constants (including `unit_prefix`
+   — `"model"`, or `"model.language_model"` for VL wrappers) + the
+   published-size profile table. build.rs regenerates the registry — no
+   table edits.
 3. Extend the forward/native tests for any structural deltas and add
    forward-parity tests.
 4. The backend capability tests read the generated registry — they only need
@@ -86,18 +95,28 @@ projections).
 ### 3.2 Touch the kernels or memory control
 
 - Every bit-math change needs the kernel isolation tests to pass
-  (`dot_row_bf16_fused_matches_dequant_dot`, the 896-lane full-width test) AND
+  (`dot_row_bf16_fused_matches_dequant_dot`, the 896-lane full-width test,
+  the `q4_gemm_matches_per_token_gemv_bit_exact` batched-Q4 test) AND
   a native forward-parity run — see the acc-mapping bug history in
-  [docs/ANT_MEMORY.md](docs/ANT_MEMORY.md) §9.
+  [docs/ANT_MEMORY.md](docs/ANT_MEMORY.md) §9. The 512-bit kernel variants
+  (under the `avx512`/`avx512-vnni` features) carry their own self-gating
+  tests — they only execute on AVX-512 hardware and have NOT been validated
+  on real AVX-512 hardware yet (one pairing bug was caught by inspection).
+- Quantized formats ride the precision registry: the q8/q4 batched
+  multi-token GEMM operators (`gemm_q8`/`gemm_q4`) live in
+  `src/chat/native/ops.rs` and are wired through `NativeOps.gemm` — a new
+  quantized format should wire the same pair (gemv + batched gemm).
 - Anything that changes what stays resident must keep the Ant contract:
   disk-tier pages are dropped every step (invariant 3 in
   [docs/CODEBASE.md](docs/CODEBASE.md) §6).
 
 ### 3.3 Server / CLI work
 
-`serve/` and `cli.rs` are self-contained; the Ant options flow through
-`parse_ant_args` (chat) and `split_ant_args` (serve). Backend-selection-facing
-CLI changes belong in `parse_ant_args` so init/chat/serve keep one syntax.
+`serve/` and `cli.rs` are self-contained. Ant has no CLI flags (removed in
+v1.3.3): `cheetah init` writes the preset file automatically and
+`resolve_ant_settings` (main.rs) resolves preset-file-first for both chat
+and serve. Backend-selection-facing CLI changes belong in `cli.rs` so the
+subcommands keep one syntax.
 
 ---
 
@@ -149,7 +168,7 @@ cheetah-vulkan: device '...' (API ..., discrete=N)   ← vulkan builds only
   and retirement/guidance messages always name the alternative
   (`use CHEETAH_DEVICE=cuda or metal ...`).
 - **Capability is declarative**: each family's capability lives in a
-  `src/chat/models/registrations/<family>.rs` file (`&'static` constants —
+  `src/chat/registrations/<family>.rs` file (`&'static` constants —
   fn pointers, `&'static` slices); build.rs generates `REGISTRY` and every
   runtime lookup derives from it.
 - **Tests**: any behavioral change ships with a test; numerics changes ship

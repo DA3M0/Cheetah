@@ -48,7 +48,11 @@ Engine::load / model_metadata_for_init     src/chat/engine.rs, src/chat/mod.rs
 Resolution order at load time:
 
 1. Read `config.json` from the (prepared or source) model directory; take the
-   first entry of `architectures`, falling back to `model_type`.
+   first entry of `architectures`, falling back to `model_type`. Config
+   accessors fall back to the nested `text_config` after the top level, so
+   VL-wrapper checkpoints resolve their language-model dims (and the
+   family's `unit_prefix` routes the unit probes through the wrapper's
+   nesting).
 2. `registration_for_architecture(arch)` finds the declarative registration
    serving that name (normalized: lowercase, `ForCausalLM` suffix stripped —
    `Qwen2ForCausalLM` and `qwen2` resolve identically).
@@ -106,7 +110,8 @@ pub(crate) const REGISTRATION: ModelRegistration = ModelRegistration {
   central `model_type` dispatch left — each registration owns its executor
   entry.
 - **`family`** — `Option<ModelFamily>`: fallback inference constants
-  (`rope_theta`, `rms_norm_eps`, `tie_word_embeddings`, size
+  (`unit_prefix` — `"model"` or `"model.language_model"` for VL wrappers,
+  `rope_theta`, `rms_norm_eps`, `rope_scaling`, `tie_word_embeddings`, size
   `profiles: (hidden, vocab, q_heads, kv_heads, head_dim)`,
   `extra_config_json`, `max_position_embeddings`, the sparse-MoE
   `moe_layout`, and the dense `features: DenseFeatures`). Every registration
