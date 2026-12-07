@@ -159,6 +159,18 @@ cheetah-vulkan: device '...' (API ..., discrete=N)   ← vulkan builds only
 
 ---
 
+## CI
+
+Every push and pull request runs the test suite on GitHub Actions
+(`.github/workflows/ci.yml`): the default-features gate, the Vulkan feature
+against the lavapipe software device (glslc from the LunarG SDK), the CPU
+feature-tier compile gates plus the AVX-512/VNNI kernel tests when the
+runner CPU supports them, and an exploratory macOS run. CI is a second
+hardware-validation lane: the AVX-512/VNNI kernel tests execute on runner
+CPUs that carry those features (the dev fleet has no AVX-512 machine).
+
+---
+
 ## 5. Conventions
 
 - **Comments**: implementation comments are English; user-facing strings and
