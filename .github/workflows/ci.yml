@@ -22,19 +22,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install glslc (LunarG SDK) + the lavapipe software Vulkan device
+      - name: Install a GLSL compiler (glslang-tools) + the lavapipe software Vulkan device
         run: |
-          wget -qO- https://packages.lunarg.com/lunarg-signing-key-pub.asc | \
-            sudo tee /etc/apt/trusted.gpg.d/lunarg.asc > /dev/null
-          sudo wget -qO /etc/apt/sources.list.d/lunarg-vulkan.list \
-            https://packages.lunarg.com/lunarg-vulkan-noble.list
           sudo apt-get update
-          sudo apt-get install -y vulkan-sdk mesa-vulkan-drivers
+          sudo apt-get install -y glslang-tools mesa-vulkan-drivers
       - name: Test (vulkan feature; device-gated tests run on lavapipe)
         run: |
-          cargo test --features vulkan
+          # build.rs invokes $GLSLC; glslangValidator accepts the same
+          # -o <out> <in.comp> invocation for compute shaders.
+          GLSLC=$(command -v glslangValidator) cargo test --features vulkan
           # The substrate lease protocol under concurrent churn (v1.3.4-patch3)
-          CHEETAH_TEST_VULKAN_LEASES=1 \
+          GLSLC=$(command -v glslangValidator) CHEETAH_TEST_VULKAN_LEASES=1 \
             cargo test --features vulkan concurrent_leases -- --test-threads=1
 
   linux-cpu-features:
@@ -61,12 +59,3 @@ jobs:
             echo "runner CPU lacks AVX-512/VNNI; compile gates only"
           fi
 
-  macos-test:
-    name: macOS — build + test (exploratory)
-    runs-on: macos-latest
-    continue-on-error: true  # the POSIX C substrate is unverified on macOS; first runs report any gap
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test

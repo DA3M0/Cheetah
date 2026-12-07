@@ -1021,15 +1021,29 @@ unsafe fn dot_i8i8_vnni_avx512(a: &[i8], b: &[i8]) -> f32 {
     unsafe {
     use std::arch::x86_64::*;
 
-    let (a_full, _a_tail) = a.as_chunks::<64>();
-    let (b_full, b_tail) = b.as_chunks::<64>();
+    let (a_full, _a_tail) = a.as_chunks::<32>();
+    let (b_full, b_tail) = b.as_chunks::<32>();
     let mut acc = _mm512_setzero_si512();
+    // vpdpwssd (i16·i16 → i32) instead of vpdpbusd (s8·u8 → i32): the paired
+    // quantization stores BOTH sides as signed int8, and VNNI's byte dot
+    // treats its second operand as unsigned — the i16 domain is the exact
+    // signed route (vpmovsxbw sign-extends each i8 to i16; i8·i8 ≤ 16129 so
+    // the i32 accumulation cannot overflow).
     for (a_chunk, b_chunk) in a_full.iter().zip(b_full.iter()) {
-        for quarter in 0..4 {
-            let a_vec = _mm512_loadu_si512(a_chunk[quarter * 16..].as_ptr() as *const _);
-            let b_vec = _mm512_loadu_si512(b_chunk[quarter * 16..].as_ptr() as *const _);
-            acc = _mm512_dpbusd_epi32(acc, a_vec, b_vec);
-        }
+        let a_lo = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
+            a_chunk.as_ptr() as *const __m256i,
+        ));
+        let b_lo = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
+            b_chunk.as_ptr() as *const __m256i,
+        ));
+        acc = _mm512_dpwssd_epi32(acc, a_lo, b_lo);
+        let a_hi = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
+            a_chunk.as_ptr().add(16) as *const __m256i,
+        ));
+        let b_hi = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
+            b_chunk.as_ptr().add(16) as *const __m256i,
+        ));
+        acc = _mm512_dpwssd_epi32(acc, a_hi, b_hi);
     }
     let q0 = _mm512_extracti32x4_epi32::<0>(acc);
     let q1 = _mm512_extracti32x4_epi32::<1>(acc);
@@ -1049,7 +1063,7 @@ unsafe fn dot_i8i8_vnni_avx512(a: &[i8], b: &[i8]) -> f32 {
     for lane in lanes {
         sum += lane as i64;
     }
-    for index in (a_full.len() * 64).min(a.len())..a.len() {
+    for index in (a_full.len() * 32).min(a.len())..a.len() {
         sum += a[index] as i64 * b_tail[index] as i64;
     }
     sum as f32
@@ -1070,13 +1084,19 @@ unsafe fn dot_i8i8_vnni_avx(a: &[i8], b: &[i8]) -> f32 {
     unsafe {
     use std::arch::x86_64::*;
 
-    let (a_full, _a_tail) = a.as_chunks::<16>();
-    let (b_full, b_tail) = b.as_chunks::<16>();
+    let (a_full, _a_tail) = a.as_chunks::<8>();
+    let (b_full, b_tail) = b.as_chunks::<8>();
     let mut acc = _mm_setzero_si128();
+    // Same i16-domain route as the 512-bit kernel (vpdpbusd's second operand
+    // is unsigned; the paired quantization stores signed on both sides).
     for (a_chunk, b_chunk) in a_full.iter().zip(b_full.iter()) {
-        let a_vec = _mm_loadu_si128(a_chunk.as_ptr() as *const _);
-        let b_vec = _mm_loadu_si128(b_chunk.as_ptr() as *const _);
-        acc = _mm_dpbusd_epi32(acc, a_vec, b_vec);
+        let a_vec = _mm_cvtepi8_epi16(_mm_loadl_epi64(
+            a_chunk.as_ptr() as *const __m128i,
+        ));
+        let b_vec = _mm_cvtepi8_epi16(_mm_loadl_epi64(
+            b_chunk.as_ptr() as *const __m128i,
+        ));
+        acc = _mm_dpwssd_epi32(acc, a_vec, b_vec);
     }
     let lanes: [i32; 4] = [
         _mm_extract_epi32::<0>(acc),
@@ -1088,7 +1108,7 @@ unsafe fn dot_i8i8_vnni_avx(a: &[i8], b: &[i8]) -> f32 {
     for lane in lanes {
         sum += lane as i64;
     }
-    for index in a_full.len() * 16..a.len() {
+    for index in a_full.len() * 8..a.len() {
         sum += a[index] as i64 * b_tail[index] as i64;
     }
     sum as f32
