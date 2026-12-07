@@ -1022,7 +1022,7 @@ unsafe fn dot_i8i8_vnni_avx512(a: &[i8], b: &[i8]) -> f32 {
     use std::arch::x86_64::*;
 
     let (a_full, _a_tail) = a.as_chunks::<32>();
-    let (b_full, b_tail) = b.as_chunks::<32>();
+    let (b_full, _b_tail) = b.as_chunks::<32>();
     let mut acc = _mm512_setzero_si512();
     // vpdpwssd (i16·i16 → i32) instead of vpdpbusd (s8·u8 → i32): the paired
     // quantization stores BOTH sides as signed int8, and VNNI's byte dot
@@ -1061,7 +1061,7 @@ unsafe fn dot_i8i8_vnni_avx512(a: &[i8], b: &[i8]) -> f32 {
         sum += lane as i64;
     }
     for index in (a_full.len() * 32).min(a.len())..a.len() {
-        sum += a[index] as i64 * b_tail[index] as i64;
+        sum += a[index] as i64 * b[index] as i64;
     }
     sum as f32
     }
@@ -1082,7 +1082,7 @@ unsafe fn dot_i8i8_vnni_avx(a: &[i8], b: &[i8]) -> f32 {
     use std::arch::x86_64::*;
 
     let (a_full, _a_tail) = a.as_chunks::<8>();
-    let (b_full, b_tail) = b.as_chunks::<8>();
+    let (b_full, _b_tail) = b.as_chunks::<8>();
     let mut acc = _mm_setzero_si128();
     // Same i16-domain route as the 512-bit kernel (vpdpbusd's second operand
     // is unsigned; the paired quantization stores signed on both sides).
@@ -1106,7 +1106,7 @@ unsafe fn dot_i8i8_vnni_avx(a: &[i8], b: &[i8]) -> f32 {
         sum += lane as i64;
     }
     for index in a_full.len() * 8..a.len() {
-        sum += a[index] as i64 * b_tail[index] as i64;
+        sum += a[index] as i64 * b[index] as i64;
     }
     sum as f32
     }
