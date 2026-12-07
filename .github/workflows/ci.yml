@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux-test:
+    name: Linux — default features
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test (default features; suite is self-contained)
+        run: cargo test
+
+  linux-vulkan:
+    name: Linux — vulkan (glslc + lavapipe device)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install glslc (LunarG SDK) + the lavapipe software Vulkan device
+        run: |
+          wget -qO- https://packages.lunarg.com/lunarg-signing-key-pub.asc | \
+            sudo tee /etc/apt/trusted.gpg.d/lunarg.asc > /dev/null
+          sudo wget -qO /etc/apt/sources.list.d/lunarg-vulkan.list \
+            https://packages.lunarg.com/lunarg-vulkan-noble.list
+          sudo apt-get update
+          sudo apt-get install -y vulkan-sdk mesa-vulkan-drivers
+      - name: Test (vulkan feature; device-gated tests run on lavapipe)
+        run: |
+          cargo test --features vulkan
+          # The substrate lease protocol under concurrent churn (v1.3.4-patch3)
+          CHEETAH_TEST_VULKAN_LEASES=1 \
+            cargo test --features vulkan concurrent_leases -- --test-threads=1
+
+  linux-cpu-features:
+    name: Linux — CPU feature tiers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile gates for every CPU feature tier
+        run: |
+          cargo build --features avx2
+          cargo build --features avx512
+          cargo build --features avx-vnni
+          cargo build --features avx512-vnni
+      - name: Run the AVX-512/VNNI kernel tests when the runner CPU supports them
+        run: |
+          # Runner CPUs (Xeon 8370C / EPYC 9R14) carry AVX-512 + VNNI — these
+          # runs validate the 512-bit kernels on real hardware, which the dev
+          # fleet cannot do (see the avx512_kernels hardware-validation notes).
+          if grep -qm1 avx512f /proc/cpuinfo && grep -qm1 avx512_vnni /proc/cpuinfo; then
+            cargo test --features avx512-vnni --bin cheetah
+          else
+            echo "runner CPU lacks AVX-512/VNNI; compile gates only"
+          fi
+
+  macos-test:
+    name: macOS — build + test (exploratory)
+    runs-on: macos-latest
+    continue-on-error: true  # the POSIX C substrate is unverified on macOS; first runs report any gap
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
