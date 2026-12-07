@@ -38,10 +38,13 @@ vulkan = []
 # features enabled (compiler auto-vectorization + the runtime detection
 # short-circuits to true). OPT-IN — the resulting binary requires a CPU with
 # the feature (illegal instruction otherwise). Hierarchy: `avx512` implies
-# `avx2`; `avx512-vnni` implies `avx512` (adds the VNNI int8-dot instructions
-# on top of the AVX-512 width).
+# `avx2`; `avx512-vnni` implies `avx512` (adds the 512-bit VNNI int8-dot
+# instructions). `avx-vnni` is the 128-bit VNNI tier for CPUs with VNNI but
+# without AVX-512 (Alder Lake E-cores, Zen 5): it implies `avx2` and adds
+# the XMM vpdpbusd int8-dot instructions.
 avx2 = []
 avx512 = ["avx2"]
+avx-vnni = ["avx2"]
 avx512-vnni = ["avx512"]
 
 [profile.dev]

@@ -103,6 +103,10 @@ fn main() {
         println!("cargo:rustc-flag=-C");
         println!("cargo:rustc-flag=target-feature=+avx512vnni");
     }
+    if env::var_os("CARGO_FEATURE_AVX_VNNI").is_some() {
+        println!("cargo:rustc-flag=-C");
+        println!("cargo:rustc-flag=target-feature=+avxvnni");
+    }
 
     let registration_sources =
         discover_registrations(Path::new(MODEL_REGISTRY.source), "model registration");

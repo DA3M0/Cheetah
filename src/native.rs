@@ -929,6 +929,15 @@ pub mod vulkan {
     use std::sync::Mutex;
 
     static VULKAN_LOCK: Mutex<()> = Mutex::new(());
+/// Substrate lease count: every `initialize()` takes one lease, every
+/// `shutdown()` releases one — the backend is torn down only when the last
+/// lease holder releases. Parallel test threads (and any in-process caller)
+/// therefore never tear the substrate out from under each other; before the
+/// lease protocol, one test's shutdown cleared `g_vulkan.initialized` while
+/// another thread was mid-forward, producing random
+/// "vk_matmul called before successful initialization" failures under
+/// parallel test runs (reported on Intel Arc Pro 140T / Mesa ANV).
+static SUBSTRATE_LEASES: Mutex<usize> = Mutex::new(0);
 
     unsafe extern "C" {
         // Initializes the C Vulkan backend (device selection + memory pool).
@@ -1146,6 +1155,11 @@ pub mod vulkan {
             .map_err(|_| "Vulkan backend lock is poisoned.".to_string())?;
         let result = unsafe { init_vulkan_device() };
         if result == 0 {
+            // One lease per successful initialize; the C side early-returns
+            // when the substrate is already up, so repeated leases share it.
+            *SUBSTRATE_LEASES
+                .lock()
+                .map_err(|_| "Vulkan lease counter poisoned.".to_string())? += 1;
             Ok(())
         } else {
             Err("Vulkan backend initialization failed; see the native diagnostic above.".into())
@@ -1157,7 +1171,15 @@ pub mod vulkan {
         let _guard = VULKAN_LOCK
             .lock()
             .map_err(|_| "Vulkan backend lock is poisoned.".to_string())?;
-        unsafe { shutdown_vulkan_device() }
+        let mut leases = SUBSTRATE_LEASES
+            .lock()
+            .map_err(|_| "Vulkan lease counter poisoned.".to_string())?;
+        if *leases > 0 {
+            *leases -= 1;
+        }
+        if *leases == 0 {
+            unsafe { shutdown_vulkan_device() }
+        }
         Ok(())
     }
 
@@ -2141,5 +2163,69 @@ pub mod vulkan {
             shutdown().unwrap();
             assert_eq!(output, vec![19.0, 22.0, 43.0, 50.0]);
         }
+    }
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+mod substrate_lease_tests {
+    /// Concurrent lease stress: four threads each run the full
+    /// initialize → operator → shutdown cycle. Before the lease protocol,
+    /// one thread's shutdown cleared `g_vulkan.initialized` under a
+    /// concurrently-running forward, producing random
+    /// "vk_matmul called before successful initialization" failures
+    /// (reported on Intel Arc Pro 140T / Mesa ANV; device-gated like the
+    /// other device tests).
+    #[test]
+    fn concurrent_leases_keep_the_substrate_up() {
+        if std::env::var("CHEETAH_TEST_VULKAN_LEASES").is_err() {
+            eprintln!("skipping (set CHEETAH_TEST_VULKAN_LEASES=1 to run the substrate lease stress test)");
+            return;
+        }
+        crate::native::vulkan::initialize().expect("initial lease");
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        for _ in 0..4 {
+                            crate::native::vulkan::initialize().unwrap();
+                            // One real operator dispatch while other threads
+                            // cycle their own leases around it.
+                            let parameters = [10u32, 3, 0, 0, 0, 0, 0, 0]; // act.relu on 3 elements
+                            let x = [-2.0f32, 0.5, 3.0];
+                            let mut out = [0f32; 3];
+                            let sources: [*const std::os::raw::c_void; 5] = [
+                                x.as_ptr().cast(),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                            ];
+                            let destinations: [*mut std::os::raw::c_void; 5] = [
+                                out.as_mut_ptr().cast(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                            ];
+                            crate::native::vulkan::run_op_raw(
+                                parameters,
+                                sources,
+                                destinations,
+                                [12usize, 0, 0, 0, 0],
+                                3,
+                            )
+                            .expect("op dispatch must survive concurrent lease churn");
+                            crate::native::vulkan::shutdown().unwrap();
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().expect("stress thread panicked");
+            }
+        });
+        // The initial lease is still held: the substrate must be up, and a
+        // final release brings it down cleanly.
+        crate::native::vulkan::shutdown().unwrap();
     }
 }

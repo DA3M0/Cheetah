@@ -267,6 +267,14 @@ fn has_avx512() -> bool {
     true
 }
 
+/// Runtime 128-bit VNNI availability under the `avx-vnni` compile feature
+/// (implies `avx2`): XMM `vpdpbusd` for CPUs with VNNI but no AVX-512.
+#[cfg(feature = "avx-vnni")]
+#[allow(dead_code)]
+fn has_avx_vnni() -> bool {
+    true
+}
+
 #[doc(hidden)]
 #[cfg(all(test, target_arch = "x86_64", feature = "avx512"))]
 pub unsafe fn test_dot_row_bf16_avx512(row: &[u8], x: &[f32]) -> f32 {
@@ -277,6 +285,18 @@ pub unsafe fn test_dot_row_bf16_avx512(row: &[u8], x: &[f32]) -> f32 {
 #[cfg(all(test, target_arch = "x86_64", feature = "avx512"))]
 pub unsafe fn test_dot_i8_avx512(codes: &[i8], x: &[f32]) -> f32 {
     unsafe { dot_i8_f32_avx512(codes, x) }
+}
+
+#[doc(hidden)]
+#[cfg(all(test, target_arch = "x86_64", feature = "avx512-vnni"))]
+pub unsafe fn test_dot_i8i8_vnni_avx512(a: &[i8], b: &[i8]) -> f32 {
+    unsafe { dot_i8i8_vnni_avx512(a, b) }
+}
+
+#[doc(hidden)]
+#[cfg(all(test, target_arch = "x86_64", feature = "avx-vnni"))]
+pub unsafe fn test_dot_i8i8_vnni_avx(a: &[i8], b: &[i8]) -> f32 {
+    unsafe { dot_i8i8_vnni_avx(a, b) }
 }
 
 /// Row-parallel matrix-vector `y = W · x` over stored-precision weight bytes.
@@ -983,6 +1003,95 @@ unsafe fn dot_i8_f32_avx512(codes: &[i8], x: &[f32]) -> f32 {
         sum += *code as f32 * x[full.len() * 64 + index];
     }
     sum
+    }
+}
+
+/// VNNI int8×int8 dot (the paired-quantized dot core): 64 int8×int8
+/// products accumulated into 16 i32 lanes via `vpdpbusd`, then widened to
+/// f32. Real VNNI instructions with a scalar-reference test
+/// (`avx512_kernels::dot_i8i8_vnni_matches_scalar`); no production call
+/// site yet — the paired-quantized (int8×int8) dot path will consume it.
+///
+/// # Safety
+/// The crate must be compiled with the AVX-512 target features (the
+/// `avx512-vnni` feature).
+#[cfg(all(target_arch = "x86_64", feature = "avx512-vnni"))]
+#[allow(dead_code)]
+unsafe fn dot_i8i8_vnni_avx512(a: &[i8], b: &[i8]) -> f32 {
+    unsafe {
+    use std::arch::x86_64::*;
+
+    let (a_full, _a_tail) = a.as_chunks::<64>();
+    let (b_full, b_tail) = b.as_chunks::<64>();
+    let mut acc = _mm512_setzero_si512();
+    for (a_chunk, b_chunk) in a_full.iter().zip(b_full.iter()) {
+        for quarter in 0..4 {
+            let a_vec = _mm512_loadu_si512(a_chunk[quarter * 16..].as_ptr() as *const _);
+            let b_vec = _mm512_loadu_si512(b_chunk[quarter * 16..].as_ptr() as *const _);
+            acc = _mm512_dpbusd_epi32(acc, a_vec, b_vec);
+        }
+    }
+    let q0 = _mm512_extracti32x4_epi32::<0>(acc);
+    let q1 = _mm512_extracti32x4_epi32::<1>(acc);
+    let q2 = _mm512_extracti32x4_epi32::<2>(acc);
+    let q3 = _mm512_extracti32x4_epi32::<3>(acc);
+    let lanes: [i32; 16] = [
+        _mm_extract_epi32::<0>(q0), _mm_extract_epi32::<1>(q0),
+        _mm_extract_epi32::<2>(q0), _mm_extract_epi32::<3>(q0),
+        _mm_extract_epi32::<0>(q1), _mm_extract_epi32::<1>(q1),
+        _mm_extract_epi32::<2>(q1), _mm_extract_epi32::<3>(q1),
+        _mm_extract_epi32::<0>(q2), _mm_extract_epi32::<1>(q2),
+        _mm_extract_epi32::<2>(q2), _mm_extract_epi32::<3>(q2),
+        _mm_extract_epi32::<0>(q3), _mm_extract_epi32::<1>(q3),
+        _mm_extract_epi32::<2>(q3), _mm_extract_epi32::<3>(q3),
+    ];
+    let mut sum = 0i64;
+    for lane in lanes {
+        sum += lane as i64;
+    }
+    for index in (a_full.len() * 64).min(a.len())..a.len() {
+        sum += a[index] as i64 * b_tail[index] as i64;
+    }
+    sum as f32
+    }
+}
+
+/// VNNI int8×int8 dot, 128-bit tier (the `avx-vnni` compile feature): the
+/// XMM `vpdpbusd` for CPUs with VNNI but without AVX-512 — one instruction
+/// per 16 int8×int8 products, four i32 lanes accumulated. No production
+/// call site yet (same status as the 512-bit VNNI kernel).
+///
+/// # Safety
+/// The crate must be compiled with the AVX-VNNI target feature (the
+/// `avx-vnni` feature).
+#[cfg(all(target_arch = "x86_64", feature = "avx-vnni"))]
+#[allow(dead_code)]
+unsafe fn dot_i8i8_vnni_avx(a: &[i8], b: &[i8]) -> f32 {
+    unsafe {
+    use std::arch::x86_64::*;
+
+    let (a_full, _a_tail) = a.as_chunks::<16>();
+    let (b_full, b_tail) = b.as_chunks::<16>();
+    let mut acc = _mm_setzero_si128();
+    for (a_chunk, b_chunk) in a_full.iter().zip(b_full.iter()) {
+        let a_vec = _mm_loadu_si128(a_chunk.as_ptr() as *const _);
+        let b_vec = _mm_loadu_si128(b_chunk.as_ptr() as *const _);
+        acc = _mm_dpbusd_epi32(acc, a_vec, b_vec);
+    }
+    let lanes: [i32; 4] = [
+        _mm_extract_epi32::<0>(acc),
+        _mm_extract_epi32::<1>(acc),
+        _mm_extract_epi32::<2>(acc),
+        _mm_extract_epi32::<3>(acc),
+    ];
+    let mut sum = 0i64;
+    for lane in lanes {
+        sum += lane as i64;
+    }
+    for index in a_full.len() * 16..a.len() {
+        sum += a[index] as i64 * b_tail[index] as i64;
+    }
+    sum as f32
     }
 }
 
@@ -3527,6 +3636,35 @@ mod bench_q8 {
     }
 }
 
+#[cfg(all(test, target_arch = "x86_64", any(feature = "avx-vnni", feature = "avx512-vnni")))]
+mod vnni_kernels {
+        /// The VNNI int8×int8 dot vs the scalar reference. Self-gating: runs
+    /// only where the compiled tier's instructions execute.
+    #[test]
+    fn dot_i8i8_vnni_matches_scalar() {
+        let state = 0xfeed_beefu32;
+        let next = move |index: usize| {
+            let s = state.wrapping_add((index as u32).wrapping_mul(1013904223));
+            (s.wrapping_mul(1664525) >> 24) as i8
+        };
+        for cols in [1usize, 15, 16, 17, 63, 64, 65, 1024] {
+            let a: Vec<i8> = (0..cols).map(|i| next(i)).collect();
+            let b: Vec<i8> = (0..cols).map(|i| next(i + 1000)).collect();
+            let expected: i64 = a.iter().zip(b.iter()).map(|(x, y)| *x as i64 * *y as i64).sum();
+            #[cfg(feature = "avx512-vnni")]
+            {
+                let got = unsafe { crate::chat::native::ops::test_dot_i8i8_vnni_avx512(&a, &b) };
+                assert_eq!(got as i64, expected, "cols {cols}: vnni512 dot diverged");
+            }
+            #[cfg(all(feature = "avx-vnni", not(feature = "avx512-vnni")))]
+            {
+                let got = unsafe { crate::chat::native::ops::test_dot_i8i8_vnni_avx(&a, &b) };
+                assert_eq!(got as i64, expected, "cols {cols}: vnni128 dot diverged");
+            }
+        }
+    }
+
+}
 #[cfg(test)]
 mod tests {
     use super::*;
