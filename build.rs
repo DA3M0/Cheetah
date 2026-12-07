@@ -343,14 +343,22 @@ fn compile_vulkan(shaders: &[ShaderSource]) {
         .warnings(true)
         .extra_warnings(true);
 
+    // Flag conventions differ per driver binary: glslc targets Vulkan by
+    // default and infers the stage from the .comp extension; glslangValidator
+    // also infers the stage but needs `-V` to emit Vulkan-semantics SPIR-V.
+    let is_glslang = glslc.to_string_lossy().contains("glslang");
     for shader in shaders {
         let output_path = out_dir.join(&shader.output);
-        match Command::new(&glslc)
-            .args(["-fshader-stage=compute"])
+        let mut command = Command::new(&glslc);
+        if is_glslang {
+            command.arg("-V");
+        }
+        let status = command
             .arg(&shader.source)
             .arg("-o")
             .arg(&output_path)
-            .status()
+            .status();
+        match status
         {
             Ok(status) if status.success() => {
                 compiled.insert(shader.name.clone());

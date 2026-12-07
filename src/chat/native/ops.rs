@@ -1030,20 +1030,17 @@ unsafe fn dot_i8i8_vnni_avx512(a: &[i8], b: &[i8]) -> f32 {
     // signed route (vpmovsxbw sign-extends each i8 to i16; i8·i8 ≤ 16129 so
     // the i32 accumulation cannot overflow).
     for (a_chunk, b_chunk) in a_full.iter().zip(b_full.iter()) {
-        let a_lo = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
+        // One widened 32-i16 vector pair per 32-byte chunk: a single dpwssd
+        // covers all 32 codes (16 lanes × 2 products). (A second pass at
+        // +16 bytes re-read codes 16..32 and walked past the chunk — the
+        // bug CI's first hardware run caught.)
+        let a_wide = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
             a_chunk.as_ptr() as *const __m256i,
         ));
-        let b_lo = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
+        let b_wide = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
             b_chunk.as_ptr() as *const __m256i,
         ));
-        acc = _mm512_dpwssd_epi32(acc, a_lo, b_lo);
-        let a_hi = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
-            a_chunk.as_ptr().add(16) as *const __m256i,
-        ));
-        let b_hi = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
-            b_chunk.as_ptr().add(16) as *const __m256i,
-        ));
-        acc = _mm512_dpwssd_epi32(acc, a_hi, b_hi);
+        acc = _mm512_dpwssd_epi32(acc, a_wide, b_wide);
     }
     let q0 = _mm512_extracti32x4_epi32::<0>(acc);
     let q1 = _mm512_extracti32x4_epi32::<1>(acc);
