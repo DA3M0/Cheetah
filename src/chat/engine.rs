@@ -1936,16 +1936,17 @@ impl Engine {
             if !decoded.is_char_boundary(visible_end) {
                 return Err("Stop sequence split a decoded character.".into());
             }
-            if visible_end < emitted_text_len {
+            let emit_end = stable_emit_end(&decoded, emitted_text_len, visible_end);
+            if emit_end < emitted_text_len {
                 finish_reason = FinishReason::Stop;
                 break;
             }
-            let delta = &decoded[emitted_text_len..visible_end];
+            let delta = &decoded[emitted_text_len..emit_end];
             if capture_text {
                 answer.push_str(delta);
             }
             sink.push(delta)?;
-            emitted_text_len = visible_end;
+            emitted_text_len = emit_end;
             if stop_at.is_some() {
                 finish_reason = FinishReason::Stop;
                 break;
@@ -1972,6 +1973,39 @@ impl Engine {
             finish_reason,
         })
     }
+}
+
+/// Returns the longest byte offset `<= end` that is safe to stream out of an
+/// incremental decode: the tail of `text[..end]` is trimmed while it ends in
+/// a run of U+FFFD replacement characters.
+///
+/// Incremental tokenizer decode stands in one U+FFFD per still-unfinished
+/// byte of a multi-byte character split across tokens, and those bytes turn
+/// into the real character on the next token. Because a replacement
+/// character's byte length differs from the character it stands in for, byte
+/// offsets into the partially decoded string shift between tokens — so
+/// trailing replacements are unstable and must be held back. `emitted` (bytes
+/// already streamed) is never revisited, so the result stays at or after it.
+fn stable_emit_end(text: &str, emitted: usize, end: usize) -> usize {
+    let mut emit_end = end.min(text.len());
+    while emit_end > emitted && text.is_char_boundary(emit_end) {
+        let mut char_start = emit_end - 1;
+        while char_start > emitted && !text.is_char_boundary(char_start) {
+            char_start -= 1;
+        }
+        if !text.is_char_boundary(char_start) {
+            break;
+        }
+        if text[char_start..emit_end]
+            .chars()
+            .all(|c| c == char::REPLACEMENT_CHARACTER)
+        {
+            emit_end = char_start;
+        } else {
+            break;
+        }
+    }
+    emit_end
 }
 
 /// Resolves the weight paths and manifest stop markers for a model path
@@ -2558,6 +2592,43 @@ mod tests {
         let error = resolve_model_files(&directory).unwrap_err();
         assert!(error.contains("unsafe or unsupported shard path"));
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn stable_emit_end_holds_back_incomplete_multibyte_tail() {
+        // An emoji split across tokens: the lossy incremental decode stands
+        // in one U+FFFD per unfinished byte until the character completes.
+        let partial = "Привет! \u{FFFD}\u{FFFD}";
+        let complete = "Привет! 😊";
+        let emitted = stable_emit_end(partial, 0, partial.len());
+        assert_eq!(&partial[..emitted], "Привет! ");
+        let emitted = stable_emit_end(complete, emitted, complete.len());
+        assert_eq!(&complete[..emitted], complete);
+    }
+
+    #[test]
+    fn stable_emit_end_keeps_interior_replacements() {
+        let text = "a\u{FFFD}b";
+        assert_eq!(stable_emit_end(text, 0, text.len()), text.len());
+    }
+
+    #[test]
+    fn stable_emit_end_trims_before_stop_marker() {
+        let text = "hi\u{FFFD}\u{FFFD}<end>";
+        let end = text.find("<end>").unwrap();
+        assert_eq!(stable_emit_end(text, 0, end), "hi".len());
+    }
+
+    #[test]
+    fn stable_emit_end_never_revisits_emitted_prefix() {
+        let text = "ok\u{FFFD}\u{FFFD}";
+        assert_eq!(stable_emit_end(text, "ok".len(), text.len()), "ok".len());
+    }
+
+    #[test]
+    fn stable_emit_end_handles_ascii_unchanged() {
+        let text = "plain ascii output";
+        assert_eq!(stable_emit_end(text, 0, text.len()), text.len());
     }
 
     #[test]
