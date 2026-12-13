@@ -109,6 +109,56 @@ VkQueue vk_get_compute_queue(void);
 uint32_t vk_get_compute_queue_family_index(void);
 VkCommandPool vk_get_compute_command_pool(void);
 
+/* ---- Batched submission ----
+ *
+ * Records many operator dispatches into one primary command buffer and pays
+ * a single submit + fence wait at vk_batch_end. See the batch section of
+ * cheetah_vulkan.c for the full soundness contract: source host pointers are
+ * read at record time, destination host pointers are written after the
+ * fence, and vk_batch_alloc memory is freed at batch end. */
+
+#define VKB_SLOT_COUNT 5
+#define VKB_PIPELINE_QWEN 0u          /* 5 slots, 8 u32 push constants */
+#define VKB_PIPELINE_MATMUL_F32 1u    /* 3 slots, 4 u32 push constants */
+#define VKB_PIPELINE_MATMUL_BF16 2u   /* 3 slots, 4 u32 push constants */
+#define VKB_PIPELINE_SHARED 3u        /* shared_ops catalog, 5 slots */
+#define VKB_PIPELINE_MATMUL_QUANT_BASE 4u /* + weight-format code (4=q8, 5=q4) */
+
+typedef struct VkBatchSpan {
+    void *device;    /* pool pointer for this slot; NULL only for empty slots
+                        or when `handle` names a resident weight */
+    uint64_t handle; /* nonzero: bind the resident weight's buffer for this
+                        slot (matmul slot 1) instead of a pool pointer */
+    void *host;      /* sources: copied in at record time; destinations:
+                        copied out after the fence; NULL = neither */
+    size_t bytes;
+} VkBatchSpan;
+
+/* Starts recording a batch of at most max_ops dispatches. Returns 0 on
+ * success; -1 when the device is down or another batch is recording. */
+int vk_batch_begin(uint32_t max_ops);
+/* Allocates a transient pool range freed automatically at batch end. */
+void *vk_batch_alloc(size_t bytes);
+/* Records one dispatch. `sources`/`destinations` are VKB_SLOT_COUNT spans;
+ * slots beyond the pipeline's width (5 for qwen/shared, 3 for matmul) are
+ * ignored. group_count_* are workgroup counts, not invocations. */
+int vk_batch_dispatch(uint32_t pipeline,
+                      const uint32_t *parameters, uint32_t parameter_count,
+                      const VkBatchSpan *sources,
+                      const VkBatchSpan *destinations,
+                      uint32_t group_count_x, uint32_t group_count_y);
+/* Records a device-to-device copy inside the pool (both operands must be
+ * vk_alloc_vram / vk_batch_alloc pointers). */
+int vk_batch_copy(void *destination, const void *source, size_t bytes);
+/* Submits the batch, waits, performs the recorded host copy-backs, frees the
+ * transient allocations. Returns 0 on success. */
+int vk_batch_end(void);
+/* Discards a recording batch without submitting (failure paths). */
+void vk_batch_abort(void);
+/* Registers a device -> host copy performed after the batch fence (reading a
+ * batch-produced span on the host without binding it as an op destination). */
+int vk_batch_readback(const void *device, void *host, size_t bytes);
+
 #ifdef __cplusplus
 }
 #endif

@@ -754,8 +754,10 @@ fn llama_vulkan_loader(
 
 #[cfg(feature = "vulkan")]
 use crate::chat::vulkan::context::{
-    GpuKvCache, apply_activation, page_linear, validate_sequence,
+    Activation, GpuKvCache, apply_activation, page_linear, validate_sequence,
 };
+#[cfg(feature = "vulkan")]
+use crate::chat::vulkan::batch::{Batch, Span};
 #[cfg(feature = "vulkan")]
 use crate::chat::vulkan::transformer::VulkanTransformerConfig;
 #[cfg(feature = "vulkan")]
@@ -789,6 +791,12 @@ pub(crate) struct LlamaVulkanExecutor {
     layers: Vec<LlamaVulkanLayer>,
     final_norm: WeightData,
     lm_head: WeightData,
+    /// Lazily-uploaded resident copy of the embedding table for the batched
+    /// decode path: a per-forward host upload of the full table (the eager
+    /// path's behavior) dwarfs every other cost at real vocabulary sizes, so
+    /// the batched path binds the table by handle when the backend can serve
+    /// it (BF16; f32/f16 keep the per-forward upload).
+    embedding_slot: Option<crate::chat::vulkan::weights::VulkanWeightSlot>,
 }
 
 #[cfg(feature = "vulkan")]
@@ -923,6 +931,7 @@ impl LlamaVulkanExecutor {
             layers,
             final_norm,
             lm_head,
+            embedding_slot: None,
         })
     }
 
@@ -935,6 +944,9 @@ impl LlamaVulkanExecutor {
 
     /// The llama decode graph: validate, gather embeddings as a shader, then
     /// per layer the block above; final norm + lm head on the last position.
+    /// Decode and small chunks take the batched path (two submissions per
+    /// layer, issue #3) when every layer weight lives in the Ant VRAM
+    /// bucket; anything else runs the eager per-operator graph below.
     fn forward(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
         let cached_elements = self
             .layers
@@ -950,6 +962,9 @@ impl LlamaVulkanExecutor {
             self.config.head_dim,
             cached_elements,
         )?;
+        if sequence <= 64 && self.batched_forward_ready() {
+            return self.forward_batched(tokens, offset, sequence);
+        }
         let hidden = self.config.hidden_size;
         // Ant op 8: embedding gather runs as a Vulkan shader (no embedding
         // scale — llama has none).
@@ -1026,6 +1041,186 @@ impl LlamaVulkanExecutor {
             .linear(&normalized, 1, hidden, self.config.vocab_size)
     }
 
+    /// Whether the batched decode path can serve the next forward: every
+    /// layer linear must live in the Ant VRAM bucket (a streaming weight
+    /// needs per-column host stitching a recorded batch cannot express) and
+    /// `CHEETAH_VK_BATCH=0` opts out (the parity harness compares the two
+    /// paths through it).
+    fn batched_forward_ready(&self) -> bool {
+        if std::env::var("CHEETAH_VK_BATCH").is_ok_and(|value| value == "0") {
+            return false;
+        }
+        self.layers.iter().all(|layer| {
+            [
+                &layer.q_proj,
+                &layer.k_proj,
+                &layer.v_proj,
+                &layer.o_proj,
+                &layer.gate,
+                &layer.up,
+                &layer.down,
+            ]
+            .iter()
+            .all(|linear| linear.slot.is_some())
+        })
+    }
+
+    /// The batched forward (issue #3): the eager graph's per-operator
+    /// submit/wait cycle becomes two recorded submissions per layer — the
+    /// attention block (norm, q/k/v, rope; k/v rows read back for the host KV
+    /// append) and the attention+MLP block (attention, o_proj, both
+    /// residuals, post-norm, gate/up/activation/down). Only the activations
+    /// cross a batch boundary (a few KiB per decode step); every intermediate
+    /// stays device-side. The lm head stays eager (its output is the forward
+    /// result and it has no Ant slot).
+    fn forward_batched(
+        &mut self,
+        tokens: &[u32],
+        offset: usize,
+        sequence: usize,
+    ) -> Result<Vec<f32>, String> {
+        let cfg = &self.config;
+        let hidden = cfg.hidden_size;
+        let q_heads = cfg.num_attention_heads;
+        let kv_heads = cfg.num_key_value_heads;
+        let head_dim = cfg.head_dim;
+        let q_dim = q_heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let rms_norm_eps = cfg.rms_norm_eps;
+        let activation = cfg.activation;
+        let embedding_scale = cfg.features.embedding_scale;
+        let rope_freqs = crate::chat::native::ops::scaled_freqs(
+            cfg.rope_theta,
+            head_dim,
+            &cfg.rope_scaling,
+        );
+        // Bind the embedding table once (resident BF16 upload); f32/f16 keep
+        // the per-forward host upload the eager path pays.
+        if self.embedding_slot.is_none() {
+            self.embedding_slot =
+                crate::chat::vulkan::weights::upload_slot("model.embed_tokens.weight", &self.embedding, 0);
+        }
+        let (table_ptr, table_format, table_elements) = self.embedding.ffi_parts();
+        let table_span = match &self.embedding_slot {
+            Some(slot) => Span::resident(slot.handle),
+            None => {
+                let element_size = if table_format == 0 { 4 } else { 2 };
+                Span::uploaded(
+                    table_ptr,
+                    table_elements * element_size,
+                )
+            }
+        };
+
+        // Embedding gather; the activations cross to host for the first
+        // per-layer batch.
+        let mut batch = Batch::begin(8)?;
+        let activations = batch.gather(
+            tokens,
+            &table_span,
+            table_format,
+            hidden,
+            embedding_scale,
+        )?;
+        let mut activations_host = vec![0.0f32; sequence * hidden];
+        batch.readback(&activations, &mut activations_host)?;
+        batch.end()?;
+
+        for (layer_index, layer) in self.layers.iter_mut().enumerate() {
+            // --- Batch A: input norm, q/k/v projections (+biases), rope. ---
+            let mut batch = Batch::begin(16)?;
+            let act = batch.source_from_host(&activations_host)?;
+            let residual = batch.alloc_f32(sequence * hidden)?;
+            batch.copy(&residual, &act)?;
+            let normed = batch.rms_norm(&layer.input_norm, &act, sequence, hidden, rms_norm_eps)?;
+            let q = batch.linear_resident(&layer.q_proj, &normed, sequence)?;
+            let q = batch.linear_bias(&layer.q_proj, &q, sequence)?;
+            let k = batch.linear_resident(&layer.k_proj, &normed, sequence)?;
+            let k = batch.linear_bias(&layer.k_proj, &k, sequence)?;
+            let v = batch.linear_resident(&layer.v_proj, &normed, sequence)?;
+            let v = batch.linear_bias(&layer.v_proj, &v, sequence)?;
+            let (q, k) = batch.rotary(
+                &q,
+                &k,
+                sequence,
+                offset,
+                q_heads,
+                kv_heads,
+                head_dim,
+                head_dim,
+                &rope_freqs,
+            )?;
+            let mut q_host = vec![0.0f32; q_dim * sequence];
+            let mut k_host = vec![0.0f32; kv_dim * sequence];
+            let mut v_host = vec![0.0f32; kv_dim * sequence];
+            let mut residual_host = vec![0.0f32; sequence * hidden];
+            batch.readback(&q, &mut q_host)?;
+            batch.readback(&k, &mut k_host)?;
+            batch.readback(&v, &mut v_host)?;
+            batch.readback(&residual, &mut residual_host)?;
+            batch.end()?;
+
+            // Host side: the rotated keys/values join the layer's cache; the
+            // attention shader reads the cache from host at record time.
+            layer.kv.append(&k_host, &v_host);
+
+            // --- Batch B: attention, o_proj, both residuals, post-norm, MLP.
+            let mut batch = Batch::begin(16)?;
+            let q_span = batch.source_from_host(&q_host)?;
+            let attention = batch.attention(
+                &q_span,
+                &layer.kv.keys,
+                &layer.kv.values,
+                sequence,
+                offset,
+                offset + sequence,
+                q_heads,
+                kv_heads,
+                head_dim,
+                cfg.window_for_layer(layer_index),
+            )?;
+            let projected = batch.linear_resident(&layer.o_proj, &attention, sequence)?;
+            let projected = batch.linear_bias(&layer.o_proj, &projected, sequence)?;
+            let residual_span = batch.source_from_host(&residual_host)?;
+            let activated_input = batch.add(&residual_span, &projected)?;
+            let mlp_residual = batch.alloc_f32(sequence * hidden)?;
+            batch.copy(&mlp_residual, &activated_input)?;
+            let normed = batch.rms_norm(
+                &layer.post_attention_norm,
+                &activated_input,
+                sequence,
+                hidden,
+                rms_norm_eps,
+            )?;
+            let gate = batch.linear_resident(&layer.gate, &normed, sequence)?;
+            let up = batch.linear_resident(&layer.up, &normed, sequence)?;
+            let activated = match activation {
+                Activation::Silu => batch.silu_mul(&gate, &up)?,
+                Activation::Gelu => {
+                    batch.gelu_mul(&gate, &up, false)?
+                }
+                Activation::NewGelu => {
+                    batch.gelu_mul(&gate, &up, true)?
+                }
+            };
+            let feed_forward = batch.linear_resident(&layer.down, &activated, sequence)?;
+            let output = batch.add(&mlp_residual, &feed_forward)?;
+            batch.readback(&output, &mut activations_host)?;
+            batch.end()?;
+        }
+
+        // Final norm on the last position, then the eager lm head (its
+        // result is the forward's return value and it carries no Ant slot).
+        let last_row = activations_host[(sequence - 1) * hidden..].to_vec();
+        let mut batch = Batch::begin(4)?;
+        let last = batch.source_from_host(&last_row)?;
+        let normalized = batch.rms_norm(&self.final_norm, &last, 1, hidden, rms_norm_eps)?;
+        let mut normed_host = vec![0.0f32; hidden];
+        batch.readback(&normalized, &mut normed_host)?;
+        batch.end()?;
+        self.lm_head.linear(&normed_host, 1, hidden, self.config.vocab_size)
+    }
+
     /// Ant bucketing: page one weight tensor between the GPU bucket and the
     /// host-streaming bucket through the shared paging primitive.
     fn page_weight(&mut self, unit_id: &str, resident: bool) -> bool {
@@ -1080,3 +1275,163 @@ impl AntTierControl for LlamaVulkanExecutor {
         self.page_weight(unit_id, false)
     }
 }
+
+#[cfg(all(test, feature = "vulkan"))]
+mod batched_parity_tests {
+    use super::*;
+    use crate::chat::registry::{self, ModelForward as _};
+    use std::collections::BTreeMap;
+
+    /// Writes a tiny BF16 llama checkpoint: every tensor (and embedding row)
+    /// carries a distinct deterministic pattern so the two decode paths must
+    /// reproduce the same arithmetic to agree.
+    pub(crate) fn write_fixture(directory: &std::path::Path) {
+        let config = r#"{
+            "model_type": "llama",
+            "architectures": ["LlamaForCausalLM"],
+            "vocab_size": 32,
+            "hidden_size": 8,
+            "intermediate_size": 12,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "hidden_act": "silu",
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 10000.0,
+            "tie_word_embeddings": false,
+            "max_position_embeddings": 64
+        }"#;
+        std::fs::create_dir_all(directory).unwrap();
+        std::fs::write(directory.join("config.json"), config).unwrap();
+
+        let pattern = |len: usize, seed: f32| -> Vec<u16> {
+            (0..len)
+                .map(|index| {
+                    half::bf16::from_f32((index as f32 * 1.7 + seed).sin() * 0.6).to_bits()
+                })
+                .collect()
+        };
+        let mut tensors: Vec<(String, Vec<usize>, Vec<u16>)> = vec![
+            ("model.embed_tokens.weight".into(), vec![32, 8], pattern(32 * 8, 0.3)),
+            ("model.norm.weight".into(), vec![8], pattern(8, 1.1)),
+            ("lm_head.weight".into(), vec![32, 8], pattern(32 * 8, 2.7)),
+        ];
+        for layer in 0..2usize {
+            let prefix = format!("model.layers.{layer}.");
+            tensors.push((
+                format!("{prefix}input_layernorm.weight"),
+                vec![8],
+                pattern(8, 3.0 + layer as f32),
+            ));
+            tensors.push((
+                format!("{prefix}post_attention_layernorm.weight"),
+                vec![8],
+                pattern(8, 4.0 + layer as f32),
+            ));
+            for name in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+                tensors.push((
+                    format!("{prefix}self_attn.{name}.weight"),
+                    vec![8, 8],
+                    pattern(64, 5.0 + layer as f32 + name.len() as f32),
+                ));
+            }
+            tensors.push((format!("{prefix}mlp.gate_proj.weight"), vec![12, 8], pattern(96, 7.0)));
+            tensors.push((format!("{prefix}mlp.up_proj.weight"), vec![12, 8], pattern(96, 8.0)));
+            tensors.push((format!("{prefix}mlp.down_proj.weight"), vec![8, 12], pattern(96, 9.0)));
+        }
+        let views: Vec<(String, safetensors::tensor::TensorView<'static>)> = tensors
+            .into_iter()
+            .map(|(name, shape, bits)| {
+                let leaked: &'static [u8] =
+                    Box::leak(bits.into_iter().flat_map(|b| b.to_le_bytes()).collect::<Vec<u8>>().into_boxed_slice());
+                (
+                    name,
+                    safetensors::tensor::TensorView::new(
+                        safetensors::Dtype::BF16,
+                        shape,
+                        leaked,
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        std::fs::write(
+            directory.join("model.safetensors"),
+            safetensors::serialize(views, None).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Loads the fixture through the registration table with every layer
+    /// linear planned into the VRAM bucket (the batched path's requirement)
+    /// and runs one forward under the given CHEETAH_VK_BATCH setting.
+    fn run_forward(batch_enabled: bool) -> Vec<f32> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("cheetah-batch-parity-{nonce}"));
+        write_fixture(&base);
+        // SAFETY: test-scoped process env mutation; single-threaded test.
+        unsafe { std::env::set_var("CHEETAH_VK_BATCH", if batch_enabled { "1" } else { "0" }) };
+        crate::native::init_model(&base, &base).unwrap();
+        cheetah::native::vulkan::initialize().unwrap();
+        cheetah::native::vulkan::prepare().unwrap();
+        let paths: Vec<std::path::PathBuf> =
+            std::fs::read_dir(base.join(".cheetah/weights"))
+                .unwrap()
+                .filter_map(|entry| entry.ok().map(|e| e.path()))
+                .collect();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(base.join("config.json")).unwrap()).unwrap();
+        let mut plan = BTreeMap::new();
+        for layer in 0..2usize {
+            for unit in [
+                "self_attn.q_proj",
+                "self_attn.k_proj",
+                "self_attn.v_proj",
+                "self_attn.o_proj",
+                "mlp.gate_proj",
+                "mlp.up_proj",
+                "mlp.down_proj",
+            ] {
+                plan.insert(
+                    format!("model.layers.{layer}.{unit}.weight"),
+                    "vram".to_string(),
+                );
+            }
+        }
+        let registry::BackendLoader::Vulkan(load) =
+            registry::backend_loader_for_architecture("llama", "vulkan")
+                .expect("llama registers a vulkan backend")
+        else {
+            unreachable!()
+        };
+        let mut model = load(&paths, &[], raw, &plan).unwrap();
+        let logits = model.forward(&[3u32, 17], 0).unwrap();
+        // SAFETY: test-scoped process env mutation.
+        unsafe { std::env::remove_var("CHEETAH_VK_BATCH") };
+        let _ = std::fs::remove_dir_all(&base);
+        cheetah::native::vulkan::shutdown().unwrap();
+        logits
+    }
+
+    /// The batched decode graph must reproduce the eager per-operator graph
+    /// bit-for-bit-in-spirit: both run the same shaders in the same order, so
+    /// logits agree to BF16 epsilon.
+    #[test]
+    #[ignore = "requires a Vulkan compute device"]
+    fn batched_forward_matches_eager_reference() {
+        let eager = run_forward(false);
+        let batched = run_forward(true);
+        assert_eq!(eager.len(), batched.len());
+        for (index, (eager_value, batched_value)) in eager.iter().zip(&batched).enumerate() {
+            let difference = (eager_value - batched_value).abs();
+            assert!(
+                difference <= 1e-3,
+                "logit {index}: eager {eager_value} vs batched {batched_value} (|d| = {difference})"
+            );
+        }
+    }
+}
+

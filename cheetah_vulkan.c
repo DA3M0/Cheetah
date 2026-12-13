@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define CHEETAH_DEFAULT_POOL_SIZE ((VkDeviceSize)800 * 1024 * 1024)
 #define CHEETAH_POOL_ENV "CHEETAH_VRAM_POOL_SIZE"
@@ -91,6 +92,83 @@ static const struct QuantFormatInfo {
     {4U, "CHEETAH_MATMUL_Q8_SPV", CHEETAH_DEFAULT_MATMUL_Q8_SPV},
     {5U, "CHEETAH_MATMUL_Q4_SPV", CHEETAH_DEFAULT_MATMUL_Q4_SPV},
 };
+
+/* ---- CHEETAH_VK_PROFILE: per-substrate dispatch statistics ----
+ *
+ * The counters are always maintained (a handful of adds per dispatch, all on
+ * paths already serialized by the dispatch lock); CHEETAH_VK_PROFILE=1 only
+ * gates the shutdown report. They exist to measure the dispatch-limited
+ * decode floor reported in issue #3: op_calls vs submits is the batching
+ * factor, upload/copyback bytes are the host round-trip traffic. */
+static struct VkProfileCounters {
+    unsigned long long op_calls;       /* operator dispatches (eager + recorded) */
+    unsigned long long submits;        /* vkQueueSubmit calls */
+    unsigned long long upload_bytes;   /* host -> device memcpy bytes */
+    unsigned long long copyback_bytes; /* device -> host memcpy bytes */
+    unsigned long long wait_ns;        /* time spent inside vkWaitForFences */
+} g_vk_profile;
+
+static int vk_profile_enabled(void) {
+    const char *value = getenv("CHEETAH_VK_PROFILE");
+    return value != NULL && value[0] != '\0' && value[0] != '0';
+}
+
+static void profile_wait_begin(struct timespec *start) {
+    clock_gettime(CLOCK_MONOTONIC, start);
+}
+
+static void profile_wait_end(const struct timespec *start) {
+    struct timespec end;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    g_vk_profile.wait_ns +=
+        (unsigned long long)(end.tv_sec - start->tv_sec) * 1000000000ULL +
+        (unsigned long long)(end.tv_nsec - start->tv_nsec);
+}
+
+/* Instrumented memcpy wrappers: every host<->device data movement in the
+ * dispatch paths funnels through these two so the counters stay honest. */
+static void profile_upload(void *device, const void *host, size_t bytes) {
+    memcpy(device, host, bytes);
+    g_vk_profile.upload_bytes += (unsigned long long)bytes;
+}
+
+static void profile_copyback(void *host, const void *device, size_t bytes) {
+    memcpy(host, device, bytes);
+    g_vk_profile.copyback_bytes += (unsigned long long)bytes;
+}
+
+/* Waits for one fence and counts the submission it retires. Every wait site
+ * in this file immediately follows a successful vkQueueSubmit, so counting
+ * here keeps op_calls/submits honest without touching six call sites. */
+static VkResult profile_wait_fences(VkDevice device, VkFence fence) {
+    struct timespec start;
+    VkResult result;
+    profile_wait_begin(&start);
+    result = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+    profile_wait_end(&start);
+    g_vk_profile.submits += 1;
+    return result;
+}
+
+static void profile_submit_report(void) {
+    double wait_seconds;
+    if (!vk_profile_enabled() || g_vk_profile.op_calls == 0) {
+        return;
+    }
+    wait_seconds = (double)g_vk_profile.wait_ns / 1e9;
+    CHEETAH_FPRINTF(stderr, CHEETAH_COLOR_CYAN,
+                    "cheetah-vulkan profile: %llu ops / %llu submits "
+                    "(%.2fx batching), %.1f MiB up / %.1f MiB down, "
+                    "%.3f s in fence waits\n",
+                    g_vk_profile.op_calls, g_vk_profile.submits,
+                    g_vk_profile.submits != 0
+                        ? (double)g_vk_profile.op_calls /
+                              (double)g_vk_profile.submits
+                        : 0.0,
+                    (double)g_vk_profile.upload_bytes / (1024.0 * 1024.0),
+                    (double)g_vk_profile.copyback_bytes / (1024.0 * 1024.0),
+                    wait_seconds);
+}
 
 static const struct QuantFormatInfo *quant_format_info(uint32_t weight_format) {
     size_t index;
@@ -391,6 +469,9 @@ static void free_allocator_metadata(void) {
 }
 
 static void destroy_vulkan_state(int wait_for_device) {
+    /* A batch still recording holds transient pool allocations and a live
+     * command buffer; discard it before the pool goes away. */
+    vk_batch_abort();
     if (g_vulkan.device != VK_NULL_HANDLE) {
         if (wait_for_device) {
             VkResult result = vkDeviceWaitIdle(g_vulkan.device);
@@ -600,6 +681,7 @@ int init_vulkan_device(void) {
 }
 
 void shutdown_vulkan_device(void) {
+    profile_submit_report();
     destroy_vulkan_state(1);
 }
 
@@ -1158,6 +1240,7 @@ static int run_qwen_compute(const void *const sources[5],
         return -1;
     }
     matmul_lock();
+    g_vk_profile.op_calls += 1;
     if (ensure_qwen_pipeline() != 0) goto cleanup;
     for (i = 0; i < 5; ++i) {
         size_t allocation_size;
@@ -1175,7 +1258,7 @@ static int run_qwen_compute(const void *const sources[5],
         device_buffers[i] = vk_alloc_vram(allocation_size);
         if (device_buffers[i] == NULL) goto cleanup;
         if (sources[i] != NULL && byte_sizes[i] > 0) {
-            memcpy(device_buffers[i], sources[i], byte_sizes[i]);
+            profile_upload(device_buffers[i], sources[i], byte_sizes[i]);
         } else {
             memset(device_buffers[i], 0, allocation_size);
         }
@@ -1261,12 +1344,13 @@ static int run_qwen_compute(const void *const sources[5],
     result = vkQueueSubmit(g_vulkan.compute_queue, 1, &submit_info, fence);
     if (check_vk_result(result, "vkQueueSubmit(qwen)") != 0) goto cleanup;
     submitted = 1;
-    result = vkWaitForFences(g_vulkan.device, 1, &fence, VK_TRUE, UINT64_MAX);
+    result = profile_wait_fences(g_vulkan.device, fence);
     if (check_vk_result(result, "vkWaitForFences(qwen)") != 0) goto cleanup;
     completed = 1;
     for (i = 0; i < 5; ++i) {
         if (destinations[i] != NULL && byte_sizes[i] > 0) {
-            memcpy(destinations[i], device_buffers[i], byte_sizes[i]);
+            profile_copyback(destinations[i], device_buffers[i],
+                             byte_sizes[i]);
         }
     }
     status = 0;
@@ -1393,6 +1477,7 @@ static int run_op_compute(const char *custom_shader_env,
         return -1;
     }
     matmul_lock();
+    g_vk_profile.op_calls += 1;
     if (ensure_qwen_pipeline() != 0) goto cleanup;
     pipeline = g_qwen_pipeline;
     if (custom_shader_env != NULL) {
@@ -1415,7 +1500,7 @@ static int run_op_compute(const char *custom_shader_env,
         device_buffers[i] = vk_alloc_vram(allocation_size);
         if (device_buffers[i] == NULL) goto cleanup;
         if (sources[i] != NULL && byte_sizes[i] > 0) {
-            memcpy(device_buffers[i], sources[i], byte_sizes[i]);
+            profile_upload(device_buffers[i], sources[i], byte_sizes[i]);
         } else {
             memset(device_buffers[i], 0, allocation_size);
         }
@@ -1498,12 +1583,13 @@ static int run_op_compute(const char *custom_shader_env,
     result = vkQueueSubmit(g_vulkan.compute_queue, 1, &submit_info, fence);
     if (check_vk_result(result, "vkQueueSubmit(op)") != 0) goto cleanup;
     submitted = 1;
-    result = vkWaitForFences(g_vulkan.device, 1, &fence, VK_TRUE, UINT64_MAX);
+    result = profile_wait_fences(g_vulkan.device, fence);
     if (check_vk_result(result, "vkWaitForFences(op)") != 0) goto cleanup;
     completed = 1;
     for (i = 0; i < 5; ++i) {
         if (destinations[i] != NULL && byte_sizes[i] > 0) {
-            memcpy(destinations[i], device_buffers[i], byte_sizes[i]);
+            profile_copyback(destinations[i], device_buffers[i],
+                             byte_sizes[i]);
         }
     }
     status = 0;
@@ -1844,6 +1930,7 @@ static int vk_matmul_impl(const float *a, const void *b, float *c,
     }
 
     matmul_lock();
+    g_vk_profile.op_calls += 1;
     if (ensure_matmul_pipeline(weight_format != 0) != 0) {
         goto cleanup;
     }
@@ -1853,9 +1940,9 @@ static int vk_matmul_impl(const float *a, const void *b, float *c,
     if (device_a == NULL || device_b == NULL || device_c == NULL) {
         goto cleanup;
     }
-    memcpy(device_a, a, bytes_a);
+    profile_upload(device_a, a, bytes_a);
     memset(device_b, 0, bytes_b);
-    memcpy(device_b, b, weight_format != 0
+    profile_upload(device_b, b, weight_format != 0
                             ? (size_t)k * (size_t)n * sizeof(uint16_t)
                             : bytes_b);
     memset(device_c, 0, bytes_c);
@@ -1967,12 +2054,12 @@ static int vk_matmul_impl(const float *a, const void *b, float *c,
         goto cleanup;
     }
     submitted = 1;
-    result = vkWaitForFences(g_vulkan.device, 1, &fence, VK_TRUE, UINT64_MAX);
+    result = profile_wait_fences(g_vulkan.device, fence);
     if (check_vk_result(result, "vkWaitForFences(matmul)") != 0) {
         goto cleanup;
     }
     wait_succeeded = 1;
-    memcpy(c, device_c, bytes_c);
+    profile_copyback(c, device_c, bytes_c);
     status = 0;
 
 cleanup:
@@ -2400,6 +2487,7 @@ int vk_matmul_bf16_transposed_resident_checked(uint64_t weight_handle,
     }
 
     matmul_lock();
+    g_vk_profile.op_calls += 1;
     if (ensure_matmul_pipeline(1) != 0) {
         matmul_unlock();
         return -1;
@@ -2411,7 +2499,7 @@ int vk_matmul_bf16_transposed_resident_checked(uint64_t weight_handle,
     if (device_a == NULL || device_c == NULL) {
         goto cleanup;
     }
-    memcpy(device_a, a, (size_t)bytes_a);
+    profile_upload(device_a, a, (size_t)bytes_a);
     memset(device_c, 0, (size_t)bytes_c);
     if (vk_get_vram_allocation(device_a, &pool_buffer, &offset_a, &size_a) !=
             0 ||
@@ -2518,12 +2606,11 @@ int vk_matmul_bf16_transposed_resident_checked(uint64_t weight_handle,
         goto cleanup;
     }
     submitted = 1;
-    if (vkWaitForFences(g_vulkan.device, 1, &fence, VK_TRUE, UINT64_MAX) !=
-        VK_SUCCESS) {
+    if (profile_wait_fences(g_vulkan.device, fence) != VK_SUCCESS) {
         goto cleanup;
     }
     wait_succeeded = 1;
-    memcpy(c, device_c, (size_t)bytes_c);
+    profile_copyback(c, device_c, (size_t)bytes_c);
     status = 0;
 
 cleanup:
@@ -2849,6 +2936,7 @@ static int vk_matmul_quant_transposed_checked(const float *a,
     groups_y = ((uint32_t)m + 15U) / 16U;
 
     matmul_lock();
+    g_vk_profile.op_calls += 1;
     if (*pipeline_slot == VK_NULL_HANDLE &&
         ensure_matmul_quant_pipeline(format) != 0) {
         matmul_unlock();
@@ -2862,8 +2950,8 @@ static int vk_matmul_quant_transposed_checked(const float *a,
     if (device_a == NULL || device_b == NULL || device_c == NULL) {
         goto cleanup;
     }
-    memcpy(device_a, a, (size_t)bytes_a);
-    memcpy(device_b, quantized, (size_t)bytes_b);
+    profile_upload(device_a, a, (size_t)bytes_a);
+    profile_upload(device_b, quantized, (size_t)bytes_b);
     memset(device_c, 0, (size_t)bytes_c);
     if (vk_get_vram_allocation(device_a, &pool_buffer, &offset_a, &size_a) != 0 ||
         vk_get_vram_allocation(device_b, &pool_buffer, &offset_b, &size_b) != 0 ||
@@ -2966,12 +3054,11 @@ static int vk_matmul_quant_transposed_checked(const float *a,
         goto cleanup;
     }
     submitted = 1;
-    if (vkWaitForFences(g_vulkan.device, 1, &fence, VK_TRUE, UINT64_MAX) !=
-        VK_SUCCESS) {
+    if (profile_wait_fences(g_vulkan.device, fence) != VK_SUCCESS) {
         goto cleanup;
     }
     wait_succeeded = 1;
-    memcpy(c, device_c, (size_t)bytes_c);
+    profile_copyback(c, device_c, (size_t)bytes_c);
     status = 0;
 
 cleanup:
@@ -3283,6 +3370,7 @@ static int vk_matmul_quant_transposed_resident_checked(uint64_t weight_handle,
     pipeline_slot =
         format != NULL ? quant_pipeline_slot(weight->weight_format) : NULL;
     matmul_lock();
+    g_vk_profile.op_calls += 1;
     if (pipeline_slot == NULL ||
         (*pipeline_slot == VK_NULL_HANDLE &&
          ensure_matmul_quant_pipeline(format) != 0)) {
@@ -3296,7 +3384,7 @@ static int vk_matmul_quant_transposed_resident_checked(uint64_t weight_handle,
     if (device_a == NULL || device_c == NULL) {
         goto cleanup;
     }
-    memcpy(device_a, a, (size_t)bytes_a);
+    profile_upload(device_a, a, (size_t)bytes_a);
     memset(device_c, 0, (size_t)bytes_c);
     if (vk_get_vram_allocation(device_a, &pool_buffer, &offset_a, &size_a) !=
             0 ||
@@ -3396,12 +3484,11 @@ static int vk_matmul_quant_transposed_resident_checked(uint64_t weight_handle,
         goto cleanup;
     }
     submitted = 1;
-    if (vkWaitForFences(g_vulkan.device, 1, &fence, VK_TRUE, UINT64_MAX) !=
-        VK_SUCCESS) {
+    if (profile_wait_fences(g_vulkan.device, fence) != VK_SUCCESS) {
         goto cleanup;
     }
     wait_succeeded = 1;
-    memcpy(c, device_c, (size_t)bytes_c);
+    profile_copyback(c, device_c, (size_t)bytes_c);
     status = 0;
 
 cleanup:
@@ -3428,4 +3515,574 @@ cleanup:
     (void)submitted;
     (void)wait_succeeded;
     return status;
+}
+
+/* ---- Batched submission ----
+ *
+ * A batch records many operator dispatches into one primary command buffer
+ * and pays a single submit + fence wait for all of them. Two submission
+ * rounds per decoder layer instead of one per operator removes the
+ * launch-overhead floor that made Vulkan decode dispatch-limited
+ * (issue #3: ~200-400 submits per token at ~0.1-0.3 ms each).
+ *
+ * Soundness contract (the Rust executor upholds it):
+ *  - A source span's host pointer is read once, at record time, unless the
+ *    span carries no host pointer (device-produced intermediate whose device
+ *    content an earlier op in this batch wrote).
+ *  - A destination span's host pointer is written once, after the batch
+ *    fence; until then the host mirror is stale and must not be read.
+ *  - Pool allocations made through vk_batch_alloc are freed at batch end.
+ *  - Host-side mutations of spans between record calls are invisible to the
+ *    GPU; the caller therefore keeps every intermediate device-side.
+ *
+ * Barriers: dispatches inside one command buffer have no implicit ordering,
+ * so a compute->compute SSBO barrier follows every dispatch and a transfer
+ * barrier brackets every copy. */
+
+#define VKB_SLOT_COUNT 5
+#define VKB_PIPELINE_QWEN 0u          /* 5 slots, 8 u32 push constants */
+#define VKB_PIPELINE_MATMUL_F32 1u    /* 3 slots, 4 u32 push constants */
+#define VKB_PIPELINE_MATMUL_BF16 2u   /* 3 slots, 4 u32 push constants */
+#define VKB_PIPELINE_SHARED 3u        /* shared_ops catalog, 5 slots */
+#define VKB_PIPELINE_MATMUL_QUANT_BASE 4u /* + weight-format code (4=q8, 5=q4) */
+
+typedef struct VkBatchSpan {
+    void *device;    /* pool pointer for this slot; must be non-NULL unless
+                        `handle` names a resident weight */
+    uint64_t handle; /* nonzero: bind the resident weight's buffer for this
+                        slot (matmul slot 1) instead of a pool pointer */
+    void *host;      /* sources: copied in at record time; destinations:
+                        copied out after the fence; NULL = neither */
+    size_t bytes;
+} VkBatchSpan;
+
+static struct VkBatchState {
+    int recording;
+    int failed;
+    VkCommandBuffer command_buffer;
+    VkDescriptorPool descriptor_pool;
+    uint32_t descriptor_capacity;
+    uint32_t descriptors_used;
+    void **transients;
+    size_t transient_count;
+    size_t transient_capacity;
+    struct VkBatchCopyback {
+        void *host;
+        const void *device;
+        size_t bytes;
+    } *copybacks;
+    size_t copyback_count;
+    size_t copyback_capacity;
+} g_batch;
+
+static void record_compute_barrier(VkCommandBuffer command_buffer) {
+    VkMemoryBarrier barrier;
+    memset(&barrier, 0, sizeof(barrier));
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT |
+                            VK_ACCESS_SHADER_READ_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
+                            VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(command_buffer,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier,
+                         0, NULL, 0, NULL);
+}
+
+static int record_pool_span(const VkBatchSpan *span, VkBuffer *buffer,
+                            VkDeviceSize *offset, VkDeviceSize *range) {
+    if (span->handle != 0) {
+        ResidentWeight *weight = find_resident_weight(span->handle);
+        if (weight == NULL) {
+            report_error("batch dispatch references an unknown weight handle");
+            return -1;
+        }
+        *buffer = weight->buffer;
+        *offset = 0;
+        *range = weight->size;
+        return 0;
+    }
+    if (span->device == NULL) {
+        report_error("batch dispatch span has neither device nor handle");
+        return -1;
+    }
+    return vk_get_vram_allocation(span->device, buffer, offset, range);
+}
+
+int vk_batch_begin(uint32_t max_ops) {
+    VkCommandBufferAllocateInfo command_info;
+    VkDescriptorPoolSize pool_size;
+    VkDescriptorPoolCreateInfo pool_info;
+    VkCommandBufferBeginInfo begin_info;
+    VkResult result;
+
+    if (!g_vulkan.initialized) {
+        report_error("vk_batch_begin called before initialization");
+        return -1;
+    }
+    if (g_batch.recording) {
+        report_error("a Vulkan batch is already being recorded");
+        return -1;
+    }
+    if (max_ops == 0) {
+        report_error("a Vulkan batch must reserve at least one dispatch");
+        return -1;
+    }
+    memset(&command_info, 0, sizeof(command_info));
+    command_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    command_info.commandPool = g_vulkan.command_pool;
+    command_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    command_info.commandBufferCount = 1;
+    result = vkAllocateCommandBuffers(g_vulkan.device, &command_info,
+                                      &g_batch.command_buffer);
+    if (check_vk_result(result, "vkAllocateCommandBuffers(batch)") != 0) {
+        return -1;
+    }
+    memset(&begin_info, 0, sizeof(begin_info));
+    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    result = vkBeginCommandBuffer(g_batch.command_buffer, &begin_info);
+    if (check_vk_result(result, "vkBeginCommandBuffer(batch)") != 0) {
+        vkFreeCommandBuffers(g_vulkan.device, g_vulkan.command_pool, 1,
+                             &g_batch.command_buffer);
+        g_batch.command_buffer = VK_NULL_HANDLE;
+        return -1;
+    }
+    memset(&pool_size, 0, sizeof(pool_size));
+    pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    pool_size.descriptorCount = max_ops * VKB_SLOT_COUNT;
+    memset(&pool_info, 0, sizeof(pool_info));
+    pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool_info.maxSets = max_ops;
+    pool_info.poolSizeCount = 1;
+    pool_info.pPoolSizes = &pool_size;
+    result = vkCreateDescriptorPool(g_vulkan.device, &pool_info, NULL,
+                                    &g_batch.descriptor_pool);
+    if (check_vk_result(result, "vkCreateDescriptorPool(batch)") != 0) {
+        vkFreeCommandBuffers(g_vulkan.device, g_vulkan.command_pool, 1,
+                             &g_batch.command_buffer);
+        g_batch.command_buffer = VK_NULL_HANDLE;
+        return -1;
+    }
+    g_batch.recording = 1;
+    g_batch.failed = 0;
+    g_batch.descriptor_capacity = max_ops;
+    g_batch.descriptors_used = 0;
+    g_batch.transient_count = 0;
+    g_batch.copyback_count = 0;
+    return 0;
+}
+
+void *vk_batch_alloc(size_t bytes) {
+    void *pointer;
+    void **grown;
+    struct VkBatchCopyback *unused;
+    (void)unused;
+
+    if (!g_batch.recording) {
+        report_error("vk_batch_alloc outside a recording batch");
+        return NULL;
+    }
+    pointer = vk_alloc_vram(bytes);
+    if (pointer == NULL) {
+        g_batch.failed = 1;
+        return NULL;
+    }
+    if (g_batch.transient_count == g_batch.transient_capacity) {
+        size_t capacity = g_batch.transient_capacity == 0
+                              ? 64
+                              : g_batch.transient_capacity * 2;
+        grown = (void **)realloc(g_batch.transients,
+                                 capacity * sizeof(*grown));
+        if (grown == NULL) {
+            vk_free_vram(pointer);
+            g_batch.failed = 1;
+            return NULL;
+        }
+        g_batch.transients = grown;
+        g_batch.transient_capacity = capacity;
+    }
+    g_batch.transients[g_batch.transient_count++] = pointer;
+    return pointer;
+}
+
+int vk_batch_dispatch(uint32_t pipeline,
+                      const uint32_t *parameters, uint32_t parameter_count,
+                      const VkBatchSpan *sources,
+                      const VkBatchSpan *destinations,
+                      uint32_t group_count_x, uint32_t group_count_y) {
+    VkBuffer buffers[VKB_SLOT_COUNT];
+    VkDeviceSize offsets[VKB_SLOT_COUNT];
+    VkDeviceSize ranges[VKB_SLOT_COUNT];
+    VkDescriptorBufferInfo buffer_infos[VKB_SLOT_COUNT];
+    VkWriteDescriptorSet writes[VKB_SLOT_COUNT];
+    VkDescriptorSetAllocateInfo set_info;
+    VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+    VkPipeline pipeline_handle = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    uint32_t slot_count;
+    uint32_t push_constants;
+    uint32_t i;
+    VkResult result;
+
+    if (!g_batch.recording) {
+        report_error("vk_batch_dispatch outside a recording batch");
+        return -1;
+    }
+    if (g_batch.failed) {
+        return -1;
+    }
+    if (parameters == NULL || sources == NULL || destinations == NULL) {
+        report_error("invalid batch dispatch arguments");
+        g_batch.failed = 1;
+        return -1;
+    }
+    if (pipeline == VKB_PIPELINE_QWEN || pipeline == VKB_PIPELINE_SHARED) {
+        slot_count = VKB_SLOT_COUNT;
+        push_constants = 8;
+        layout = g_qwen_pipeline_layout;
+        if (ensure_qwen_pipeline() != 0) {
+            g_batch.failed = 1;
+            return -1;
+        }
+        pipeline_handle = g_qwen_pipeline;
+    } else if (pipeline == VKB_PIPELINE_MATMUL_F32 ||
+               pipeline == VKB_PIPELINE_MATMUL_BF16) {
+        slot_count = 3;
+        push_constants = 4;
+        if (ensure_matmul_pipeline(pipeline == VKB_PIPELINE_MATMUL_BF16) != 0) {
+            g_batch.failed = 1;
+            return -1;
+        }
+        pipeline_handle = pipeline == VKB_PIPELINE_MATMUL_BF16
+                              ? g_matmul_bf16_pipeline
+                              : g_matmul_pipeline;
+        layout = g_matmul_pipeline_layout;
+    } else if (pipeline >= VKB_PIPELINE_MATMUL_QUANT_BASE) {
+        const struct QuantFormatInfo *format = quant_format_info(
+            pipeline - VKB_PIPELINE_MATMUL_QUANT_BASE);
+        VkPipeline *slot = format != NULL
+                               ? quant_pipeline_slot(format->weight_format)
+                               : NULL;
+        slot_count = 3;
+        push_constants = 4;
+        if (format == NULL || slot == NULL ||
+            (*slot == VK_NULL_HANDLE &&
+             ensure_matmul_quant_pipeline(format) != 0)) {
+            report_error("batch dispatch references an unknown quant format");
+            g_batch.failed = 1;
+            return -1;
+        }
+        pipeline_handle = *slot;
+        layout = g_matmul_pipeline_layout;
+    } else {
+        report_error("unknown batch pipeline code");
+        g_batch.failed = 1;
+        return -1;
+    }
+    if (parameter_count != push_constants) {
+        report_error("batch dispatch push-constant count mismatch");
+        g_batch.failed = 1;
+        return -1;
+    }
+    if (group_count_x == 0 || group_count_y == 0 ||
+        group_count_x > g_vulkan.properties.limits.maxComputeWorkGroupCount[0] ||
+        group_count_y > g_vulkan.properties.limits.maxComputeWorkGroupCount[1]) {
+        report_error("batch dispatch exceeds compute dispatch limits");
+        g_batch.failed = 1;
+        return -1;
+    }
+    /* Eager-slot semantics: a slot bound as a destination starts zeroed (the
+     * eager paths memset destination buffers after allocating them, and a
+     * same-slot upload is ignored); a source-only slot uploads its host mirror
+     * at record time. Resident weights bind their own device-local buffer. */
+    for (i = 0; i < slot_count; ++i) {
+        const VkBatchSpan *source = &sources[i];
+        const VkBatchSpan *destination = &destinations[i];
+        if (destination->device != NULL) {
+            if (record_pool_span(destination, &buffers[i], &offsets[i],
+                                 &ranges[i]) != 0) {
+                g_batch.failed = 1;
+                return -1;
+            }
+            memset(destination->device, 0, destination->bytes);
+        } else if (source->device != NULL || source->handle != 0) {
+            if (record_pool_span(source, &buffers[i], &offsets[i],
+                                 &ranges[i]) != 0) {
+                g_batch.failed = 1;
+                return -1;
+            }
+            if (source->host != NULL && source->bytes > 0 &&
+                source->handle == 0) {
+                profile_upload(source->device, source->host, source->bytes);
+            }
+        } else if (source->host != NULL && source->bytes > 0) {
+            /* Host-upload source without caller-provided device memory
+             * (norm weights, bias vectors, freq tables, the KV cache): the
+             * batch allocates the transient and uploads at record time. */
+            size_t allocation_size = (source->bytes + 3U) & ~(size_t)3U;
+            if (allocation_size == 0) allocation_size = 4;
+            void *device = vk_batch_alloc(allocation_size);
+            if (device == NULL) {
+                g_batch.failed = 1;
+                return -1;
+            }
+            profile_upload(device, source->host, source->bytes);
+            if (vk_get_vram_allocation(device, &buffers[i], &offsets[i],
+                                       &ranges[i]) != 0) {
+                g_batch.failed = 1;
+                return -1;
+            }
+        } else {
+            buffers[i] = g_vulkan.pool_buffer;
+            offsets[i] = 0;
+            ranges[i] = 0;
+        }
+        if (destination->handle != 0) {
+            report_error("resident weights cannot be batch destinations");
+            g_batch.failed = 1;
+            return -1;
+        }
+        if (destination->host != NULL && destination->bytes > 0) {
+            struct VkBatchCopyback *grown;
+            if (g_batch.copyback_count == g_batch.copyback_capacity) {
+                size_t capacity = g_batch.copyback_capacity == 0
+                                      ? 64
+                                      : g_batch.copyback_capacity * 2;
+                grown = (struct VkBatchCopyback *)realloc(
+                    g_batch.copybacks,
+                    capacity * sizeof(*g_batch.copybacks));
+                if (grown == NULL) {
+                    g_batch.failed = 1;
+                    return -1;
+                }
+                g_batch.copybacks = grown;
+                g_batch.copyback_capacity = capacity;
+            }
+            g_batch.copybacks[g_batch.copyback_count].host =
+                destination->host;
+            g_batch.copybacks[g_batch.copyback_count].device =
+                destination->device;
+            g_batch.copybacks[g_batch.copyback_count].bytes =
+                destination->bytes;
+            g_batch.copyback_count += 1;
+        }
+        buffer_infos[i].buffer = buffers[i];
+        buffer_infos[i].offset = offsets[i];
+        buffer_infos[i].range = ranges[i];
+    }
+    if (g_batch.descriptors_used == g_batch.descriptor_capacity) {
+        report_error("batch descriptor capacity exhausted");
+        g_batch.failed = 1;
+        return -1;
+    }
+    memset(&set_info, 0, sizeof(set_info));
+    set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    set_info.descriptorPool = g_batch.descriptor_pool;
+    set_info.descriptorSetCount = 1;
+    set_info.pSetLayouts = slot_count == 3 ? &g_matmul_descriptor_layout
+                                           : &g_qwen_descriptor_layout;
+    result = vkAllocateDescriptorSets(g_vulkan.device, &set_info,
+                                      &descriptor_set);
+    if (check_vk_result(result, "vkAllocateDescriptorSets(batch)") != 0) {
+        g_batch.failed = 1;
+        return -1;
+    }
+    g_batch.descriptors_used += 1;
+    memset(writes, 0, sizeof(writes));
+    for (i = 0; i < slot_count; ++i) {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = descriptor_set;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = &buffer_infos[i];
+    }
+    vkUpdateDescriptorSets(g_vulkan.device, slot_count, writes, 0, NULL);
+    vkCmdBindPipeline(g_batch.command_buffer,
+                      VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_handle);
+    vkCmdBindDescriptorSets(g_batch.command_buffer,
+                            VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1,
+                            &descriptor_set, 0, NULL);
+    vkCmdPushConstants(g_batch.command_buffer, layout,
+                       VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                       parameter_count * sizeof(uint32_t), parameters);
+    vkCmdDispatch(g_batch.command_buffer, group_count_x, group_count_y, 1);
+    record_compute_barrier(g_batch.command_buffer);
+    g_vk_profile.op_calls += 1;
+    return 0;
+}
+
+
+int vk_batch_copy(void *destination, const void *source, size_t bytes) {
+    VkBuffer source_buffer;
+    VkBuffer destination_buffer;
+    VkDeviceSize source_offset;
+    VkDeviceSize destination_offset;
+    VkDeviceSize source_range;
+    VkDeviceSize destination_range;
+    VkBufferCopy copy_region;
+    VkMemoryBarrier pre_barrier;
+    VkMemoryBarrier post_barrier;
+
+    if (!g_batch.recording) {
+        report_error("vk_batch_copy outside a recording batch");
+        return -1;
+    }
+    if (g_batch.failed) {
+        return -1;
+    }
+    if (destination == NULL || source == NULL || bytes == 0 ||
+        vk_get_vram_allocation((void *)source, &source_buffer,
+                               &source_offset, &source_range) != 0 ||
+        vk_get_vram_allocation(destination, &destination_buffer,
+                               &destination_offset, &destination_range) != 0) {
+        report_error("invalid batch copy arguments");
+        g_batch.failed = 1;
+        return -1;
+    }
+    if (source_buffer != g_vulkan.pool_buffer ||
+        destination_buffer != g_vulkan.pool_buffer) {
+        report_error("batch copies must stay inside the memory pool");
+        g_batch.failed = 1;
+        return -1;
+    }
+    copy_region.srcOffset = source_offset;
+    copy_region.dstOffset = destination_offset;
+    copy_region.size = (VkDeviceSize)bytes;
+    /* The copy is a transfer-stage write bracketed by transfer barriers:
+     * prior compute writes must land before the copy reads, and the copied
+     * bytes must be visible to the following compute dispatches. */
+    memset(&pre_barrier, 0, sizeof(pre_barrier));
+    pre_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    pre_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    pre_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(g_batch.command_buffer,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre_barrier,
+                         0, NULL, 0, NULL);
+    vkCmdCopyBuffer(g_batch.command_buffer, source_buffer,
+                    destination_buffer, 1, &copy_region);
+    memset(&post_barrier, 0, sizeof(post_barrier));
+    post_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    post_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    post_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
+                                 VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(g_batch.command_buffer,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                         &post_barrier, 0, NULL, 0, NULL);
+    return 0;
+}
+
+/* Tear the batch down without submitting: frees every transient allocation,
+ * the descriptor pool and the command buffer. Safe on failure paths. */
+static void batch_discard(void) {
+    if (g_batch.command_buffer != VK_NULL_HANDLE) {
+        vkEndCommandBuffer(g_batch.command_buffer);
+        vkFreeCommandBuffers(g_vulkan.device, g_vulkan.command_pool, 1,
+                             &g_batch.command_buffer);
+        g_batch.command_buffer = VK_NULL_HANDLE;
+    }
+    if (g_batch.descriptor_pool != VK_NULL_HANDLE) {
+        vkDestroyDescriptorPool(g_vulkan.device, g_batch.descriptor_pool,
+                                NULL);
+        g_batch.descriptor_pool = VK_NULL_HANDLE;
+    }
+    for (size_t i = 0; i < g_batch.transient_count; ++i) {
+        vk_free_vram(g_batch.transients[i]);
+    }
+    g_batch.transient_count = 0;
+    g_batch.copyback_count = 0;
+    g_batch.recording = 0;
+}
+
+int vk_batch_end(void) {
+    VkSubmitInfo submit_info;
+    VkFenceCreateInfo fence_info;
+    VkFence fence = VK_NULL_HANDLE;
+    VkResult result;
+
+    if (!g_batch.recording) {
+        report_error("vk_batch_end outside a recording batch");
+        return -1;
+    }
+    if (g_batch.failed) {
+        batch_discard();
+        return -1;
+    }
+    result = vkEndCommandBuffer(g_batch.command_buffer);
+    if (check_vk_result(result, "vkEndCommandBuffer(batch)") != 0) {
+        batch_discard();
+        return -1;
+    }
+    memset(&fence_info, 0, sizeof(fence_info));
+    fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (vkCreateFence(g_vulkan.device, &fence_info, NULL, &fence) !=
+        VK_SUCCESS) {
+        batch_discard();
+        return -1;
+    }
+    memset(&submit_info, 0, sizeof(submit_info));
+    submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit_info.commandBufferCount = 1;
+    submit_info.pCommandBuffers = &g_batch.command_buffer;
+    result = vkQueueSubmit(g_vulkan.compute_queue, 1, &submit_info, fence);
+    if (check_vk_result(result, "vkQueueSubmit(batch)") != 0) {
+        vkDestroyFence(g_vulkan.device, fence, NULL);
+        batch_discard();
+        return -1;
+    }
+    result = profile_wait_fences(g_vulkan.device, fence);
+    vkDestroyFence(g_vulkan.device, fence, NULL);
+    if (check_vk_result(result, "vkWaitForFences(batch)") != 0) {
+        batch_discard();
+        return -1;
+    }
+    for (size_t i = 0; i < g_batch.copyback_count; ++i) {
+        profile_copyback(g_batch.copybacks[i].host, g_batch.copybacks[i].device,
+                         g_batch.copybacks[i].bytes);
+    }
+    batch_discard();
+    return 0;
+}
+
+void vk_batch_abort(void) {
+    if (g_batch.recording) {
+        batch_discard();
+    }
+}
+
+int vk_batch_readback(const void *device, void *host, size_t bytes) {
+    struct VkBatchCopyback *grown;
+    if (!g_batch.recording) {
+        report_error("vk_batch_readback outside a recording batch");
+        return -1;
+    }
+    if (g_batch.failed) {
+        return -1;
+    }
+    if (device == NULL || host == NULL || bytes == 0) {
+        report_error("invalid batch readback arguments");
+        g_batch.failed = 1;
+        return -1;
+    }
+    if (g_batch.copyback_count == g_batch.copyback_capacity) {
+        size_t capacity = g_batch.copyback_capacity == 0
+                              ? 64
+                              : g_batch.copyback_capacity * 2;
+        grown = (struct VkBatchCopyback *)realloc(
+            g_batch.copybacks, capacity * sizeof(*g_batch.copybacks));
+        if (grown == NULL) {
+            g_batch.failed = 1;
+            return -1;
+        }
+        g_batch.copybacks = grown;
+        g_batch.copyback_capacity = capacity;
+    }
+    g_batch.copybacks[g_batch.copyback_count].host = host;
+    g_batch.copybacks[g_batch.copyback_count].device = device;
+    g_batch.copybacks[g_batch.copyback_count].bytes = bytes;
+    g_batch.copyback_count += 1;
+    return 0;
 }

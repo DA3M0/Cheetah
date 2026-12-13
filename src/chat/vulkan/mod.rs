@@ -26,6 +26,8 @@
 //! native side follows.
 
 #[cfg(feature = "vulkan")]
+pub(crate) mod batch;
+#[cfg(feature = "vulkan")]
 pub(crate) mod context;
 #[cfg(feature = "vulkan")]
 #[allow(dead_code)] // additive catalog: callers arrive with model-forward adoption

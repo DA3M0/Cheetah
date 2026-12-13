@@ -1146,6 +1146,35 @@ static SUBSTRATE_LEASES: Mutex<usize> = Mutex::new(0);
             byte_sizes: *const usize,
             invocation_count: u32,
         ) -> c_int;
+        // Batched submission (issue #3): record many dispatches into one
+        // command buffer, one submit + fence at the end. See cheetah_vulkan.h
+        // for the soundness contract between the C backend and these bindings.
+        fn vk_batch_begin(max_ops: u32) -> c_int;
+        fn vk_batch_alloc(bytes: usize) -> *mut c_void;
+        fn vk_batch_dispatch(
+            pipeline: u32,
+            parameters: *const u32,
+            parameter_count: u32,
+            sources: *const BatchSpanFFI,
+            destinations: *const BatchSpanFFI,
+            group_count_x: u32,
+            group_count_y: u32,
+        ) -> c_int;
+        fn vk_batch_copy(destination: *mut c_void, source: *const c_void, bytes: usize) -> c_int;
+        fn vk_batch_end() -> c_int;
+        fn vk_batch_abort();
+        fn vk_batch_readback(device: *const c_void, host: *mut c_void, bytes: usize) -> c_int;
+    }
+
+    /// C `VkBatchSpan` (cheetah_vulkan.h): one operator slot. `handle` binds a
+    /// resident weight's buffer; `host` opts a source into a record-time
+    /// upload and a destination into a post-fence copy-back.
+    #[repr(C)]
+    pub struct BatchSpanFFI {
+        pub device: *mut c_void,
+        pub handle: u64,
+        pub host: *mut c_void,
+        pub bytes: usize,
     }
 
     /// Initialize the C Vulkan backend and its mapped memory pool.
@@ -1251,6 +1280,93 @@ static SUBSTRATE_LEASES: Mutex<usize> = Mutex::new(0);
             )
         };
         check_native_result(result, "Vulkan custom catalog operator dispatch")
+    }
+
+    /// Holds the substrate dispatch lock across a batch's whole
+    /// record-and-submit window: eager operators from other threads must not
+    /// interleave pool allocations or submissions with a recording batch.
+    pub fn lock_guard() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+        VULKAN_LOCK
+            .lock()
+            .map_err(|_| "Vulkan backend lock is poisoned.".to_string())
+    }
+
+    // ---- Batched submission bindings (issue #3) ----
+    // The wrappers below assume the caller holds [`lock_guard`] for the whole
+    // begin..end window; [`chat::vulkan::batch::Batch`] enforces that.
+
+    /// Starts recording a batch of at most `max_ops` dispatches.
+    pub fn batch_begin(max_ops: usize) -> Result<(), String> {
+        let result = unsafe { vk_batch_begin(to_u32(max_ops)?) };
+        check_native_result(result, "Vulkan batch begin")
+    }
+
+    /// Allocates a transient pool range, freed at batch end.
+    pub fn batch_alloc(bytes: usize) -> Result<*mut c_void, String> {
+        if bytes == 0 {
+            return Err("Vulkan batch allocation must be positive.".into());
+        }
+        let pointer = unsafe { vk_batch_alloc(bytes) };
+        if pointer.is_null() {
+            return Err("Vulkan batch allocation failed; see the native diagnostic above.".into());
+        }
+        Ok(pointer)
+    }
+
+    /// Records one dispatch into the batch. `sources`/`destinations` are
+    /// VKB_SLOT_COUNT spans; slots past the pipeline's width are ignored.
+    pub fn batch_dispatch(
+        pipeline: u32,
+        parameters: &[u32],
+        sources: &[BatchSpanFFI],
+        destinations: &[BatchSpanFFI],
+        group_count_x: u32,
+        group_count_y: u32,
+    ) -> Result<(), String> {
+        let result = unsafe {
+            vk_batch_dispatch(
+                pipeline,
+                parameters.as_ptr(),
+                parameters.len() as u32,
+                sources.as_ptr(),
+                destinations.as_ptr(),
+                group_count_x,
+                group_count_y,
+            )
+        };
+        check_native_result(result, "Vulkan batch dispatch")
+    }
+
+    /// Records a device-to-device copy inside the pool.
+    pub fn batch_copy(
+        destination: *mut c_void,
+        source: *const c_void,
+        bytes: usize,
+    ) -> Result<(), String> {
+        let result = unsafe { vk_batch_copy(destination, source, bytes) };
+        check_native_result(result, "Vulkan batch copy")
+    }
+
+    /// Submits the batch, waits, performs the recorded copy-backs, frees the
+    /// transient allocations.
+    pub fn batch_end() -> Result<(), String> {
+        let result = unsafe { vk_batch_end() };
+        check_native_result(result, "Vulkan batch end")
+    }
+
+    /// Discards a recording batch without submitting (drop paths).
+    pub fn batch_abort() {
+        unsafe { vk_batch_abort() };
+    }
+
+    /// Registers a device -> host copy performed after the batch fence.
+    pub fn batch_readback(
+        device: *const c_void,
+        host: *mut c_void,
+        bytes: usize,
+    ) -> Result<(), String> {
+        let result = unsafe { vk_batch_readback(device, host, bytes) };
+        check_native_result(result, "Vulkan batch readback")
     }
 
     /// Compute row-major `C[M,N] = A[M,K] * B[K,N]` using the Vulkan backend.
