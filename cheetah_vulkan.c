@@ -3539,22 +3539,8 @@ cleanup:
  * so a compute->compute SSBO barrier follows every dispatch and a transfer
  * barrier brackets every copy. */
 
-#define VKB_SLOT_COUNT 5
-#define VKB_PIPELINE_QWEN 0u          /* 5 slots, 8 u32 push constants */
-#define VKB_PIPELINE_MATMUL_F32 1u    /* 3 slots, 4 u32 push constants */
-#define VKB_PIPELINE_MATMUL_BF16 2u   /* 3 slots, 4 u32 push constants */
-#define VKB_PIPELINE_SHARED 3u        /* shared_ops catalog, 5 slots */
-#define VKB_PIPELINE_MATMUL_QUANT_BASE 4u /* + weight-format code (4=q8, 5=q4) */
-
-typedef struct VkBatchSpan {
-    void *device;    /* pool pointer for this slot; must be non-NULL unless
-                        `handle` names a resident weight */
-    uint64_t handle; /* nonzero: bind the resident weight's buffer for this
-                        slot (matmul slot 1) instead of a pool pointer */
-    void *host;      /* sources: copied in at record time; destinations:
-                        copied out after the fence; NULL = neither */
-    size_t bytes;
-} VkBatchSpan;
+/* VKB_* pipeline codes, the VkBatchSpan layout and the public entry points
+ * come from cheetah_vulkan.h — the batch section below implements them. */
 
 static struct VkBatchState {
     int recording;
