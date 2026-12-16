@@ -2453,3 +2453,44 @@ mod substrate_lease_tests {
 
 
 
+
+#[cfg(all(test, feature = "vulkan"))]
+mod kv_isolate {
+    use crate::native::vulkan;
+
+    #[test]
+    #[ignore = "requires a Vulkan compute device"]
+    fn attention_device_standalone() {
+        vulkan::initialize().unwrap();
+        vulkan::prepare().unwrap();
+        let kv_heads = 2usize;
+        let head_dim = 4usize;
+        let q_heads = 2usize;
+        let kv_dim = kv_heads * head_dim;
+        let query: Vec<f32> = (0..q_heads * head_dim)
+            .map(|index| (index as f32 * 0.37 - 1.0).sin())
+            .collect();
+        let keys: Vec<f32> = (0..kv_dim)
+            .map(|index| (index as f32 * 0.11 - 0.3).cos())
+            .collect();
+        let values: Vec<f32> = (0..kv_dim)
+            .map(|index| (index as f32 * 0.23 + 0.7).sin())
+            .collect();
+        eprintln!("KVISO pool_alloc");
+        let a_keys = vulkan::pool_alloc(1024 * kv_dim * 4).unwrap();
+        let a_values = vulkan::pool_alloc(1024 * kv_dim * 4).unwrap();
+        eprintln!("KVISO host copy rows");
+        unsafe {
+            std::ptr::copy_nonoverlapping(keys.as_ptr(), a_keys.cast::<f32>(), keys.len());
+            std::ptr::copy_nonoverlapping(values.as_ptr(), a_values.cast::<f32>(), values.len());
+        }
+        eprintln!("KVISO attention_device");
+        let out = vulkan::attention_device(&query, a_keys, a_values, 1, 0, 1, q_heads, kv_heads, head_dim, 64).unwrap();
+        eprintln!("KVISO out[0..2]={:?} (expect ~[-0.43, 0.62])", &out[..2]);
+        assert!(out.iter().all(|v| v.is_finite()));
+        vulkan::pool_free(a_keys);
+        vulkan::pool_free(a_values);
+        eprintln!("KVISO done");
+        vulkan::shutdown().unwrap();
+    }
+}

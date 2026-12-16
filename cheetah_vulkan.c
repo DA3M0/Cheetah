@@ -830,9 +830,7 @@ void *vk_alloc_vram(size_t size) {
          * without it, results depend on allocation history. Uploads
          * overwrite the zeroed prefix; performance-relocated memset cost
          * measured acceptable against the dispatch floor. */
-        if (getenv("CHEETAH_NO_ZERO") == NULL) {
-            memset(allocation->pointer, 0, (size_t)requested_size);
-        }
+        memset(allocation->pointer, 0, (size_t)requested_size);
         allocator_unlock();
         return allocation->pointer;
     }
