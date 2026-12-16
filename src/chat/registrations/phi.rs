@@ -985,7 +985,13 @@ impl VulkanPhiExecutor {
                 kv: GpuKvCache::default(),
             });
         }
-        Ok(Self {
+                // 1.4: device-resident KV — every layer's cache promotes to pool
+        // buffers when the substrate can serve the first growth block.
+        let kv_dim_total = config.num_key_value_heads * config.head_dim;
+        for layer in &mut layers {
+            layer.kv.enable_device_storage(kv_dim_total);
+        }
+Ok(Self {
             config: config.clone(),
             embedding,
             layers,
@@ -1003,7 +1009,7 @@ impl VulkanPhiExecutor {
         let cached_elements = self
             .layers
             .first()
-            .map(|layer| layer.kv.keys.len())
+            .map(|layer| layer.kv.elements())
             .unwrap_or(0);
         let sequence = validate_sequence(
             tokens,
@@ -1067,14 +1073,11 @@ impl VulkanPhiExecutor {
                     &crate::chat::native::ops::RopeScaling::None,
                 ),
             )?;
-            layer.kv.append(&keys, &values);
-            let attention = cheetah::native::vulkan::attention(
+            layer.kv.append_rows(&keys, &values);
+            let attention = layer.kv.attention_eager(
                 &query,
-                &layer.kv.keys,
-                &layer.kv.values,
                 sequence,
                 offset,
-                offset + sequence,
                 self.config.num_attention_heads,
                 self.config.num_key_value_heads,
                 self.config.head_dim,

@@ -925,6 +925,12 @@ impl LlamaVulkanExecutor {
                 kv: GpuKvCache::default(),
             });
         }
+        // 1.4: device-resident KV — every layer's cache promotes to pool
+        // buffers when the substrate can serve the first growth block.
+        let kv_dim_total = config.num_key_value_heads * config.head_dim;
+        for layer in &mut layers {
+            layer.kv.enable_device_storage(kv_dim_total);
+        }
         Ok(Self {
             config: config.clone(),
             embedding,
@@ -951,7 +957,7 @@ impl LlamaVulkanExecutor {
         let cached_elements = self
             .layers
             .first()
-            .map(|layer| layer.kv.keys.len())
+            .map(|layer| layer.kv.elements())
             .unwrap_or(0);
         let sequence = validate_sequence(
             tokens,
@@ -1003,14 +1009,11 @@ impl LlamaVulkanExecutor {
                 self.config.head_dim,
                 &rope_freqs,
             )?;
-            layer.kv.append(&keys, &values);
-            let attention = cheetah::native::vulkan::attention(
+            layer.kv.append_rows(&keys, &values);
+            let attention = layer.kv.attention_eager(
                 &query,
-                &layer.kv.keys,
-                &layer.kv.values,
                 sequence,
                 offset,
-                offset + sequence,
                 self.config.num_attention_heads,
                 self.config.num_key_value_heads,
                 self.config.head_dim,
@@ -1051,17 +1054,18 @@ impl LlamaVulkanExecutor {
             return false;
         }
         self.layers.iter().all(|layer| {
-            [
-                &layer.q_proj,
-                &layer.k_proj,
-                &layer.v_proj,
-                &layer.o_proj,
-                &layer.gate,
-                &layer.up,
-                &layer.down,
-            ]
-            .iter()
-            .all(|linear| linear.slot.is_some())
+            layer.kv.is_device()
+                && [
+                    &layer.q_proj,
+                    &layer.k_proj,
+                    &layer.v_proj,
+                    &layer.o_proj,
+                    &layer.gate,
+                    &layer.up,
+                    &layer.down,
+                ]
+                .iter()
+                .all(|linear| linear.slot.is_some())
         })
     }
 
@@ -1084,8 +1088,6 @@ impl LlamaVulkanExecutor {
         let q_heads = cfg.num_attention_heads;
         let kv_heads = cfg.num_key_value_heads;
         let head_dim = cfg.head_dim;
-        let q_dim = q_heads * head_dim;
-        let kv_dim = kv_heads * head_dim;
         let rms_norm_eps = cfg.rms_norm_eps;
         let activation = cfg.activation;
         let embedding_scale = cfg.features.embedding_scale;
@@ -1127,8 +1129,7 @@ impl LlamaVulkanExecutor {
         batch.end()?;
 
         for (layer_index, layer) in self.layers.iter_mut().enumerate() {
-            // --- Batch A: input norm, q/k/v projections (+biases), rope. ---
-            let mut batch = Batch::begin(16)?;
+            let mut batch = Batch::begin(24)?;
             let act = batch.source_from_host(&activations_host)?;
             let residual = batch.alloc_f32(sequence * hidden)?;
             batch.copy(&residual, &act)?;
@@ -1150,30 +1151,15 @@ impl LlamaVulkanExecutor {
                 head_dim,
                 &rope_freqs,
             )?;
-            let mut q_host = vec![0.0f32; q_dim * sequence];
-            let mut k_host = vec![0.0f32; kv_dim * sequence];
-            let mut v_host = vec![0.0f32; kv_dim * sequence];
-            let mut residual_host = vec![0.0f32; sequence * hidden];
-            batch.readback(&q, &mut q_host)?;
-            batch.readback(&k, &mut k_host)?;
-            batch.readback(&v, &mut v_host)?;
-            batch.readback(&residual, &mut residual_host)?;
-            batch.end()?;
-
-            // Host side: the rotated keys/values join the layer's cache; the
-            // attention shader reads the cache from host at record time.
-            layer.kv.append(&k_host, &v_host);
-
-            // --- Batch B: attention, o_proj, both residuals, post-norm, MLP.
-            let mut batch = Batch::begin(16)?;
-            let q_span = batch.source_from_host(&q_host)?;
-            let attention = batch.attention(
-                &q_span,
-                &layer.kv.keys,
-                &layer.kv.values,
+            // 1.4: the rotated rows copy straight into the layer's
+            // device-resident KV buffer; no row touches host memory and the
+            // whole layer records into one submission.
+            layer.kv.batch_append(&mut batch, &k, &v)?;
+            let attention = layer.kv.batch_attention(
+                &mut batch,
+                &q,
                 sequence,
                 offset,
-                offset + sequence,
                 q_heads,
                 kv_heads,
                 head_dim,
@@ -1181,8 +1167,7 @@ impl LlamaVulkanExecutor {
             )?;
             let projected = batch.linear_resident(&layer.o_proj, &attention, sequence)?;
             let projected = batch.linear_bias(&layer.o_proj, &projected, sequence)?;
-            let residual_span = batch.source_from_host(&residual_host)?;
-            let activated_input = batch.add(&residual_span, &projected)?;
+            let activated_input = batch.add(&residual, &projected)?;
             let mlp_residual = batch.alloc_f32(sequence * hidden)?;
             batch.copy(&mlp_residual, &activated_input)?;
             let normed = batch.rms_norm(
@@ -1365,15 +1350,16 @@ mod batched_parity_tests {
     /// Loads the fixture through the registration table with every layer
     /// linear planned into the VRAM bucket (the batched path's requirement)
     /// and runs one forward under the given CHEETAH_VK_BATCH setting.
-    fn run_forward(batch_enabled: bool) -> Vec<f32> {
+    /// Loads the fixture through the registration table with every layer
+    /// linear planned into the VRAM bucket (the batched path's requirement)
+    /// and device-resident KV promoted (the 1.4 path).
+    fn load_model() -> Box<dyn ModelForward> {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let base = std::env::temp_dir().join(format!("cheetah-batch-parity-{nonce}"));
         write_fixture(&base);
-        // SAFETY: test-scoped process env mutation; single-threaded test.
-        unsafe { std::env::set_var("CHEETAH_VK_BATCH", if batch_enabled { "1" } else { "0" }) };
         crate::native::init_model(&base, &base).unwrap();
         cheetah::native::vulkan::initialize().unwrap();
         cheetah::native::vulkan::prepare().unwrap();
@@ -1407,31 +1393,66 @@ mod batched_parity_tests {
         else {
             unreachable!()
         };
-        let mut model = load(&paths, &[], raw, &plan).unwrap();
-        let logits = model.forward(&[3u32, 17], 0).unwrap();
-        // SAFETY: test-scoped process env mutation.
-        unsafe { std::env::remove_var("CHEETAH_VK_BATCH") };
-        let _ = std::fs::remove_dir_all(&base);
-        cheetah::native::vulkan::shutdown().unwrap();
-        logits
+        load(&paths, &[], raw, &plan).unwrap()
     }
 
-    /// The batched decode graph must reproduce the eager per-operator graph
-    /// bit-for-bit-in-spirit: both run the same shaders in the same order, so
-    /// logits agree to BF16 epsilon.
     #[test]
     #[ignore = "requires a Vulkan compute device"]
     fn batched_forward_matches_eager_reference() {
-        let eager = run_forward(false);
-        let batched = run_forward(true);
-        assert_eq!(eager.len(), batched.len());
-        for (index, (eager_value, batched_value)) in eager.iter().zip(&batched).enumerate() {
-            let difference = (eager_value - batched_value).abs();
+        let _serial = crate::chat::vulkan::batch::device_test_guard();
+        let mut eager = load_model();
+        let mut batched = load_model();
+        // SAFETY: test-scoped process env mutation; single-threaded test.
+        unsafe { std::env::set_var("CHEETAH_VK_BATCH", "0") };
+        let prompt = [3u32, 17, 25];
+        let eager_logits = eager.forward(&prompt, 0).unwrap();
+        let batched_logits = batched.forward(&prompt, 0).unwrap();
+        assert_eq!(eager_logits.len(), batched_logits.len());
+        for (index, (eager_value, batched_value)) in
+            eager_logits.iter().zip(&batched_logits).enumerate()
+        {
             assert!(
-                difference <= 1e-3,
-                "logit {index}: eager {eager_value} vs batched {batched_value} (|d| = {difference})"
+                (eager_value - batched_value).abs() <= 1e-3,
+                "prefill logit {index}: eager {eager_value} vs batched {batched_value}"
             );
         }
+        let mut token = argmax(&eager_logits);
+        let mut history = prompt.to_vec();
+        for step in 1..=8usize {
+            history.push(token);
+            let eager_logits = eager.forward(&[token], history.len() - 1).unwrap();
+            // SAFETY: test-scoped process env mutation.
+            unsafe { std::env::set_var("CHEETAH_VK_BATCH", "1") };
+            let batched_logits = batched.forward(&[token], history.len() - 1).unwrap();
+            // SAFETY: test-scoped process env mutation.
+            unsafe { std::env::set_var("CHEETAH_VK_BATCH", "0") };
+            let next = argmax(&eager_logits);
+            for (index, (eager_value, batched_value)) in
+                eager_logits.iter().zip(&batched_logits).enumerate()
+            {
+                assert!(
+                    (eager_value - batched_value).abs() <= 1e-3,
+                    "step {step} logit {index}: eager {eager_value} vs batched {batched_value}"
+                );
+            }
+            assert_eq!(
+                next,
+                argmax(&batched_logits),
+                "step {step}: greedy token diverged"
+            );
+            token = next;
+        }
+        // SAFETY: test-scoped process env mutation.
+        unsafe { std::env::remove_var("CHEETAH_VK_BATCH") };
+        cheetah::native::vulkan::shutdown().unwrap();
+    }
+
+    fn argmax(values: &[f32]) -> u32 {
+        values
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(index, _)| index as u32)
+            .unwrap_or(0)
     }
 }
-

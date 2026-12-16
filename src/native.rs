@@ -1164,6 +1164,33 @@ static SUBSTRATE_LEASES: Mutex<usize> = Mutex::new(0);
         fn vk_batch_end() -> c_int;
         fn vk_batch_abort();
         fn vk_batch_readback(device: *const c_void, host: *mut c_void, bytes: usize) -> c_int;
+        // Device-resident KV append: copy one step's k/v rows from a
+        // batch-produced span into a persistent KV buffer at a byte offset.
+        fn vk_batch_kv_append(
+            destination: *mut c_void,
+            destination_offset: usize,
+            source: *const c_void,
+            bytes: usize,
+        ) -> c_int;
+        // Pool allocations the kernel dispatch helpers own (persistent KV
+        // buffers); freed through vk_free_vram or by backend shutdown.
+        fn vk_alloc_vram(bytes: usize) -> *mut c_void;
+        fn vk_free_vram(pointer: *mut c_void);
+        // Attention over the device-resident KV cache (eager path): the KV
+        // buffers bind in place, the query uploads from host.
+        fn vk_qwen_attention_device(
+            query: *const f32,
+            keys: *mut c_void,
+            values: *mut c_void,
+            output: *mut f32,
+            sequence: u32,
+            offset: u32,
+            cache_len: u32,
+            query_heads: u32,
+            kv_heads: u32,
+            head_dim: u32,
+            sliding_window: u32,
+        ) -> c_int;
     }
 
     /// C `VkBatchSpan` (cheetah_vulkan.h): one operator slot. `handle` binds a
@@ -1367,6 +1394,83 @@ static SUBSTRATE_LEASES: Mutex<usize> = Mutex::new(0);
     ) -> Result<(), String> {
         let result = unsafe { vk_batch_readback(device, host, bytes) };
         check_native_result(result, "Vulkan batch readback")
+    }
+
+    /// Records a device-resident KV append: copies one step's k/v rows from a
+    /// batch-produced span into the layer's persistent KV buffer at
+    /// `destination_offset` bytes, never touching host memory.
+    pub fn batch_kv_append(
+        destination: *mut c_void,
+        destination_offset: usize,
+        source: *const c_void,
+        bytes: usize,
+    ) -> Result<(), String> {
+        let result =
+            unsafe { vk_batch_kv_append(destination, destination_offset, source, bytes) };
+        check_native_result(result, "Vulkan batch KV append")
+    }
+
+    /// Allocates a persistent pool range for the device-resident KV cache;
+    /// freed through [`pool_free`] or by backend shutdown.
+    pub fn pool_alloc(bytes: usize) -> Result<*mut c_void, String> {
+        if bytes == 0 {
+            return Err("Vulkan pool allocation must be positive.".into());
+        }
+        let pointer = unsafe { vk_alloc_vram(bytes) };
+        if pointer.is_null() {
+            return Err(
+                "Vulkan pool allocation failed; see the native diagnostic above.".into(),
+            );
+        }
+        Ok(pointer)
+    }
+
+    /// Frees a persistent pool range.
+    pub fn pool_free(pointer: *mut c_void) {
+        unsafe { vk_free_vram(pointer) };
+    }
+
+    /// Attention over the device-resident KV cache (eager path): `keys` /
+    /// `values` are pool pointers bound in place, the query uploads from host.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_device(
+        query: &[f32],
+        keys: *mut c_void,
+        values: *mut c_void,
+        sequence: usize,
+        offset: usize,
+        cache_len: usize,
+        query_heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        sliding_window: usize,
+    ) -> Result<Vec<f32>, String> {
+        let query_count = sequence
+            .checked_mul(query_heads)
+            .and_then(|count| count.checked_mul(head_dim))
+            .ok_or_else(|| "Vulkan device attention query size overflow.".to_string())?;
+        if query.len() != query_count {
+            return Err("Vulkan device attention query length mismatch.".into());
+        }
+        let mut output = vec![0.0f32; query_count];
+        let _guard = lock_guard()?;
+        let result = unsafe {
+            vk_qwen_attention_device(
+                query.as_ptr(),
+                keys,
+                values,
+                output.as_mut_ptr(),
+                to_u32(sequence)?,
+                to_u32(offset)?,
+                to_u32(cache_len)?,
+                to_u32(query_heads)?,
+                to_u32(kv_heads)?,
+                to_u32(head_dim)?,
+                to_u32(sliding_window)?,
+            )
+        };
+        check_native_result(result, "Vulkan device-resident attention")?;
+        Ok(output)
     }
 
     /// Compute row-major `C[M,N] = A[M,K] * B[K,N]` using the Vulkan backend.
@@ -2345,3 +2449,4 @@ mod substrate_lease_tests {
         crate::native::vulkan::shutdown().unwrap();
     }
 }
+

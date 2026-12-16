@@ -929,7 +929,13 @@ impl Qwen3VulkanExecutor {
                 kv: GpuKvCache::default(),
             });
         }
-        Ok(Self {
+                // 1.4: device-resident KV — every layer's cache promotes to pool
+        // buffers when the substrate can serve the first growth block.
+        let kv_dim_total = config.num_key_value_heads * config.head_dim;
+        for layer in &mut layers {
+            layer.kv.enable_device_storage(kv_dim_total);
+        }
+Ok(Self {
             config: config.clone(),
             embedding,
             layers,
@@ -953,7 +959,7 @@ impl Qwen3VulkanExecutor {
         let cached_elements = self
             .layers
             .first()
-            .map(|layer| layer.kv.keys.len())
+            .map(|layer| layer.kv.elements())
             .unwrap_or(0);
         let sequence = validate_sequence(
             tokens,
@@ -1021,14 +1027,11 @@ impl Qwen3VulkanExecutor {
                 self.config.head_dim,
                 &rope_freqs,
             )?;
-            layer.kv.append(&keys, &values);
-            let attention = cheetah::native::vulkan::attention(
+            layer.kv.append_rows(&keys, &values);
+            let attention = layer.kv.attention_eager(
                 &query,
-                &layer.kv.keys,
-                &layer.kv.values,
                 sequence,
                 offset,
-                offset + sequence,
                 self.config.num_attention_heads,
                 self.config.num_key_value_heads,
                 self.config.head_dim,
@@ -1067,7 +1070,8 @@ impl Qwen3VulkanExecutor {
             return false;
         }
         self.layers.iter().all(|layer| {
-            [
+            layer.kv.is_device()
+                && [
                 &layer.q_proj,
                 &layer.k_proj,
                 &layer.v_proj,
@@ -1126,9 +1130,11 @@ impl Qwen3VulkanExecutor {
         batch.end()?;
 
         for (layer_index, layer) in self.layers.iter_mut().enumerate() {
-            // --- Batch A: input norm, q/k/v projections (+biases), per-head
-            // q/k norms, rope.
-            let mut batch = Batch::begin(24)?;
+            // One recorded submission per layer (1.4 device-resident KV):
+            // input norm, q/k/v projections (+biases), per-head q/k norms,
+            // rope, the device-side KV append, attention over the persistent
+            // buffers, o_proj, both residuals, post-norm and the MLP.
+            let mut batch = Batch::begin(28)?;
             let act = batch.source_from_host(&activations_host)?;
             let residual = batch.alloc_f32(sequence * hidden)?;
             batch.copy(&residual, &act)?;
@@ -1158,28 +1164,14 @@ impl Qwen3VulkanExecutor {
                 head_dim,
                 &rope_freqs,
             )?;
-            let mut q_host = vec![0.0f32; q_dim * sequence];
-            let mut k_host = vec![0.0f32; kv_dim * sequence];
-            let mut v_host = vec![0.0f32; kv_dim * sequence];
-            let mut residual_host = vec![0.0f32; sequence * hidden];
-            batch.readback(&q, &mut q_host)?;
-            batch.readback(&k, &mut k_host)?;
-            batch.readback(&v, &mut v_host)?;
-            batch.readback(&residual, &mut residual_host)?;
-            batch.end()?;
-
-            layer.kv.append(&k_host, &v_host);
-
-            // --- Batch B: attention, o_proj, both residuals, post-norm, MLP.
-            let mut batch = Batch::begin(16)?;
-            let q_span = batch.source_from_host(&q_host)?;
-            let attention = batch.attention(
-                &q_span,
-                &layer.kv.keys,
-                &layer.kv.values,
+            // 1.4: the rotated rows copy straight into the layer's
+            // device-resident KV buffer; no row touches host memory.
+            layer.kv.batch_append(&mut batch, &k, &v)?;
+            let attention = layer.kv.batch_attention(
+                &mut batch,
+                &q,
                 sequence,
                 offset,
-                offset + sequence,
                 q_heads,
                 kv_heads,
                 head_dim,
@@ -1187,8 +1179,7 @@ impl Qwen3VulkanExecutor {
             )?;
             let projected = batch.linear_resident(&layer.o_proj, &attention, sequence)?;
             let projected = batch.linear_bias(&layer.o_proj, &projected, sequence)?;
-            let residual_span = batch.source_from_host(&residual_host)?;
-            let activated_input = batch.add(&residual_span, &projected)?;
+            let activated_input = batch.add(&residual, &projected)?;
             let mlp_residual = batch.alloc_f32(sequence * hidden)?;
             batch.copy(&mlp_residual, &activated_input)?;
             let normed = batch.rms_norm(
@@ -1485,6 +1476,7 @@ mod qwen3_batched_parity {
     #[test]
     #[ignore = "requires a Vulkan compute device"]
     fn qwen3_batched_forward_matches_eager() {
+        let _serial = crate::chat::vulkan::batch::device_test_guard();
         let eager = run_forward(false);
         let batched = run_forward(true);
         assert_eq!(eager.len(), batched.len());

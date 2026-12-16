@@ -6,6 +6,7 @@
 |---|---|
 | 🧠 **Ant tiered memory** | per-tensor VRAM/RAM/Disk residency acting on real pages — idle RSS scales with the plan on a 0.5B model: ~123 MB (16 MB/32 MB, nearly all disk) → ~0.6 GB (RAM-tier 512 MB) → ~1.0 GB full-resident — and climbs slowly to the inference peak from that baseline (vs 2.5 GB untiered) |
 | 🚀 **native CPU backend** | mmap-backed BF16 weights, AVX2 SIMD kernels — up to 10 tok/s on Qwen2-0.5B; chunked prefill runs batched GEMMs (`CHEETAH_PREFILL_CHUNK`), an int8 KV cache by default (`CHEETAH_KV_Q8=0` restores bit-exact f32) cuts cache and prefix-snapshot memory ~4× and speeds attention up (measured: -16% prefill, +13% decode), an LRU KV-prefix cache skips re-prefilling shared history across turns, and serve warms the model up before binding |
+| ⚡ **Vulkan backend** | one registration per family on the GPU too; batched decode records a whole decoder layer into one submission (llama/qwen3 when every weight is Ant-VRAM-resident) instead of one submit per operator, and the KV cache is device-resident by default (`CHEETAH_VK_DEVICE_KV=0` restores the host mirror) — appended rows never round-trip through host memory; `CHEETAH_VK_PROFILE=1` prints per-op dispatch/traffic statistics at shutdown |
 | 🧩 **declarative model registry** | one registration file per family — architecture, chat template, stop markers, both backends, family constants; build.rs generates the registry, lookups derive from it |
 | 🔌 **OpenAI-compatible API** | `/v1/chat/completions` with SSE streaming, tool calls, API keys |
 | 🧰 **MCP, both directions** | **Server**: built into `cheetah serve` — the model is exposed at `POST /mcp` for any MCP agent, no flags needed. **Client**: `--mcp-server` / `--mcp-config` connects MCP servers whose tools the model calls in an agentic loop. Guide: [docs/MCP.md](docs/MCP.md) |
@@ -111,7 +112,10 @@ Key variables (full list in [docs/CODEBASE.md](docs/CODEBASE.md) §4):
 | `CHEETAH_KV_Q8` | `1` / `0` | `1` (int8 KV cache; `0` = bit-exact f32) |
 | `CHEETAH_PREFILL_CHUNK` | positive integer | `256` (rows per chunked-prefill GEMM batch, native backend) |
 | `RUST_LOG` | env-filter | `info` in serve (per-request TTFT/prefill timing on stderr) |
-| `CHEETAH_VRAM_POOL_SIZE` | bytes | `838860800` (800 MiB; Vulkan C substrate pool) |
+| `CHEETAH_VRAM_POOL_SIZE` | bytes | `838860800` (800 MiB; Vulkan C substrate pool — also bounds the device-resident KV cache; raise it for long contexts on the Vulkan path) |
+| `CHEETAH_VK_BATCH` | `1` / `0` | `1` (Vulkan batched decode: one recorded submission per layer when every layer weight is Ant-VRAM-resident; `0` = per-operator eager graph) |
+| `CHEETAH_VK_DEVICE_KV` | `1` / `0` | `1` (Vulkan device-resident KV cache: rows append on-device and attention binds the persistent buffers; `0` = legacy host-mirror cache) |
+| `CHEETAH_VK_PROFILE` | `1` / `0` | off (print per-op dispatch/submit/byte-traffic/fence-wait statistics at Vulkan shutdown) |
 
 ### 5. Run a chat
 

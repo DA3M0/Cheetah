@@ -53,7 +53,8 @@ cheetah/
 │   │   └── vulkan/             ★ the Vulkan backend (shared executor machinery)
 │   │       ├── transformer.rs  transformer config surface (VulkanTransformerConfig + per-family features); the decode graphs live in the registration files
 │   │       ├── ops.rs          generic catalog dispatch (VulkanOp → 5 buffers + 8 push constants)
-│   │       ├── context.rs      family-free forward machinery (VulkanForwardContext: expert residency, GPU slot paging, KV cache)
+│   │       ├── batch.rs        batched submission (1.4): records many dispatches into one command buffer (Batch/Span safe wrapper over the C batch API); device_test_guard serializes env-mutating device tests
+│   │       ├── context.rs      family-free forward machinery (VulkanForwardContext: expert residency, GPU slot paging; GpuKvCache: device-resident KV — pool buffers grown in position blocks, host fallback via CHEETAH_VK_DEVICE_KV=0)
 │   │       └── weights.rs      shared weight layer + precision-registry dispatch
 │   ├── mcp.rs                  ★ MCP client: server configs, tool registry, stdio transport (src/mcp/client.rs; docs/MCP.md)
 │   ├── native.rs               FFI: init/manifest update + Rust wrappers over cheetah_*.c
@@ -288,7 +289,10 @@ run_init_command      src/main.rs:90
 
 | Variable | Read by | Values | Effect |
 |----------|---------|--------|--------|
-| `CHEETAH_VRAM_POOL_SIZE` | cheetah_vulkan.c | bytes (default 800 MiB) | HOST_COHERENT allocator pool size; also filters devices (heap must ≥ pool) |
+| `CHEETAH_VRAM_POOL_SIZE` | cheetah_vulkan.c | bytes (default 800 MiB) | HOST_COHERENT allocator pool size; also filters devices (heap must ≥ pool); bounds the device-resident KV cache — raise it for long contexts |
+| `CHEETAH_VK_BATCH` | registrations (batched_forward_ready) | `1`/`0` (default `1`) | `0` forces the per-operator eager Vulkan graph; the batched path also needs every layer weight Ant-VRAM-resident |
+| `CHEETAH_VK_DEVICE_KV` | vulkan/context.rs (GpuKvCache) | `1`/`0` (default `1`) | `0` keeps the legacy host-mirror KV cache (per-token whole-cache upload) |
+| `CHEETAH_VK_PROFILE` | cheetah_vulkan.c | `1` | print per-op dispatch/submit/byte-traffic/fence-wait statistics at Vulkan shutdown |
 | `CHEETAH_MATMUL_SPV` | cheetah_vulkan.c | .spv path | overrides the f32 matmul shader |
 | `CHEETAH_MATMUL_BF16_SPV` | cheetah_vulkan.c | .spv path | overrides the bf16 matmul shader |
 | `CHEETAH_MATMUL_Q8_SPV` | cheetah_vulkan.c | .spv path | overrides the q8 matmul shader |

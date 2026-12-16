@@ -19,7 +19,18 @@
 #![cfg(feature = "vulkan")]
 
 use std::os::raw::c_void;
-use std::sync::MutexGuard;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+/// Serializes device-gated tests that mutate process-global environment
+/// (CHEETAH_VK_BATCH / CHEETAH_QUANT_Q8) or create models sharing one
+/// substrate: cargo test otherwise runs them on parallel threads, and the
+/// env toggling then races. Tests take the guard for their whole body.
+pub(crate) fn device_test_guard() -> MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 use crate::chat::precision;
 use super::weights::{Linear, WeightData};
@@ -75,6 +86,18 @@ impl Span {
         }
     }
 
+    /// A caller-owned persistent device span bound in place (the
+    /// device-resident KV buffers): no upload, no copy-back — the GPU reads
+    /// or writes the range where it lives.
+    pub(crate) fn resident_device(device: *mut c_void, bytes: usize) -> Self {
+        Self {
+            device,
+            handle: 0,
+            host: std::ptr::null_mut(),
+            bytes,
+        }
+    }
+
     /// A host-upload source without caller-provided device memory: the batch
     /// allocates the transient and copies at record time (norm weights, bias
     /// vectors, frequency tables, the KV cache).
@@ -94,6 +117,16 @@ impl Span {
             host: self.host,
             bytes: self.bytes,
         }
+    }
+
+    /// The byte length of the span's device range.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The raw device pointer of the span.
+    pub(crate) fn device(&self) -> *mut c_void {
+        self.device
     }
 
 }
@@ -168,6 +201,18 @@ impl Batch {
             ));
         }
         vk::batch_readback(source.device, host.as_mut_ptr().cast(), source.bytes)
+    }
+
+    /// Records one step's keys/values rows into the layer's persistent KV
+    /// buffer at `offset` bytes (device-resident KV path: the rows never
+    /// touch host memory).
+    pub(crate) fn kv_append(
+        &mut self,
+        destination: *mut c_void,
+        offset: usize,
+        keys: &Span,
+    ) -> Result<(), String> {
+        vk::batch_kv_append(destination, offset, keys.device, keys.bytes)
     }
 
     /// Device-to-device copy inside the pool (the residual clone).
@@ -509,6 +554,61 @@ impl Batch {
                     host: values.as_ptr().cast::<c_void>().cast_mut(),
                     bytes: values.len() * 4,
                 },
+            ],
+            [
+                Span::empty(),
+                Span::empty(),
+                Span::empty(),
+                output.clone(),
+                Span::empty(),
+            ],
+            ceil_div(sequence * query_heads, 64),
+            1,
+        )?;
+        Ok(output)
+    }
+
+    /// GQA attention over the device-resident KV cache inside a batch: the
+    /// persistent KV buffers bind as device-source spans (no per-step upload
+    /// — the traffic that made long-context Vulkan decode bandwidth-bound).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention_device(
+        &mut self,
+        query: &Span,
+        keys: &Span,
+        values: &Span,
+        sequence: usize,
+        offset: usize,
+        cache_len: usize,
+        query_heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        sliding_window: usize,
+    ) -> Result<Span, String> {
+        let query_count = sequence * query_heads * head_dim;
+        if query.bytes != query_count * 4 {
+            return Err("Batch device attention query span does not match the geometry.".into());
+        }
+        let output = self.alloc_f32(query_count)?;
+        let parameters = [
+            4u32,
+            sequence.try_into().unwrap_or(u32::MAX),
+            offset.try_into().unwrap_or(u32::MAX),
+            cache_len.try_into().unwrap_or(u32::MAX),
+            query_heads.try_into().unwrap_or(u32::MAX),
+            kv_heads.try_into().unwrap_or(u32::MAX),
+            head_dim.try_into().unwrap_or(u32::MAX),
+            sliding_window.try_into().unwrap_or(u32::MAX),
+        ];
+        self.dispatch(
+            PIPELINE_QWEN,
+            &parameters,
+            [
+                query.clone(),
+                keys.clone(),
+                Span::empty(),
+                Span::empty(),
+                values.clone(),
             ],
             [
                 Span::empty(),

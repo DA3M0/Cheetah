@@ -781,6 +781,16 @@ void *vk_alloc_vram(size_t size) {
             (unsigned char *)g_vulkan.mapped_memory + (size_t)aligned_offset;
         allocation->next = g_vulkan.allocations;
         g_vulkan.allocations = allocation;
+        /* Zero every allocation: the shaders' workgroups cover 64-lane
+         * groups regardless of the logical tensor width, so idle lanes of
+         * one operator can read past the live range into adjacent pool
+         * memory (the rms-norm/elementwise/attention lanes past a short
+         * tensor do). A deterministic zero invariant here makes dispatch
+         * results independent of where the free-list placed the range —
+         * without it, results depend on allocation history. Uploads
+         * overwrite the zeroed prefix; performance-relocated memset cost
+         * measured acceptable against the dispatch floor. */
+        memset(allocation->pointer, 0, (size_t)requested_size);
         allocator_unlock();
         return allocation->pointer;
     }
@@ -1202,12 +1212,14 @@ int vk_qwen_prepare(void) {
     return status;
 }
 
-static int run_qwen_compute(const void *const sources[5],
-                            void *const destinations[5],
-                            const size_t byte_sizes[5],
-                            const uint32_t parameters[8],
-                            uint32_t group_count_x) {
+static int run_qwen_compute_with_device(const void *const sources[5],
+                                        void *const destinations[5],
+                                        const size_t byte_sizes[5],
+                                        const uint32_t parameters[8],
+                                        void *const device_sources[5],
+                                        uint32_t group_count_x) {
     void *device_buffers[5] = {NULL, NULL, NULL, NULL, NULL};
+    int device_owned[5] = {0, 0, 0, 0, 0};
     VkBuffer buffers[5];
     VkDeviceSize offsets[5];
     VkDeviceSize ranges[5];
@@ -1254,6 +1266,29 @@ static int run_qwen_compute(const void *const sources[5],
             g_vulkan.properties.limits.maxStorageBufferRange) {
             report_error("Qwen tensor exceeds maxStorageBufferRange");
             goto cleanup;
+        }
+        if (device_sources != NULL && device_sources[i] != NULL) {
+            /* Caller-owned persistent device memory (the device-resident KV
+             * cache): bound in place, never allocated, uploaded, or freed
+             * through this dispatch. Source-only slots. */
+            if (destinations[i] != NULL) {
+                report_error("device-resident slots cannot be destinations");
+                goto cleanup;
+            }
+            if (sources[i] != NULL) {
+                report_error("a slot cannot be both device-resident and host-supplied");
+                goto cleanup;
+            }
+            device_buffers[i] = device_sources[i];
+            device_owned[i] = 1;
+            if (vk_get_vram_allocation(device_buffers[i], &buffers[i],
+                                       &offsets[i], &ranges[i]) != 0) {
+                goto cleanup;
+            }
+            buffer_infos[i].buffer = buffers[i];
+            buffer_infos[i].offset = offsets[i];
+            buffer_infos[i].range = ranges[i];
+            continue;
         }
         device_buffers[i] = vk_alloc_vram(allocation_size);
         if (device_buffers[i] == NULL) goto cleanup;
@@ -1369,10 +1404,22 @@ cleanup:
         vkDestroyDescriptorPool(g_vulkan.device, descriptor_pool, NULL);
     }
     for (i = 0; i < 5; ++i) {
-        if (device_buffers[i] != NULL) vk_free_vram(device_buffers[i]);
+        if (device_buffers[i] != NULL && !device_owned[i]) vk_free_vram(device_buffers[i]);
     }
     matmul_unlock();
     return status;
+}
+
+/* Host-pointer dispatch for the qwen operator set: every slot allocates and
+ * uploads through the pool. The `device_sources` variant above binds
+ * caller-owned persistent device memory (the device-resident KV cache). */
+static int run_qwen_compute(const void *const sources[5],
+                            void *const destinations[5],
+                            const size_t byte_sizes[5],
+                            const uint32_t parameters[8],
+                            uint32_t group_count_x) {
+    return run_qwen_compute_with_device(sources, destinations, byte_sizes,
+                                        parameters, NULL, group_count_x);
 }
 
 /* Resolve (env override or default) and lazily build a compute pipeline for a
@@ -1436,14 +1483,16 @@ static int ensure_custom_pipeline(const char *shader_env,
  * previous state before overwriting it. Destination-only slots are still
  * zeroed; source-only slots are never copied back. When custom_shader_env is
  * non-NULL a custom-shader pipeline is bound instead of g_qwen_pipeline. */
-static int run_op_compute(const char *custom_shader_env,
-                          const char *custom_default_spv,
-                          const void *const sources[5],
-                          void *const destinations[5],
-                          const size_t byte_sizes[5],
-                          const uint32_t parameters[8],
-                          uint32_t group_count_x) {
+static int run_op_compute_with_device(const char *custom_shader_env,
+                                      const char *custom_default_spv,
+                                      const void *const sources[5],
+                                      void *const destinations[5],
+                                      const size_t byte_sizes[5],
+                                      const uint32_t parameters[8],
+                                      void *const device_sources[5],
+                                      uint32_t group_count_x) {
     void *device_buffers[5] = {NULL, NULL, NULL, NULL, NULL};
+    int device_owned[5] = {0, 0, 0, 0, 0};
     VkBuffer buffers[5];
     VkDeviceSize offsets[5];
     VkDeviceSize ranges[5];
@@ -1496,6 +1545,29 @@ static int run_op_compute(const char *custom_shader_env,
             g_vulkan.properties.limits.maxStorageBufferRange) {
             report_error("operator tensor exceeds maxStorageBufferRange");
             goto cleanup;
+        }
+        if (device_sources != NULL && device_sources[i] != NULL) {
+            /* Caller-owned persistent device memory (device-resident state):
+             * bound in place, never allocated, uploaded, or freed here.
+             * Source-only slots. */
+            if (destinations[i] != NULL) {
+                report_error("device-resident slots cannot be destinations");
+                goto cleanup;
+            }
+            if (sources[i] != NULL) {
+                report_error("a slot cannot be both device-resident and host-supplied");
+                goto cleanup;
+            }
+            device_buffers[i] = device_sources[i];
+            device_owned[i] = 1;
+            if (vk_get_vram_allocation(device_buffers[i], &buffers[i],
+                                       &offsets[i], &ranges[i]) != 0) {
+                goto cleanup;
+            }
+            buffer_infos[i].buffer = buffers[i];
+            buffer_infos[i].offset = offsets[i];
+            buffer_infos[i].range = ranges[i];
+            continue;
         }
         device_buffers[i] = vk_alloc_vram(allocation_size);
         if (device_buffers[i] == NULL) goto cleanup;
@@ -1608,10 +1680,25 @@ cleanup:
         vkDestroyDescriptorPool(g_vulkan.device, descriptor_pool, NULL);
     }
     for (i = 0; i < 5; ++i) {
-        if (device_buffers[i] != NULL) vk_free_vram(device_buffers[i]);
+        if (device_buffers[i] != NULL && !device_owned[i]) vk_free_vram(device_buffers[i]);
     }
     matmul_unlock();
     return status;
+}
+
+/* Host-pointer dispatch for the shared_ops catalog: every slot allocates and
+ * uploads through the pool. The `device_sources` variant above binds
+ * caller-owned persistent device memory. */
+static int run_op_compute(const char *custom_shader_env,
+                          const char *custom_default_spv,
+                          const void *const sources[5],
+                          void *const destinations[5],
+                          const size_t byte_sizes[5],
+                          const uint32_t parameters[8],
+                          uint32_t group_count_x) {
+    return run_op_compute_with_device(custom_shader_env, custom_default_spv,
+                                      sources, destinations, byte_sizes,
+                                      parameters, NULL, group_count_x);
 }
 
 static uint32_t ceil_div_u32(uint32_t numerator, uint32_t denominator) {
@@ -1817,6 +1904,55 @@ int vk_qwen_attention(const float *query, const float *keys,
     parameters[7] = sliding_window;
     return run_qwen_compute(sources, destinations, sizes, parameters,
                             ceil_div_u32(sequence * query_heads, 64));
+}
+
+/* Attention over the device-resident KV cache: `keys`/`values` are pool
+ * pointers to the layer's persistent KV buffers (bound in place, never
+ * uploaded); the query still comes from host. Byte sizes describe the
+ * visible cache (`cache_len` rows) — the bound range may be the whole
+ * grown buffer, the shader reads only what `cache_len` indexes. */
+int vk_qwen_attention_device(const float *query, void *keys, void *values,
+                             float *output, uint32_t sequence, uint32_t offset,
+                             uint32_t cache_len, uint32_t query_heads,
+                             uint32_t kv_heads, uint32_t head_dim,
+                             uint32_t sliding_window) {
+    const void *sources[5] = {query, NULL, NULL, NULL, NULL};
+    void *const device_sources[5] = {NULL, keys, NULL, NULL, values};
+    void *destinations[5] = {NULL, NULL, NULL, output, NULL};
+    size_t sizes[5];
+    uint32_t parameters[8] = {0};
+    uint64_t query_count;
+    uint64_t kv_count;
+    if (query == NULL || keys == NULL || values == NULL || output == NULL ||
+        sequence == 0 || query_heads == 0 || kv_heads == 0 || head_dim == 0 ||
+        query_heads % kv_heads != 0 || offset > UINT32_MAX - sequence ||
+        cache_len < offset + sequence) {
+        report_error("invalid arguments to vk_qwen_attention_device");
+        return -1;
+    }
+    if (tensor_element_count(sequence, query_heads, head_dim, &query_count) != 0 ||
+        tensor_element_count(cache_len, kv_heads, head_dim, &kv_count) != 0 ||
+        query_count > UINT32_MAX || kv_count > UINT32_MAX ||
+        query_count > SIZE_MAX / sizeof(float) ||
+        kv_count > SIZE_MAX / sizeof(float) ||
+        (uint64_t)sequence * query_heads > UINT32_MAX) {
+        report_error("device attention tensor exceeds supported shader indexing");
+        return -1;
+    }
+    sizes[0] = sizes[3] = (size_t)query_count * sizeof(float);
+    sizes[1] = sizes[4] = (size_t)kv_count * sizeof(float);
+    sizes[2] = 0;
+    parameters[0] = 4;
+    parameters[1] = sequence;
+    parameters[2] = offset;
+    parameters[3] = cache_len;
+    parameters[4] = query_heads;
+    parameters[5] = kv_heads;
+    parameters[6] = head_dim;
+    parameters[7] = sliding_window;
+    return run_qwen_compute_with_device(sources, destinations, sizes, parameters,
+                                        device_sources,
+                                        ceil_div_u32(sequence * query_heads, 64));
 }
 
 static int matrix_byte_size(int rows, int columns, size_t *bytes_out) {
@@ -2302,7 +2438,19 @@ uint64_t cheetah_vulkan_weight_upload_bf16(const uint16_t *weights,
             VK_SUCCESS) {
             goto cleanup;
         }
-        copy_region.srcOffset = 0;
+        {
+            /* The staging range lives inside the pool buffer at whatever
+             * offset the free-list handed out — never assume 0. */
+            VkBuffer staging_pool_buffer = VK_NULL_HANDLE;
+            VkDeviceSize staging_offset = 0;
+            VkDeviceSize staging_range = 0;
+            if (vk_get_vram_allocation(staging, &staging_pool_buffer,
+                                       &staging_offset,
+                                       &staging_range) != 0) {
+                goto cleanup;
+            }
+            copy_region.srcOffset = staging_offset;
+        }
         copy_region.dstOffset = 0;
         copy_region.size = byte_size;
         vkCmdCopyBuffer(command_buffer, g_vulkan.pool_buffer, staging_buffer,
@@ -3199,7 +3347,16 @@ static uint64_t cheetah_vulkan_weight_upload_quant(const uint8_t *bytes,
             VK_SUCCESS) {
             goto cleanup;
         }
-        copy_region.srcOffset = 0;
+        {
+            VkBuffer quant_pool_buffer = VK_NULL_HANDLE;
+            VkDeviceSize quant_offset = 0;
+            VkDeviceSize quant_range = 0;
+            if (vk_get_vram_allocation(staging, &quant_pool_buffer,
+                                       &quant_offset, &quant_range) != 0) {
+                goto cleanup;
+            }
+            copy_region.srcOffset = quant_offset;
+        }
         copy_region.dstOffset = 0;
         copy_region.size = byte_size;
         vkCmdCopyBuffer(command_buffer, g_vulkan.pool_buffer, weight_buffer,
@@ -4070,5 +4227,78 @@ int vk_batch_readback(const void *device, void *host, size_t bytes) {
     g_batch.copybacks[g_batch.copyback_count].device = device;
     g_batch.copybacks[g_batch.copyback_count].bytes = bytes;
     g_batch.copyback_count += 1;
+    return 0;
+}
+
+/* Device-resident KV append (1.4): records a transfer-stage copy of one
+ * step's freshly computed keys/values rows from a batch-produced span into
+ * the layer's persistent KV buffer at `destination_offset` bytes — without
+ * the rows ever touching host memory. The whole-cache per-token upload this
+ * replaces is what made long-context Vulkan decode bandwidth-bound.
+ * Transfer barriers bracket the copy (compute write -> transfer read ->
+ * compute read), the same discipline as vk_batch_copy. */
+int vk_batch_kv_append(void *destination, size_t destination_offset,
+                       const void *source, size_t bytes) {
+    VkBuffer source_buffer;
+    VkBuffer destination_buffer;
+    VkDeviceSize source_offset;
+    VkDeviceSize destination_offset_aligned;
+    VkDeviceSize source_range;
+    VkDeviceSize destination_range;
+    VkBufferCopy copy_region;
+    VkMemoryBarrier pre_barrier;
+    VkMemoryBarrier post_barrier;
+
+    if (!g_batch.recording) {
+        report_error("vk_batch_kv_append outside a recording batch");
+        return -1;
+    }
+    if (g_batch.failed) {
+        return -1;
+    }
+    if (destination == NULL || source == NULL || bytes == 0 ||
+        vk_get_vram_allocation((void *)source, &source_buffer,
+                               &source_offset, &source_range) != 0 ||
+        vk_get_vram_allocation(destination, &destination_buffer,
+                               &destination_offset_aligned,
+                               &destination_range) != 0) {
+        report_error("invalid kv append arguments");
+        g_batch.failed = 1;
+        return -1;
+    }
+    if (source_buffer != g_vulkan.pool_buffer ||
+        destination_buffer != g_vulkan.pool_buffer) {
+        report_error("kv appends must stay inside the memory pool");
+        g_batch.failed = 1;
+        return -1;
+    }
+    if (destination_offset > SIZE_MAX - bytes ||
+        destination_offset_aligned > (VkDeviceSize)SIZE_MAX - bytes) {
+        report_error("kv append offset overflows");
+        g_batch.failed = 1;
+        return -1;
+    }
+    copy_region.srcOffset = source_offset;
+    copy_region.dstOffset = destination_offset_aligned + (VkDeviceSize)destination_offset;
+    copy_region.size = (VkDeviceSize)bytes;
+    memset(&pre_barrier, 0, sizeof(pre_barrier));
+    pre_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    pre_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    pre_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(g_batch.command_buffer,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre_barrier,
+                         0, NULL, 0, NULL);
+    vkCmdCopyBuffer(g_batch.command_buffer, source_buffer,
+                    destination_buffer, 1, &copy_region);
+    memset(&post_barrier, 0, sizeof(post_barrier));
+    post_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    post_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    post_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
+                                 VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(g_batch.command_buffer,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                         &post_barrier, 0, NULL, 0, NULL);
     return 0;
 }

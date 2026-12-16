@@ -159,6 +159,24 @@ void vk_batch_abort(void);
  * batch-produced span on the host without binding it as an op destination). */
 int vk_batch_readback(const void *device, void *host, size_t bytes);
 
+/* Device-resident KV append (1.4): records a transfer copy of one step's
+ * keys/values rows from a batch-produced span into the layer's persistent
+ * KV buffer at `destination_offset` bytes, never touching host memory.
+ * `destination` is the layer buffer's pool pointer; both operands must be
+ * pool allocations. */
+int vk_batch_kv_append(void *destination, size_t destination_offset,
+                       const void *source, size_t bytes);
+
+/* Attention over the device-resident KV cache (eager path): `keys`/`values`
+ * are pool pointers to the layer's persistent KV buffers, bound in place
+ * with no upload; the query still comes from host. Byte sizes describe the
+ * visible cache (`cache_len` rows). Returns 0 on success, -1 on failure. */
+int vk_qwen_attention_device(const float *query, void *keys, void *values,
+                             float *output, uint32_t sequence, uint32_t offset,
+                             uint32_t cache_len, uint32_t query_heads,
+                             uint32_t kv_heads, uint32_t head_dim,
+                             uint32_t sliding_window);
+
 #ifdef __cplusplus
 }
 #endif
