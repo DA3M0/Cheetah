@@ -219,13 +219,13 @@ You also need a Vulkan-capable device and its driver. If `glslc` is not on `PATH
 
 **Minimum driver versions** (per vendor; the batched decode path records multi-dispatch command buffers, which one legacy driver stack is known to mishandle):
 
-| Vendor | Minimum | Batched decode | Notes |
-|--------|---------|----------------|-------|
-| Intel (Mesa ANV) | Haswell (2013) iGPUs and newer | ✅ | oldest verified stack — all v1.4 paths green |
-| AMD (Mesa RADV) | any RADV-supported GPU | expected ✅ | vanilla SPIR-V 1.0 usage; not vendor-verified yet |
-| NVIDIA | **≥ 525 (mainline)** | ✅ | untested on real hardware; no known constraint |
-| NVIDIA **470 legacy branch** | — | ❌ | Keplar and older (GT 6xx/7xx M): segfaults nondeterministically inside `libnvidia-glcore` on ANY batched submission; eager per-op paths run but are unsupported. Not fixable driver-side (470 is the terminal branch for these GPUs) — upgrade the device or pin another with `CHEETAH_VK_DEVICE` |
-| Lavapipe (software) | any | ✅ | CI parity device |
+| Vendor | Batched decode | Notes |
+|--------|----------------|-------|
+| Intel (Mesa ANV) | ✅ | Haswell (2013) iGPUs and newer — oldest verified stack, all v1.4 paths green |
+| AMD (Mesa RADV) | expected ✅ | vanilla SPIR-V 1.0 usage; not vendor-verified yet |
+| NVIDIA | expected ✅ on **current mainline branches** | untested on real hardware; the batch-submit pattern is standard usage, so a mainline break is unlikely — but the exact cutoff is unmeasured. Recommend the latest branch your GPU supports |
+| NVIDIA **470 legacy branch** | ❌ | the terminal branch for Keplar/Maxwell/Volta (GT 6xx/7xx/9xxM-class): segfaults nondeterministically inside `libnvidia-glcore` on ANY batched submission; these GPUs can never run a fixed driver, so batched decode is permanently unavailable to them — the eager per-op path (incl. device-resident KV) works and is the supported fallback. Pascal users on 470 should upgrade to a mainline branch |
+| Lavapipe (software) | ✅ | CI parity device |
 
 **Verified devices** (full operator parity vs the CPU reference, re-run per release): Intel HD Graphics 4600 (Haswell iGPU) and Lavapipe — both green across the whole v1.4 surface (device-resident KV, batched decode, resident lm_head, GEMV); NVIDIA GT 730M — per-op parity at v1.3.4, re-partially-verified at v1.4.1 (all eager paths incl. device-resident KV, GEMV, quantized formats), batched submissions broken as above. On multi-GPU hosts, pin a device by name substring with `CHEETAH_VK_DEVICE` (e.g. `CHEETAH_VK_DEVICE=Intel`).
 
