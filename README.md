@@ -221,11 +221,13 @@ You also need a Vulkan-capable device and its driver. If `glslc` is not on `PATH
 
 | Vendor | Batched decode | Notes |
 |--------|----------------|-------|
-| Intel (Mesa ANV) | ✅ | Haswell (2013) iGPUs and newer — oldest verified stack, all v1.4 paths green |
-| AMD (Mesa RADV) | expected ✅ | vanilla SPIR-V 1.0 usage; not vendor-verified yet |
-| NVIDIA | expected ✅ on **current mainline branches** | untested on real hardware; the batch-submit pattern is standard usage, so a mainline break is unlikely — but the exact cutoff is unmeasured. Recommend the latest branch your GPU supports |
-| NVIDIA **470 legacy branch** | ❌ | the terminal branch for Keplar/Maxwell/Volta (GT 6xx/7xx/9xxM-class): segfaults nondeterministically inside `libnvidia-glcore` on ANY batched submission; these GPUs can never run a fixed driver, so batched decode is permanently unavailable to them — the eager per-op path (incl. device-resident KV) works and is the supported fallback. Pascal users on 470 should upgrade to a mainline branch |
+| Intel (Mesa ANV) | ✅ | Haswell (2013) iGPUs and newer — oldest verified stack, all v1.4 paths green. Mesa's open-source drivers have no EOL cut, so the floor is architectural, not a driver version |
+| AMD (Mesa RADV) | expected ✅ | GCN1 (HD 7000) and newer; vanilla SPIR-V 1.0 usage; not vendor-verified yet |
+| NVIDIA | expected ✅ on **GTX 10xx (Pascal) and newer, current mainline** | untested on real hardware; the batch-submit pattern is standard usage, so a mainline break is unlikely — but the exact cutoff is unmeasured. Note NVIDIA moves GPU generations to the legacy branch over time (Maxwell/Pascal/Volta end at the 580 branch): re-verify batched decode on a generation's terminal driver before relying on it long-term. The conservative floor for batched decode is therefore **Turing (RTX 20xx) and newer** |
+| NVIDIA **470 legacy branch** | ❌ | the terminal branch for Keplar/Maxwell/Volta (GT 6xx/7xx/9xxM-class): segfaults nondeterministically inside `libnvidia-glcore` on ANY batched submission. The eager per-op path (incl. device-resident KV) works and is the supported fallback for these GPUs |
 | Lavapipe (software) | ✅ | CI parity device |
+
+**Hardware floor, one line:** batched decode = NVIDIA GTX 10xx+ (conservatively RTX 20xx+), AMD GCN1+, Intel Haswell iGPU+ — i.e. any GPU whose vendor still ships a current driver branch. Older hardware runs the eager per-op path (full features, slower); the CPU backend runs everywhere.
 
 **Verified devices** (full operator parity vs the CPU reference, re-run per release): Intel HD Graphics 4600 (Haswell iGPU) and Lavapipe — both green across the whole v1.4 surface (device-resident KV, batched decode, resident lm_head, GEMV); NVIDIA GT 730M — per-op parity at v1.3.4, re-partially-verified at v1.4.1 (all eager paths incl. device-resident KV, GEMV, quantized formats), batched submissions broken as above. On multi-GPU hosts, pin a device by name substring with `CHEETAH_VK_DEVICE` (e.g. `CHEETAH_VK_DEVICE=Intel`).
 
