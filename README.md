@@ -207,7 +207,27 @@ cargo build --release --features vulkan
 CHEETAH_DEVICE=vulkan ./target/release/cheetah /path/to/model   # inline = one-shot
 ```
 
-You also need a Vulkan-capable device and its driver. If `glslc` is not on `PATH`, set `GLSLC` to its executable path before building. Vulkan inference is available for Qwen2, Qwen3, Gemma, Llama, Phi, Mistral, and Mixtral when built with `--features vulkan`; support depends on compatible model configuration and weights. Device parity (every operator output vs the CPU reference) is verified per vendor: Intel Haswell iGPU and Lavapipe (both re-verified with the v1.4 device-resident KV + batched decode + resident lm_head), and the NVIDIA GT 730M — verified per-op at v1.3.4 and re-partially-verified at v1.4.1 (all eager paths incl. the device-resident KV, plus GEMV/quantized), but the legacy 470.256.02 Keplar driver segfaults nondeterministically inside `libnvidia-glcore` on ANY batched submission (the batch-submit pattern itself; a driver restart does not clear it). Pin other devices with `CHEETAH_VK_DEVICE` on hosts still running the 470 legacy branch; modern driver stacks are unaffected. Vulkan builds on platforms other than Linux require a compatible Vulkan SDK and loader.
+You also need a Vulkan-capable device and its driver. If `glslc` is not on `PATH`, set `GLSLC` to its executable path before building. Vulkan inference is available for Qwen2, Qwen3, Gemma, Llama, Phi, Mistral, and Mixtral when built with `--features vulkan`; support depends on compatible model configuration and weights. Vulkan builds on platforms other than Linux require a compatible Vulkan SDK and loader.
+
+#### Vulkan device & driver requirements
+
+**Hard requirements** (checked at device init with clear errors):
+
+- a Vulkan 1.0+ physical device with a compute queue;
+- a `HOST_VISIBLE | HOST_COHERENT` memory heap of at least `CHEETAH_VRAM_POOL_SIZE` (default 800 MiB — this also bounds the device-resident KV cache);
+- `maxComputeWorkGroupInvocations ≥ 256` and 16×16 workgroups (the matmul shaders).
+
+**Minimum driver versions** (per vendor; the batched decode path records multi-dispatch command buffers, which one legacy driver stack is known to mishandle):
+
+| Vendor | Minimum | Batched decode | Notes |
+|--------|---------|----------------|-------|
+| Intel (Mesa ANV) | Haswell (2013) iGPUs and newer | ✅ | oldest verified stack — all v1.4 paths green |
+| AMD (Mesa RADV) | any RADV-supported GPU | expected ✅ | vanilla SPIR-V 1.0 usage; not vendor-verified yet |
+| NVIDIA | **≥ 525 (mainline)** | ✅ | untested on real hardware; no known constraint |
+| NVIDIA **470 legacy branch** | — | ❌ | Keplar and older (GT 6xx/7xx M): segfaults nondeterministically inside `libnvidia-glcore` on ANY batched submission; eager per-op paths run but are unsupported. Not fixable driver-side (470 is the terminal branch for these GPUs) — upgrade the device or pin another with `CHEETAH_VK_DEVICE` |
+| Lavapipe (software) | any | ✅ | CI parity device |
+
+**Verified devices** (full operator parity vs the CPU reference, re-run per release): Intel HD Graphics 4600 (Haswell iGPU) and Lavapipe — both green across the whole v1.4 surface (device-resident KV, batched decode, resident lm_head, GEMV); NVIDIA GT 730M — per-op parity at v1.3.4, re-partially-verified at v1.4.1 (all eager paths incl. device-resident KV, GEMV, quantized formats), batched submissions broken as above. On multi-GPU hosts, pin a device by name substring with `CHEETAH_VK_DEVICE` (e.g. `CHEETAH_VK_DEVICE=Intel`).
 
 On Windows, GPU builds under WSL2 additionally require the relevant GPU and driver support to be available inside WSL; the Linux commands alone do not install or configure that support.
 
@@ -334,7 +354,7 @@ The interactive preset wizard was removed in v1.3.3: `cheetah init` auto-configu
 | Device | Backend | Notes |
 |--------|---------|-------|
 | `CHEETAH_DEVICE=cpu` (default) | native mmap backend (Qwen2, Llama, Qwen3, Mixtral MoE, Mistral, Gemma, Phi) | Ant-tiered, SIMD kernels; requires a prepared model directory (`cheetah init`); architectures without a native backend report guidance |
-| `CHEETAH_DEVICE=vulkan` | independent Vulkan executor (`--features vulkan`) | Candle-free; Ant bucketed residency (VRAM/streams); Q8 quantization; verified on Lavapipe, Intel Haswell iGPU, NVIDIA GT 730M |
+| `CHEETAH_DEVICE=vulkan` | independent Vulkan executor (`--features vulkan`) | Candle-free; Ant bucketed residency (VRAM/streams); Q8 quantization; device-resident KV + batched decode + GEMV — minimum driver per vendor table in the Vulkan section (NVIDIA 470 legacy branch unsupported for batched decode) |
 
 The startup banner prints the backend capability list per architecture (`backends: native, vulkan`) and the resolved device (`device: native-cpu` / `device: Vulkan`). If the device does not match your expectation, check that `CHEETAH_DEVICE` is exported — an unexported variable silently falls back to the default. The OpenAI-compatible server resolves Ant from the model's preset file like chat; generation requests may additionally pass a `resident_units` override list.
 

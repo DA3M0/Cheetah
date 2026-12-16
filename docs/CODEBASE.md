@@ -331,11 +331,18 @@ cargo build --release --features avx512-vnni  # + VNNI int8-dot instructions (im
 cargo build --release --features cuda     # Candle CUDA (needs CUDA toolkit)
 cargo build --release --features metal    # Candle Metal (macOS)
 
-cargo test                           # default feature tests (225 passed, 3 ignored)
-cargo test --features vulkan         # + Vulkan executor/shader/catalog parity tests (258 passed, 5 ignored)
+cargo test                           # default feature tests (231 passed, 3 ignored)
+cargo test --features vulkan         # + Vulkan executor/shader/catalog parity tests (264 passed, 10 ignored)
+cargo test --features vulkan -- --ignored --skip bench_   # + device-gated tests (parity lockstep, GEMV) on the local device
 cargo test native_                   # all native-backend tests
 cargo test -- --test-threads=4       # parallel (some tests are timing-sensitive)
 ```
+
+Vulkan device/driver requirements and the per-vendor minimum driver table
+live in README ("Vulkan device & driver requirements"): NVIDIA 470 legacy
+(Keplar and older) cannot execute the batch-submit pattern — pin another
+device with `CHEETAH_VK_DEVICE`; everything Mesa (ANV Haswell+, RADV,
+Lavapipe) and NVIDIA mainline ≥ 525 is expected to work.
 
 Tests that need local artifacts (auto-skip when absent):
 - `ant_lifecycle_against_real_prepared_model` — `/home/benny/models/qwen-0.5b-prepared`

@@ -155,6 +155,7 @@ cheetah-vulkan: device '...' (API ..., discrete=N)   ← vulkan builds only
 | `Native backend: unknown unit '...'` | the runner requested a unit the family does not carry | make the unit optional (bias/qk-norm pattern) or fix the name |
 | `neither tied embeddings nor a separate 'lm_head.weight' tensor` | the config's `tie_word_embeddings` contradicts the units manifest | fix the config or the manifest (re-run `cheetah init`) |
 | `no Vulkan device has a compute queue and a sufficiently large ... heap` | no ICD satisfies the pool requirement | install a driver/ICD, or lower `CHEETAH_VRAM_POOL_SIZE` |
+| segfault inside `libnvidia-glcore` during Vulkan decode | the NVIDIA 470 legacy branch (Keplar and older) cannot execute the batch-submit pattern | upgrade past the 470 legacy branch, or pin another device with `CHEETAH_VK_DEVICE` (eager per-op paths still run on 470, unsupported) |
 | `Failed to read .../config.json ... manifest snapshot is missing '...'` | directory was never `cheetah init`-ed | run `cheetah init` |
 
 ---
