@@ -752,8 +752,10 @@ fn gemma_vulkan_loader(
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "vulkan")]
+use crate::chat::vulkan::batch::{Batch, Span};
+#[cfg(feature = "vulkan")]
 use crate::chat::vulkan::context::{
-    GpuKvCache, apply_activation, page_linear, validate_sequence,
+    Activation, GpuKvCache, apply_activation, page_linear, validate_sequence,
 };
 #[cfg(feature = "vulkan")]
 use crate::chat::vulkan::transformer::VulkanTransformerConfig;
@@ -787,6 +789,9 @@ pub(crate) struct GemmaVulkanExecutor {
     layers: Vec<GemmaVulkanLayer>,
     final_norm: WeightData,
     lm_head: WeightData,
+    /// Lazily-uploaded resident copy of the embedding table for the batched
+    /// decode path (see the llama executor's field documentation).
+    embedding_slot: Option<crate::chat::vulkan::weights::VulkanWeightSlot>,
 }
 
 #[cfg(feature = "vulkan")]
@@ -929,6 +934,7 @@ Ok(Self {
             layers,
             final_norm,
             lm_head,
+            embedding_slot: None,
         })
     }
 
@@ -957,6 +963,9 @@ Ok(Self {
             self.config.head_dim,
             cached_elements,
         )?;
+        if sequence <= 64 && self.batched_forward_ready() {
+            return self.forward_batched(tokens, offset, sequence);
+        }
         let hidden = self.config.hidden_size;
         let (table_ptr, table_format, table_elements) = self.embedding.ffi_parts();
         let mut activations = cheetah::native::vulkan::embedding_gather(
@@ -1026,6 +1035,140 @@ Ok(Self {
             .rms_norm(last, 1, hidden, self.config.rms_norm_eps)?;
         self.lm_head
             .linear(&normalized, 1, hidden, self.config.vocab_size)
+    }
+
+    /// Whether the batched decode path can serve the next forward: every
+    /// layer linear must live in the Ant VRAM bucket with device-resident
+    /// KV promoted, and `CHEETAH_VK_BATCH=0` opts out (the parity harness
+    /// compares the two paths through it).
+    fn batched_forward_ready(&self) -> bool {
+        if std::env::var("CHEETAH_VK_BATCH").is_ok_and(|value| value == "0") {
+            return false;
+        }
+        self.layers.iter().all(|layer| {
+            layer.kv.is_device()
+                && [
+                    &layer.q_proj,
+                    &layer.k_proj,
+                    &layer.v_proj,
+                    &layer.o_proj,
+                    &layer.gate,
+                    &layer.up,
+                    &layer.down,
+                ]
+                .iter()
+                .all(|linear| linear.slot.is_some())
+        })
+    }
+
+    /// The batched forward: one recorded submission per layer — input norm,
+    /// q/k/v projections, rope, the device-side KV append, attention over
+    /// the persistent buffers, o_proj, both residuals, post-norm and the
+    /// GeGLU block. Only the activations cross a batch boundary; the lm
+    /// head stays eager.
+    fn forward_batched(
+        &mut self,
+        tokens: &[u32],
+        offset: usize,
+        sequence: usize,
+    ) -> Result<Vec<f32>, String> {
+        let cfg = &self.config;
+        let hidden = cfg.hidden_size;
+        let q_heads = cfg.num_attention_heads;
+        let kv_heads = cfg.num_key_value_heads;
+        let head_dim = cfg.head_dim;
+        let rms_norm_eps = cfg.rms_norm_eps;
+        let activation = cfg.activation;
+        let rope_freqs =
+            crate::chat::native::ops::scaled_freqs(cfg.rope_theta, head_dim, &cfg.rope_scaling);
+        if self.embedding_slot.is_none() {
+            self.embedding_slot = crate::chat::vulkan::weights::upload_slot(
+                "model.embed_tokens.weight",
+                &self.embedding,
+                0,
+            );
+        }
+        let (table_ptr, table_format, table_elements) = self.embedding.ffi_parts();
+        let table_span = match &self.embedding_slot {
+            Some(slot) => Span::resident(slot.handle),
+            None => {
+                let element_size = if table_format == 0 { 4 } else { 2 };
+                Span::uploaded(table_ptr, table_elements * element_size)
+            }
+        };
+
+        let mut batch = Batch::begin(8)?;
+        // Gemma scales the gathered rows by sqrt(hidden).
+        let activations = batch.gather(tokens, &table_span, table_format, hidden, true)?;
+        let mut activations_host = vec![0.0f32; sequence * hidden];
+        batch.readback(&activations, &mut activations_host)?;
+        batch.end()?;
+
+        for (layer_index, layer) in self.layers.iter_mut().enumerate() {
+            let mut batch = Batch::begin(24)?;
+            let act = batch.source_from_host(&activations_host)?;
+            let residual = batch.alloc_f32(sequence * hidden)?;
+            batch.copy(&residual, &act)?;
+            let normed = batch.rms_norm(&layer.input_norm, &act, sequence, hidden, rms_norm_eps)?;
+            let q = batch.linear_resident(&layer.q_proj, &normed, sequence)?;
+            let k = batch.linear_resident(&layer.k_proj, &normed, sequence)?;
+            let v = batch.linear_resident(&layer.v_proj, &normed, sequence)?;
+            let (q, k) = batch.rotary(
+                &q,
+                &k,
+                sequence,
+                offset,
+                q_heads,
+                kv_heads,
+                head_dim,
+                head_dim,
+                &rope_freqs,
+            )?;
+            // 1.4: the rotated rows copy straight into the layer's
+            // device-resident KV buffer; no row touches host memory.
+            layer.kv.batch_append(&mut batch, &k, &v)?;
+            let attention = layer.kv.batch_attention(
+                &mut batch,
+                &q,
+                sequence,
+                offset,
+                q_heads,
+                kv_heads,
+                head_dim,
+                cfg.window_for_layer(layer_index),
+            )?;
+            let projected = batch.linear_resident(&layer.o_proj, &attention, sequence)?;
+            let activated_input = batch.add(&residual, &projected)?;
+            let mlp_residual = batch.alloc_f32(sequence * hidden)?;
+            batch.copy(&mlp_residual, &activated_input)?;
+            let normed = batch.rms_norm(
+                &layer.post_attention_norm,
+                &activated_input,
+                sequence,
+                hidden,
+                rms_norm_eps,
+            )?;
+            let gate = batch.linear_resident(&layer.gate, &normed, sequence)?;
+            let up = batch.linear_resident(&layer.up, &normed, sequence)?;
+            let activated = match activation {
+                Activation::Silu => batch.silu_mul(&gate, &up)?,
+                Activation::Gelu => batch.gelu_mul(&gate, &up, false)?,
+                Activation::NewGelu => batch.gelu_mul(&gate, &up, true)?,
+            };
+            let feed_forward = batch.linear_resident(&layer.down, &activated, sequence)?;
+            let output = batch.add(&mlp_residual, &feed_forward)?;
+            batch.readback(&output, &mut activations_host)?;
+            batch.end()?;
+        }
+
+        let last_row = activations_host[(sequence - 1) * hidden..].to_vec();
+        let mut batch = Batch::begin(4)?;
+        let last = batch.source_from_host(&last_row)?;
+        let normalized = batch.rms_norm(&self.final_norm, &last, 1, hidden, rms_norm_eps)?;
+        let mut normed_host = vec![0.0f32; hidden];
+        batch.readback(&normalized, &mut normed_host)?;
+        batch.end()?;
+        self.lm_head.linear(&normed_host, 1, hidden, self.config.vocab_size)
     }
 
     /// Ant bucketing: page one weight tensor between the GPU bucket and the
@@ -1104,5 +1247,183 @@ mod vulkan_feature_tests {
         assert!(config.features.tie_word_embeddings);
         assert_eq!(config.features.max_position_embeddings_default, Some(4096));
         assert_eq!(config.features.rms_norm_eps_default, Some(1e-6));
+    }
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+mod gemma_batched_parity {
+    use super::*;
+    use crate::chat::registry::{self, ModelForward as _};
+    use std::collections::BTreeMap;
+
+    /// Writes a tiny BF16 gemma checkpoint: tied embeddings, tanh-gelu
+    /// (GeGLU), the norm offsets applied at load, and a hybrid sliding
+    /// window pattern (every 2nd layer full) — the fixture exercises the
+    /// batched gather scale, gelu_mul and windowed attention.
+    pub(crate) fn write_fixture(directory: &std::path::Path) {
+        let config = r#"{
+            "model_type": "gemma",
+            "architectures": ["GemmaForCausalLM"],
+            "vocab_size": 32,
+            "hidden_size": 8,
+            "intermediate_size": 12,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "hidden_act": "gelu_pytorch_tanh",
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "sliding_window_pattern": 2,
+            "max_position_embeddings": 64
+        }"#;
+        std::fs::create_dir_all(directory).unwrap();
+        std::fs::write(directory.join("config.json"), config).unwrap();
+
+        let pattern = |len: usize, seed: f32| -> Vec<u16> {
+            (0..len)
+                .map(|index| {
+                    half::bf16::from_f32((index as f32 * 1.7 + seed).sin() * 0.6).to_bits()
+                })
+                .collect()
+        };
+        let mut tensors: Vec<(String, Vec<usize>, Vec<u16>)> = vec![
+            ("model.embed_tokens.weight".into(), vec![32, 8], pattern(32 * 8, 0.3)),
+            ("model.norm.weight".into(), vec![8], pattern(8, 1.1)),
+        ];
+        for layer in 0..2usize {
+            let prefix = format!("model.layers.{layer}.");
+            tensors.push((
+                format!("{prefix}input_layernorm.weight"),
+                vec![8],
+                pattern(8, 3.0 + layer as f32),
+            ));
+            tensors.push((
+                format!("{prefix}post_attention_layernorm.weight"),
+                vec![8],
+                pattern(8, 4.0 + layer as f32),
+            ));
+            for name in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+                tensors.push((
+                    format!("{prefix}self_attn.{name}.weight"),
+                    vec![8, 8],
+                    pattern(64, 5.0 + layer as f32 + name.len() as f32),
+                ));
+            }
+            tensors.push((format!("{prefix}mlp.gate_proj.weight"), vec![12, 8], pattern(96, 7.0)));
+            tensors.push((format!("{prefix}mlp.up_proj.weight"), vec![12, 8], pattern(96, 8.0)));
+            tensors.push((format!("{prefix}mlp.down_proj.weight"), vec![8, 12], pattern(96, 9.0)));
+        }
+        let views: Vec<(String, safetensors::tensor::TensorView<'static>)> = tensors
+            .into_iter()
+            .map(|(name, shape, bits)| {
+                let leaked: &'static [u8] = Box::leak(
+                    bits.into_iter()
+                        .flat_map(|b| b.to_le_bytes())
+                        .collect::<Vec<u8>>()
+                        .into_boxed_slice(),
+                );
+                (
+                    name,
+                    safetensors::tensor::TensorView::new(safetensors::Dtype::BF16, shape, leaked)
+                        .unwrap(),
+                )
+            })
+            .collect();
+        std::fs::write(
+            directory.join("model.safetensors"),
+            safetensors::serialize(views, None).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn load_model() -> Box<dyn ModelForward> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("cheetah-gemma-batch-parity-{nonce}"));
+        write_fixture(&base);
+        crate::native::init_model(&base, &base).unwrap();
+        cheetah::native::vulkan::initialize().unwrap();
+        cheetah::native::vulkan::prepare().unwrap();
+        let paths: Vec<std::path::PathBuf> = std::fs::read_dir(base.join(".cheetah/weights"))
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .collect();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(base.join("config.json")).unwrap()).unwrap();
+        let mut plan = BTreeMap::new();
+        for layer in 0..2usize {
+            for unit in [
+                "self_attn.q_proj",
+                "self_attn.k_proj",
+                "self_attn.v_proj",
+                "self_attn.o_proj",
+                "mlp.gate_proj",
+                "mlp.up_proj",
+                "mlp.down_proj",
+            ] {
+                plan.insert(format!("model.layers.{layer}.{unit}.weight"), "vram".to_string());
+            }
+        }
+        let registry::BackendLoader::Vulkan(load) =
+            registry::backend_loader_for_architecture("gemma", "vulkan")
+                .expect("gemma registers a vulkan backend")
+        else {
+            unreachable!()
+        };
+        load(&paths, &[], raw, &plan).unwrap()
+    }
+
+    /// The batched decode graph must reproduce the eager per-operator graph
+    /// over a multi-step lockstep decode — with the embedding scale, GeGLU
+    /// and the hybrid sliding-window pattern exercised on both paths.
+    #[test]
+    #[ignore = "requires a Vulkan compute device"]
+    fn gemma_batched_forward_matches_eager() {
+        let _serial = crate::chat::vulkan::batch::device_test_guard();
+        let mut eager = load_model();
+        let mut batched = load_model();
+        // SAFETY: test-scoped process env mutation; single-threaded test.
+        unsafe { std::env::set_var("CHEETAH_VK_BATCH", "0") };
+        let prompt = [3u32, 17, 25];
+        let eager_logits = eager.forward(&prompt, 0).unwrap();
+        let batched_logits = batched.forward(&prompt, 0).unwrap();
+        for (index, (e, b)) in eager_logits.iter().zip(&batched_logits).enumerate() {
+            assert!(
+                (e - b).abs() <= 1e-3,
+                "prefill logit {index}: eager {e} vs batched {b}"
+            );
+        }
+        let argmax = |values: &[f32]| -> u32 {
+            values
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map(|(index, _)| index as u32)
+                .unwrap_or(0)
+        };
+        let mut token = argmax(&eager_logits);
+        let mut history = prompt.to_vec();
+        for step in 1..=8usize {
+            history.push(token);
+            let eager_logits = eager.forward(&[token], history.len() - 1).unwrap();
+            // SAFETY: test-scoped process env mutation.
+            unsafe { std::env::set_var("CHEETAH_VK_BATCH", "1") };
+            let batched_logits = batched.forward(&[token], history.len() - 1).unwrap();
+            // SAFETY: test-scoped process env mutation.
+            unsafe { std::env::set_var("CHEETAH_VK_BATCH", "0") };
+            for (index, (e, b)) in eager_logits.iter().zip(&batched_logits).enumerate() {
+                assert!(
+                    (e - b).abs() <= 1e-3,
+                    "step {step} logit {index}: eager {e} vs batched {b}"
+                );
+            }
+            assert_eq!(argmax(&eager_logits), argmax(&batched_logits), "step {step} diverged");
+            token = argmax(&eager_logits);
+        }
+        // SAFETY: test-scoped process env mutation.
+        unsafe { std::env::remove_var("CHEETAH_VK_BATCH") };
+        cheetah::native::vulkan::shutdown().unwrap();
     }
 }

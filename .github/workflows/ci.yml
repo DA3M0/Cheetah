@@ -31,6 +31,11 @@ jobs:
           # build.rs invokes $GLSLC; glslangValidator accepts the same
           # -o <out> <in.comp> invocation for compute shaders.
           GLSLC=$(command -v glslangValidator) cargo test --features vulkan
+          # Device-gated tests (--ignored): the batched-parity lockstep tests
+          # and the executor fixtures run against the lavapipe device. The
+          # env-gated q8/lease tests self-skip without their variables; the
+          # timing benches (bench_*) stay a local practice — they cost ~11 min.
+          GLSLC=$(command -v glslangValidator) cargo test --features vulkan -- --ignored --skip bench_
           # The substrate lease protocol under concurrent churn (v1.3.4-patch3)
           GLSLC=$(command -v glslangValidator) CHEETAH_TEST_VULKAN_LEASES=1 \
             cargo test --features vulkan concurrent_leases -- --test-threads=1
