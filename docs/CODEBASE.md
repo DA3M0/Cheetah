@@ -293,6 +293,7 @@ run_init_command      src/main.rs:90
 | `CHEETAH_VK_BATCH` | registrations (batched_forward_ready) | `1`/`0` (default `1`) | `0` forces the per-operator eager Vulkan graph; the batched path also needs every layer weight Ant-VRAM-resident |
 | `CHEETAH_VK_DEVICE_KV` | vulkan/context.rs (GpuKvCache) | `1`/`0` (default `1`) | `0` keeps the legacy host-mirror KV cache (per-token whole-cache upload) |
 | `CHEETAH_VK_PROFILE` | cheetah_vulkan.c | `1` | print per-op dispatch/submit/byte-traffic/fence-wait statistics at Vulkan shutdown |
+| `CHEETAH_VK_DEVICE` | cheetah_vulkan.c | name substring | pin the physical device on multi-GPU hosts (substring match on the device name) |
 | `CHEETAH_MATMUL_SPV` | cheetah_vulkan.c | .spv path | overrides the f32 matmul shader |
 | `CHEETAH_MATMUL_BF16_SPV` | cheetah_vulkan.c | .spv path | overrides the bf16 matmul shader |
 | `CHEETAH_MATMUL_Q8_SPV` | cheetah_vulkan.c | .spv path | overrides the q8 matmul shader |

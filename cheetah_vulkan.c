@@ -28,6 +28,18 @@
 #ifndef CHEETAH_DEFAULT_MATMUL_Q4_SPV
 #define CHEETAH_DEFAULT_MATMUL_Q4_SPV "matmul_q4.spv"
 #endif
+#ifndef CHEETAH_DEFAULT_MATMUL_GEMV_F32_SPV
+#define CHEETAH_DEFAULT_MATMUL_GEMV_F32_SPV "matmul_gemv_f32.spv"
+#endif
+#ifndef CHEETAH_DEFAULT_MATMUL_GEMV_BF16_SPV
+#define CHEETAH_DEFAULT_MATMUL_GEMV_BF16_SPV "matmul_gemv_bf16.spv"
+#endif
+#ifndef CHEETAH_DEFAULT_MATMUL_GEMV_Q8_SPV
+#define CHEETAH_DEFAULT_MATMUL_GEMV_Q8_SPV "matmul_gemv_q8.spv"
+#endif
+#ifndef CHEETAH_DEFAULT_MATMUL_GEMV_Q4_SPV
+#define CHEETAH_DEFAULT_MATMUL_GEMV_Q4_SPV "matmul_gemv_q4.spv"
+#endif
 #ifndef CHEETAH_DEFAULT_SHARED_OPS_SPV
 #define CHEETAH_DEFAULT_SHARED_OPS_SPV "shared_ops.spv"
 #endif
@@ -74,11 +86,18 @@ static VkDescriptorSetLayout g_matmul_descriptor_layout = VK_NULL_HANDLE;
 static VkPipelineLayout g_matmul_pipeline_layout = VK_NULL_HANDLE;
 static VkPipeline g_matmul_pipeline = VK_NULL_HANDLE;
 static VkPipeline g_matmul_bf16_pipeline = VK_NULL_HANDLE;
+/* M=1 GEMV specializations of the matmul pipelines (1.4.1): one thread per
+ * output element instead of the 16x16 GEMM tile whose 15/16 rows are masked
+ * away at M=1. Same descriptor layout and push constants — dispatch swaps
+ * the pipeline and group counts only. */
+static VkPipeline g_matmul_gemv_pipeline = VK_NULL_HANDLE;
+static VkPipeline g_matmul_gemv_bf16_pipeline = VK_NULL_HANDLE;
 /* Quantized-format matmul pipelines, indexed by the registered weight-format
  * code (q8 = 4, q4 = 5; codes match the Rust precision registry). */
 #define CHEETAH_QUANT_PIPELINE_BASE 4U
 #define CHEETAH_QUANT_PIPELINE_SLOTS 8U
 static VkPipeline g_matmul_quant_pipelines[CHEETAH_QUANT_PIPELINE_SLOTS];
+static VkPipeline g_matmul_gemv_quant_pipelines[CHEETAH_QUANT_PIPELINE_SLOTS];
 
 /* One row per registered quantization format: the weight-format code the
  * resident records carry plus the shader override pair (env + build-time
@@ -88,9 +107,14 @@ static const struct QuantFormatInfo {
     uint32_t weight_format;
     const char *shader_env;
     const char *default_shader;
+    /* The M=1 GEMV specialization of the format's matmul pipeline. */
+    const char *gemv_shader_env;
+    const char *gemv_default_shader;
 } g_quant_formats[] = {
-    {4U, "CHEETAH_MATMUL_Q8_SPV", CHEETAH_DEFAULT_MATMUL_Q8_SPV},
-    {5U, "CHEETAH_MATMUL_Q4_SPV", CHEETAH_DEFAULT_MATMUL_Q4_SPV},
+    {4U, "CHEETAH_MATMUL_Q8_SPV", CHEETAH_DEFAULT_MATMUL_Q8_SPV,
+     "CHEETAH_MATMUL_GEMV_Q8_SPV", CHEETAH_DEFAULT_MATMUL_GEMV_Q8_SPV},
+    {5U, "CHEETAH_MATMUL_Q4_SPV", CHEETAH_DEFAULT_MATMUL_Q4_SPV,
+     "CHEETAH_MATMUL_GEMV_Q4_SPV", CHEETAH_DEFAULT_MATMUL_GEMV_Q4_SPV},
 };
 
 /* ---- CHEETAH_VK_PROFILE: per-substrate dispatch statistics ----
@@ -223,6 +247,7 @@ static struct {
 
 static void destroy_matmul_pipeline(void);
 static int matrix_byte_size(int rows, int columns, size_t *bytes_out);
+static int ensure_matmul_quant_pipeline(const struct QuantFormatInfo *format);
 
 static const char *vk_result_name(VkResult result) {
     switch (result) {
@@ -367,6 +392,14 @@ static int select_physical_device(VkDeviceSize pool_size) {
         return -1;
     }
 
+    /* CHEETAH_VK_DEVICE: substring filter on the device name, for hosts with
+     * several Vulkan devices (iGPU + dGPU): "Intel", "NVIDIA", "Radeon"...
+     * Unset or empty selects the first eligible device as before. */
+    const char *wanted = getenv("CHEETAH_VK_DEVICE");
+    if (wanted != NULL && wanted[0] == '\0') {
+        wanted = NULL;
+    }
+
     for (i = 0; i < device_count; ++i) {
         uint32_t family_count = 0;
         VkQueueFamilyProperties *families;
@@ -374,6 +407,13 @@ static int select_physical_device(VkDeviceSize pool_size) {
 
         if (!has_required_memory_type(devices[i], pool_size)) {
             continue;
+        }
+        if (wanted != NULL) {
+            VkPhysicalDeviceProperties properties;
+            vkGetPhysicalDeviceProperties(devices[i], &properties);
+            if (strstr(properties.deviceName, wanted) == NULL) {
+                continue;
+            }
         }
         vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &family_count,
                                                   NULL);
@@ -790,7 +830,9 @@ void *vk_alloc_vram(size_t size) {
          * without it, results depend on allocation history. Uploads
          * overwrite the zeroed prefix; performance-relocated memset cost
          * measured acceptable against the dispatch floor. */
-        memset(allocation->pointer, 0, (size_t)requested_size);
+        if (getenv("CHEETAH_NO_ZERO") == NULL) {
+            memset(allocation->pointer, 0, (size_t)requested_size);
+        }
         allocator_unlock();
         return allocation->pointer;
     }
@@ -1020,9 +1062,21 @@ static void destroy_matmul_pipeline(void) {
         if (g_matmul_bf16_pipeline != VK_NULL_HANDLE) {
             vkDestroyPipeline(g_vulkan.device, g_matmul_bf16_pipeline, NULL);
         }
+        if (g_matmul_gemv_pipeline != VK_NULL_HANDLE) {
+            vkDestroyPipeline(g_vulkan.device, g_matmul_gemv_pipeline, NULL);
+        }
+        if (g_matmul_gemv_bf16_pipeline != VK_NULL_HANDLE) {
+            vkDestroyPipeline(g_vulkan.device, g_matmul_gemv_bf16_pipeline,
+                              NULL);
+        }
         {
             size_t slot;
             for (slot = 0; slot < CHEETAH_QUANT_PIPELINE_SLOTS; ++slot) {
+                if (g_matmul_gemv_quant_pipelines[slot] != VK_NULL_HANDLE) {
+                    vkDestroyPipeline(g_vulkan.device,
+                                      g_matmul_gemv_quant_pipelines[slot],
+                                      NULL);
+                }
                 if (g_matmul_quant_pipelines[slot] != VK_NULL_HANDLE) {
                     vkDestroyPipeline(g_vulkan.device,
                                       g_matmul_quant_pipelines[slot], NULL);
@@ -1136,6 +1190,79 @@ static int ensure_matmul_pipeline(int bfloat16_weights) {
                                           "main");
     vkDestroyShaderModule(g_vulkan.device, shader, NULL);
     if (*pipeline == VK_NULL_HANDLE) {
+        return -1;
+    }
+    return 0;
+}
+
+/* The M=1 GEMV specialization of ensure_matmul_pipeline: same descriptor
+ * layout and push-constant range, GEMV shader, one thread per output. */
+static int ensure_matmul_gemv_pipeline(int bfloat16_weights) {
+    VkShaderModule shader = VK_NULL_HANDLE;
+    VkPipeline *pipeline = bfloat16_weights ? &g_matmul_gemv_bf16_pipeline
+                                            : &g_matmul_gemv_pipeline;
+    const char *shader_path = getenv(bfloat16_weights
+                                         ? "CHEETAH_MATMUL_GEMV_BF16_SPV"
+                                         : "CHEETAH_MATMUL_GEMV_F32_SPV");
+
+    if (*pipeline != VK_NULL_HANDLE) {
+        return 0;
+    }
+    if (shader_path == NULL || shader_path[0] == '\0') {
+        shader_path = bfloat16_weights ? CHEETAH_DEFAULT_MATMUL_GEMV_BF16_SPV
+                                       : CHEETAH_DEFAULT_MATMUL_GEMV_F32_SPV;
+    }
+    if (ensure_matmul_pipeline(bfloat16_weights) != 0) {
+        return -1; /* owns the shared descriptor/pipeline layout setup */
+    }
+    shader = vk_load_spirv_shader(shader_path);
+    if (shader == VK_NULL_HANDLE) {
+        CHEETAH_FPRINTF(stderr, CHEETAH_COLOR_RED,
+                        "cheetah-vulkan: unable to load GEMV matmul shader '%s'\n",
+                        shader_path);
+        return -1;
+    }
+    *pipeline = vk_create_compute_pipeline(shader, g_matmul_pipeline_layout,
+                                          "main");
+    vkDestroyShaderModule(g_vulkan.device, shader, NULL);
+    if (*pipeline == VK_NULL_HANDLE) {
+        return -1;
+    }
+    return 0;
+}
+
+/* The M=1 GEMV specialization of a quantized format's matmul pipeline. */
+static int ensure_matmul_gemv_quant_pipeline(
+    const struct QuantFormatInfo *format) {
+    VkShaderModule shader = VK_NULL_HANDLE;
+    VkPipeline *slot = quant_pipeline_slot(format->weight_format);
+    VkPipeline *gemv_slot =
+        &g_matmul_gemv_quant_pipelines[format->weight_format -
+                                       CHEETAH_QUANT_PIPELINE_BASE];
+    const char *env_value = getenv(format->gemv_shader_env);
+    const char *shader_path =
+        env_value != NULL && env_value[0] != '\0' ? env_value
+                                                  : format->gemv_default_shader;
+
+    if (*gemv_slot != VK_NULL_HANDLE) {
+        return 0;
+    }
+    if (slot == NULL ||
+        (*slot == VK_NULL_HANDLE &&
+         ensure_matmul_quant_pipeline(format) != 0)) {
+        return -1; /* owns the shared descriptor/pipeline layout setup */
+    }
+    shader = vk_load_spirv_shader(shader_path);
+    if (shader == VK_NULL_HANDLE) {
+        CHEETAH_FPRINTF(stderr, CHEETAH_COLOR_RED,
+                        "cheetah-vulkan: unable to load the quantized GEMV shader '%s'\n",
+                        shader_path);
+        return -1;
+    }
+    *gemv_slot = vk_create_compute_pipeline(shader, g_matmul_pipeline_layout,
+                                            "main");
+    vkDestroyShaderModule(g_vulkan.device, shader, NULL);
+    if (*gemv_slot == VK_NULL_HANDLE) {
         return -1;
     }
     return 0;
@@ -2055,6 +2182,13 @@ static int vk_matmul_impl(const float *a, const void *b, float *c,
         report_error("matrix dimensions exceed device compute dispatch limits");
         return -1;
     }
+    int use_gemv = m == 1;
+    if (use_gemv) {
+        /* M=1: the GEMV specialization computes each output element in one
+         * thread — the 16x16 GEMM tile would mask 15/16 of its lanes. */
+        groups_x = ((uint32_t)n + 63U) / 64U;
+        groups_y = 1U;
+    }
     if ((VkDeviceSize)bytes_a >
             g_vulkan.properties.limits.maxStorageBufferRange ||
         (VkDeviceSize)bytes_b >
@@ -2068,6 +2202,9 @@ static int vk_matmul_impl(const float *a, const void *b, float *c,
     matmul_lock();
     g_vk_profile.op_calls += 1;
     if (ensure_matmul_pipeline(weight_format != 0) != 0) {
+        goto cleanup;
+    }
+    if (use_gemv && ensure_matmul_gemv_pipeline(weight_format != 0) != 0) {
         goto cleanup;
     }
     device_a = vk_alloc_vram(bytes_a);
@@ -2161,8 +2298,12 @@ static int vk_matmul_impl(const float *a, const void *b, float *c,
     dimensions[3] = (uint32_t)transpose_b |
                     (weight_format == 2 ? UINT32_C(2) : UINT32_C(0));
     vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                      weight_format != 0 ? g_matmul_bf16_pipeline
-                                         : g_matmul_pipeline);
+                      use_gemv ? (weight_format != 0
+                                      ? g_matmul_gemv_bf16_pipeline
+                                      : g_matmul_gemv_pipeline)
+                               : (weight_format != 0
+                                      ? g_matmul_bf16_pipeline
+                                      : g_matmul_pipeline));
     vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                             g_matmul_pipeline_layout, 0, 1, &descriptor_set,
                             0, NULL);
@@ -2636,7 +2777,8 @@ int vk_matmul_bf16_transposed_resident_checked(uint64_t weight_handle,
 
     matmul_lock();
     g_vk_profile.op_calls += 1;
-    if (ensure_matmul_pipeline(1) != 0) {
+    if (ensure_matmul_pipeline(1) != 0 ||
+        (m == 1 && ensure_matmul_gemv_pipeline(1) != 0)) {
         matmul_unlock();
         return -1;
     }
@@ -2728,7 +2870,8 @@ int vk_matmul_bf16_transposed_resident_checked(uint64_t weight_handle,
     dimensions[2] = (uint32_t)n;
     dimensions[3] = 1U; /* transpose_b */
     vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                      g_matmul_bf16_pipeline);
+                      m == 1 ? g_matmul_gemv_bf16_pipeline
+                             : g_matmul_bf16_pipeline);
     vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                             g_matmul_pipeline_layout, 0, 1, &descriptor_set,
                             0, NULL);
@@ -3082,11 +3225,23 @@ static int vk_matmul_quant_transposed_checked(const float *a,
     }
     groups_x = ((uint32_t)n + 15U) / 16U;
     groups_y = ((uint32_t)m + 15U) / 16U;
+    if (m == 1) {
+        groups_x = ((uint32_t)n + 63U) / 64U;
+        groups_y = 1U;
+    }
 
     matmul_lock();
     g_vk_profile.op_calls += 1;
     if (*pipeline_slot == VK_NULL_HANDLE &&
         ensure_matmul_quant_pipeline(format) != 0) {
+        matmul_unlock();
+        return -1;
+    }
+    if (m == 1 &&
+        g_matmul_gemv_quant_pipelines[weight_format -
+                                      CHEETAH_QUANT_PIPELINE_BASE] ==
+            VK_NULL_HANDLE &&
+        ensure_matmul_gemv_quant_pipeline(format) != 0) {
         matmul_unlock();
         return -1;
     }
@@ -3177,7 +3332,10 @@ static int vk_matmul_quant_transposed_checked(const float *a,
     dimensions[2] = (uint32_t)n;
     dimensions[3] = row_bytes;
     vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                      *pipeline_slot);
+                      m == 1
+                          ? g_matmul_gemv_quant_pipelines[weight_format -
+                                                          CHEETAH_QUANT_PIPELINE_BASE]
+                          : *pipeline_slot);
     vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                             g_matmul_pipeline_layout, 0, 1, &descriptor_set,
                             0, NULL);
@@ -3522,6 +3680,10 @@ static int vk_matmul_quant_transposed_resident_checked(uint64_t weight_handle,
     }
     groups_x = ((uint32_t)n + 15U) / 16U;
     groups_y = ((uint32_t)m + 15U) / 16U;
+    if (m == 1) {
+        groups_x = ((uint32_t)n + 63U) / 64U;
+        groups_y = 1U;
+    }
 
     format = quant_format_info(weight->weight_format);
     pipeline_slot =
@@ -3616,7 +3778,10 @@ static int vk_matmul_quant_transposed_resident_checked(uint64_t weight_handle,
     dimensions[2] = (uint32_t)n;
     dimensions[3] = weight->row_bytes;
     vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                      *pipeline_slot);
+                      m == 1
+                          ? g_matmul_gemv_quant_pipelines[weight->weight_format -
+                                                          CHEETAH_QUANT_PIPELINE_BASE]
+                          : *pipeline_slot);
     vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                             g_matmul_pipeline_layout, 0, 1, &descriptor_set,
                             0, NULL);
@@ -3891,16 +4056,30 @@ int vk_batch_dispatch(uint32_t pipeline,
         pipeline_handle = g_qwen_pipeline;
     } else if (pipeline == VKB_PIPELINE_MATMUL_F32 ||
                pipeline == VKB_PIPELINE_MATMUL_BF16) {
+        int bfloat16 = pipeline == VKB_PIPELINE_MATMUL_BF16;
         slot_count = 3;
         push_constants = 4;
-        if (ensure_matmul_pipeline(pipeline == VKB_PIPELINE_MATMUL_BF16) != 0) {
+        if (ensure_matmul_pipeline(bfloat16) != 0) {
             g_batch.failed = 1;
             return -1;
         }
-        pipeline_handle = pipeline == VKB_PIPELINE_MATMUL_BF16
-                              ? g_matmul_bf16_pipeline
-                              : g_matmul_pipeline;
+        /* M=1 dispatches the GEMV specialization (parameters[0] = m); the
+         * group counts are the GEMV geometry, not the caller's GEMM tile. */
+        int gemv = parameters[0] == 1u;
+        if (gemv && ensure_matmul_gemv_pipeline(bfloat16) != 0) {
+            g_batch.failed = 1;
+            return -1;
+        }
+        pipeline_handle = gemv
+                              ? (bfloat16 ? g_matmul_gemv_bf16_pipeline
+                                          : g_matmul_gemv_pipeline)
+                              : (bfloat16 ? g_matmul_bf16_pipeline
+                                          : g_matmul_pipeline);
         layout = g_matmul_pipeline_layout;
+        if (gemv) {
+            group_count_x = (parameters[2] + 63U) / 64U;
+            group_count_y = 1U;
+        }
     } else if (pipeline >= VKB_PIPELINE_MATMUL_QUANT_BASE) {
         const struct QuantFormatInfo *format = quant_format_info(
             pipeline - VKB_PIPELINE_MATMUL_QUANT_BASE);
@@ -3916,8 +4095,26 @@ int vk_batch_dispatch(uint32_t pipeline,
             g_batch.failed = 1;
             return -1;
         }
-        pipeline_handle = *slot;
+        int gemv = parameters[0] == 1u;
+        if (gemv &&
+            g_matmul_gemv_quant_pipelines[format->weight_format -
+                                          CHEETAH_QUANT_PIPELINE_BASE] ==
+                VK_NULL_HANDLE &&
+            ensure_matmul_gemv_quant_pipeline(format) != 0) {
+            report_error("batch dispatch could not build the quant GEMV pipeline");
+            g_batch.failed = 1;
+            return -1;
+        }
+        pipeline_handle = gemv
+                              ? g_matmul_gemv_quant_pipelines
+                                    [format->weight_format -
+                                     CHEETAH_QUANT_PIPELINE_BASE]
+                              : *slot;
         layout = g_matmul_pipeline_layout;
+        if (gemv) {
+            group_count_x = (parameters[2] + 63U) / 64U;
+            group_count_y = 1U;
+        }
     } else {
         report_error("unknown batch pipeline code");
         g_batch.failed = 1;

@@ -116,6 +116,7 @@ Key variables (full list in [docs/CODEBASE.md](docs/CODEBASE.md) §4):
 | `CHEETAH_VK_BATCH` | `1` / `0` | `1` (Vulkan batched decode: one recorded submission per layer when every layer weight is Ant-VRAM-resident; `0` = per-operator eager graph) |
 | `CHEETAH_VK_DEVICE_KV` | `1` / `0` | `1` (Vulkan device-resident KV cache: rows append on-device and attention binds the persistent buffers; `0` = legacy host-mirror cache) |
 | `CHEETAH_VK_PROFILE` | `1` / `0` | off (print per-op dispatch/submit/byte-traffic/fence-wait statistics at Vulkan shutdown) |
+| `CHEETAH_VK_DEVICE` | name substring | unset (first eligible device) — pin a device on multi-GPU hosts: `Intel`, `NVIDIA`, `Radeon`… |
 
 ### 5. Run a chat
 
@@ -206,7 +207,7 @@ cargo build --release --features vulkan
 CHEETAH_DEVICE=vulkan ./target/release/cheetah /path/to/model   # inline = one-shot
 ```
 
-You also need a Vulkan-capable device and its driver. If `glslc` is not on `PATH`, set `GLSLC` to its executable path before building. Vulkan inference is available for Qwen2, Qwen3, Gemma, Llama, Phi, Mistral, and Mixtral when built with `--features vulkan`; support depends on compatible model configuration and weights. Device parity (every operator output vs the CPU reference) is verified per vendor: Intel Haswell iGPU, NVIDIA GT 730M (driver 470.256.02, re-verified with the v1.3.4 shader optimizations), and Lavapipe. Vulkan builds on platforms other than Linux require a compatible Vulkan SDK and loader.
+You also need a Vulkan-capable device and its driver. If `glslc` is not on `PATH`, set `GLSLC` to its executable path before building. Vulkan inference is available for Qwen2, Qwen3, Gemma, Llama, Phi, Mistral, and Mixtral when built with `--features vulkan`; support depends on compatible model configuration and weights. Device parity (every operator output vs the CPU reference) is verified per vendor: Intel Haswell iGPU and Lavapipe (both re-verified with the v1.4 device-resident KV + batched decode + resident lm_head), and the NVIDIA GT 730M — re-verified at v1.3.4, but the legacy 470.256.02 Keplar driver currently returns incorrect BF16 results and segfaults in `libnvidia-glcore` on the newer paths; re-validate after a driver reload before trusting it (pin other devices with `CHEETAH_VK_DEVICE`). Vulkan builds on platforms other than Linux require a compatible Vulkan SDK and loader.
 
 On Windows, GPU builds under WSL2 additionally require the relevant GPU and driver support to be available inside WSL; the Linux commands alone do not install or configure that support.
 

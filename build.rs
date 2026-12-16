@@ -70,6 +70,10 @@ fn main() {
     println!("cargo:rerun-if-changed=cheetah_memory.h");
     println!("cargo:rerun-if-changed=matmul.comp");
     println!("cargo:rerun-if-changed=matmul_bf16.comp");
+    println!("cargo:rerun-if-changed=matmul_gemv_f32.comp");
+    println!("cargo:rerun-if-changed=matmul_gemv_bf16.comp");
+    println!("cargo:rerun-if-changed=matmul_gemv_q8.comp");
+    println!("cargo:rerun-if-changed=matmul_gemv_q4.comp");
     println!("cargo:rerun-if-changed=matmul_q8.comp");
     println!("cargo:rerun-if-changed=matmul_q4.comp");
     println!("cargo:rerun-if-changed=shared_ops.comp");
@@ -238,6 +242,30 @@ fn discover_shaders(directories: &[&Path]) -> Vec<ShaderSource> {
             source: PathBuf::from("matmul_bf16.comp"),
             output: "matmul_bf16.spv".into(),
             c_define: Some("CHEETAH_DEFAULT_MATMUL_BF16_SPV"),
+        },
+        ShaderSource {
+            name: "matmul_gemv_f32".into(),
+            source: PathBuf::from("matmul_gemv_f32.comp"),
+            output: "matmul_gemv_f32.spv".into(),
+            c_define: Some("CHEETAH_DEFAULT_MATMUL_GEMV_F32_SPV"),
+        },
+        ShaderSource {
+            name: "matmul_gemv_bf16".into(),
+            source: PathBuf::from("matmul_gemv_bf16.comp"),
+            output: "matmul_gemv_bf16.spv".into(),
+            c_define: Some("CHEETAH_DEFAULT_MATMUL_GEMV_BF16_SPV"),
+        },
+        ShaderSource {
+            name: "matmul_gemv_q8".into(),
+            source: PathBuf::from("matmul_gemv_q8.comp"),
+            output: "matmul_gemv_q8.spv".into(),
+            c_define: Some("CHEETAH_DEFAULT_MATMUL_GEMV_Q8_SPV"),
+        },
+        ShaderSource {
+            name: "matmul_gemv_q4".into(),
+            source: PathBuf::from("matmul_gemv_q4.comp"),
+            output: "matmul_gemv_q4.spv".into(),
+            c_define: Some("CHEETAH_DEFAULT_MATMUL_GEMV_Q4_SPV"),
         },
         ShaderSource {
             name: "shared_ops".into(),

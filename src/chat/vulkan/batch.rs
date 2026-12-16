@@ -19,15 +19,16 @@
 #![cfg(feature = "vulkan")]
 
 use std::os::raw::c_void;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::MutexGuard;
 
 /// Serializes device-gated tests that mutate process-global environment
 /// (CHEETAH_VK_BATCH / CHEETAH_QUANT_Q8) or create models sharing one
 /// substrate: cargo test otherwise runs them on parallel threads, and the
 /// env toggling then races. Tests take the guard for their whole body.
-pub(crate) fn device_test_guard() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+#[cfg(test)]
+pub(crate) fn device_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -122,11 +123,6 @@ impl Span {
     /// The byte length of the span's device range.
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
-    }
-
-    /// The raw device pointer of the span.
-    pub(crate) fn device(&self) -> *mut c_void {
-        self.device
     }
 
 }
@@ -501,71 +497,6 @@ impl Batch {
             1,
         )?;
         Ok((query_output, key_output))
-    }
-
-    /// GQA attention with causal masking + sliding window over the host-side
-    /// KV cache (uploaded at record time, exactly like the eager path).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn attention(
-        &mut self,
-        query: &Span,
-        keys: &[f32],
-        values: &[f32],
-        sequence: usize,
-        offset: usize,
-        cache_len: usize,
-        query_heads: usize,
-        kv_heads: usize,
-        head_dim: usize,
-        sliding_window: usize,
-    ) -> Result<Span, String> {
-        let query_count = sequence * query_heads * head_dim;
-        let kv_count = cache_len * kv_heads * head_dim;
-        if query.bytes != query_count * 4 || keys.len() != kv_count || values.len() != kv_count {
-            return Err("Batch attention spans do not match the cache geometry.".into());
-        }
-        let output = self.alloc_f32(query_count)?;
-        let parameters = [
-            4u32,
-            sequence.try_into().unwrap_or(u32::MAX),
-            offset.try_into().unwrap_or(u32::MAX),
-            cache_len.try_into().unwrap_or(u32::MAX),
-            query_heads.try_into().unwrap_or(u32::MAX),
-            kv_heads.try_into().unwrap_or(u32::MAX),
-            head_dim.try_into().unwrap_or(u32::MAX),
-            sliding_window.try_into().unwrap_or(u32::MAX),
-        ];
-        self.dispatch(
-            PIPELINE_QWEN,
-            &parameters,
-            [
-                query.clone(),
-                Span {
-                    device: std::ptr::null_mut(),
-                    handle: 0,
-                    host: keys.as_ptr().cast::<c_void>().cast_mut(),
-                    bytes: keys.len() * 4,
-                },
-                Span::empty(),
-                Span::empty(),
-                Span {
-                    device: std::ptr::null_mut(),
-                    handle: 0,
-                    host: values.as_ptr().cast::<c_void>().cast_mut(),
-                    bytes: values.len() * 4,
-                },
-            ],
-            [
-                Span::empty(),
-                Span::empty(),
-                Span::empty(),
-                output.clone(),
-                Span::empty(),
-            ],
-            ceil_div(sequence * query_heads, 64),
-            1,
-        )?;
-        Ok(output)
     }
 
     /// GQA attention over the device-resident KV cache inside a batch: the

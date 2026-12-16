@@ -773,6 +773,11 @@ pub(crate) struct Qwen2VulkanExecutor {
     /// Lazily-uploaded resident copy of the embedding table for the batched
     /// decode path (see the llama executor's field documentation).
     embedding_slot: Option<crate::chat::vulkan::weights::VulkanWeightSlot>,
+    /// Lazily-uploaded resident copy of the lm head: without it every Vulkan
+    /// path streams the head from host PER FORWARD — for a real vocabulary
+    /// that is hundreds of MB per decoded token (Qwen3-4B: ~778 MB/token),
+    /// the single largest remaining decode cost.
+    lm_head_slot: Option<crate::chat::vulkan::weights::VulkanWeightSlot>,
 }
 
 #[cfg(feature = "vulkan")]
@@ -912,6 +917,7 @@ Ok(Self {
             final_norm,
             lm_head,
             embedding_slot: None,
+            lm_head_slot: None,
         })
     }
 
@@ -920,6 +926,28 @@ Ok(Self {
         for layer in &mut self.layers {
             layer.kv.clear();
         }
+    }
+
+    /// Promotes the lm head to the resident bucket (BF16 only — the upload
+    /// operator serves BF16; other precisions keep the streaming path).
+    fn ensure_lm_head_slot(&mut self) {
+        self.lm_head_slot = crate::chat::vulkan::weights::upload_slot("lm_head.weight", &self.lm_head, 0);
+    }
+
+    /// The lm head forward: the resident matmul when the head is promoted
+    /// (no per-forward host upload), the streaming path otherwise.
+    fn lm_head_forward(&self, input: &[f32], rows: usize) -> Result<Vec<f32>, String> {
+        let head = Linear {
+            name: "lm_head".into(),
+            input_size: self.config.hidden_size,
+            output_size: self.config.vocab_size,
+            weight: self.lm_head.clone(),
+            bias: None,
+            slot: self.lm_head_slot.as_ref().map(|slot| {
+                crate::chat::vulkan::weights::VulkanWeightSlot { handle: slot.handle }
+            }),
+        };
+        head.forward(input, rows)
     }
 
     /// The qwen2 decode graph: validate, gather embeddings as a shader, then
@@ -939,6 +967,7 @@ Ok(Self {
             self.config.head_dim,
             cached_elements,
         )?;
+        self.ensure_lm_head_slot();
         if sequence <= 64 && self.batched_forward_ready() {
             return self.forward_batched(tokens, offset, sequence);
         }
@@ -1011,8 +1040,7 @@ Ok(Self {
         let normalized = self
             .final_norm
             .rms_norm(last, 1, hidden, self.config.rms_norm_eps)?;
-        self.lm_head
-            .linear(&normalized, 1, hidden, self.config.vocab_size)
+        self.lm_head_forward(&normalized, 1)
     }
 
     /// Whether the batched decode path can serve the next forward: every
@@ -1143,14 +1171,37 @@ Ok(Self {
             batch.end()?;
         }
 
+        if self.lm_head_slot.is_none() {
+            self.ensure_lm_head_slot();
+        }
         let last_row = activations_host[(sequence - 1) * hidden..].to_vec();
-        let mut batch = Batch::begin(4)?;
+        let mut batch = Batch::begin(8)?;
         let last = batch.source_from_host(&last_row)?;
         let normalized = batch.rms_norm(&self.final_norm, &last, 1, hidden, rms_norm_eps)?;
-        let mut normed_host = vec![0.0f32; hidden];
-        batch.readback(&normalized, &mut normed_host)?;
-        batch.end()?;
-        self.lm_head.linear(&normed_host, 1, hidden, self.config.vocab_size)
+        if self.lm_head_slot.is_some() {
+            // The lm head matmul joins the final submission: the logits are
+            // the only readback — no per-token host upload of the head.
+            let head = Linear {
+                name: "lm_head".into(),
+                input_size: hidden,
+                output_size: self.config.vocab_size,
+                weight: self.lm_head.clone(),
+                bias: None,
+                slot: self.lm_head_slot.as_ref().map(|slot| {
+                    crate::chat::vulkan::weights::VulkanWeightSlot { handle: slot.handle }
+                }),
+            };
+            let logits = batch.linear_resident(&head, &normalized, 1)?;
+            let mut logits_host = vec![0.0f32; self.config.vocab_size];
+            batch.readback(&logits, &mut logits_host)?;
+            batch.end()?;
+            Ok(logits_host)
+        } else {
+            let mut normed_host = vec![0.0f32; hidden];
+            batch.readback(&normalized, &mut normed_host)?;
+            batch.end()?;
+            self.lm_head.linear(&normed_host, 1, hidden, self.config.vocab_size)
+        }
     }
 
     /// Ant bucketing: page one weight tensor between the GPU bucket and the

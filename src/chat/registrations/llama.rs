@@ -797,6 +797,11 @@ pub(crate) struct LlamaVulkanExecutor {
     /// the batched path binds the table by handle when the backend can serve
     /// it (BF16; f32/f16 keep the per-forward upload).
     embedding_slot: Option<crate::chat::vulkan::weights::VulkanWeightSlot>,
+    /// Lazily-uploaded resident copy of the lm head: without it every Vulkan
+    /// path streams the head from host PER FORWARD — for a real vocabulary
+    /// that is hundreds of MB per decoded token (Qwen3-4B: ~778 MB/token),
+    /// the single largest remaining decode cost.
+    lm_head_slot: Option<crate::chat::vulkan::weights::VulkanWeightSlot>,
 }
 
 #[cfg(feature = "vulkan")]
@@ -938,6 +943,7 @@ impl LlamaVulkanExecutor {
             final_norm,
             lm_head,
             embedding_slot: None,
+            lm_head_slot: None,
         })
     }
 
@@ -946,6 +952,40 @@ impl LlamaVulkanExecutor {
         for layer in &mut self.layers {
             layer.kv.clear();
         }
+    }
+
+    /// Promotes the lm head to the resident bucket (BF16 only — the upload
+    /// operator serves BF16; other precisions keep the streaming path).
+    /// Tied embeddings reuse the embedding slot's buffer.
+    fn ensure_lm_head_slot(&mut self) {
+        if self.lm_head_slot.is_some() {
+            return;
+        }
+        if self.config.features.tie_word_embeddings
+            && let Some(slot) = &self.embedding_slot
+        {
+            self.lm_head_slot = Some(crate::chat::vulkan::weights::VulkanWeightSlot {
+                handle: slot.handle,
+            });
+            return;
+        }
+        self.lm_head_slot = crate::chat::vulkan::weights::upload_slot("lm_head.weight", &self.lm_head, 0);
+    }
+
+    /// The lm head forward: the resident matmul when the head is promoted
+    /// (no per-forward host upload), the streaming path otherwise.
+    fn lm_head_forward(&self, input: &[f32], rows: usize) -> Result<Vec<f32>, String> {
+        let head = Linear {
+            name: "lm_head".into(),
+            input_size: self.config.hidden_size,
+            output_size: self.config.vocab_size,
+            weight: self.lm_head.clone(),
+            bias: None,
+            slot: self.lm_head_slot.as_ref().map(|slot| {
+                crate::chat::vulkan::weights::VulkanWeightSlot { handle: slot.handle }
+            }),
+        };
+        head.forward(input, rows)
     }
 
     /// The llama decode graph: validate, gather embeddings as a shader, then
@@ -968,6 +1008,7 @@ impl LlamaVulkanExecutor {
             self.config.head_dim,
             cached_elements,
         )?;
+        self.ensure_lm_head_slot();
         if sequence <= 64 && self.batched_forward_ready() {
             return self.forward_batched(tokens, offset, sequence);
         }
@@ -1040,8 +1081,7 @@ impl LlamaVulkanExecutor {
         let normalized = self
             .final_norm
             .rms_norm(last, 1, hidden, self.config.rms_norm_eps)?;
-        self.lm_head
-            .linear(&normalized, 1, hidden, self.config.vocab_size)
+        self.lm_head_forward(&normalized, 1)
     }
 
     /// Whether the batched decode path can serve the next forward: every
@@ -1196,14 +1236,37 @@ impl LlamaVulkanExecutor {
 
         // Final norm on the last position, then the eager lm head (its
         // result is the forward's return value and it carries no Ant slot).
+        if self.lm_head_slot.is_none() {
+            self.ensure_lm_head_slot();
+        }
         let last_row = activations_host[(sequence - 1) * hidden..].to_vec();
-        let mut batch = Batch::begin(4)?;
+        let mut batch = Batch::begin(8)?;
         let last = batch.source_from_host(&last_row)?;
         let normalized = batch.rms_norm(&self.final_norm, &last, 1, hidden, rms_norm_eps)?;
-        let mut normed_host = vec![0.0f32; hidden];
-        batch.readback(&normalized, &mut normed_host)?;
-        batch.end()?;
-        self.lm_head.linear(&normed_host, 1, hidden, self.config.vocab_size)
+        if self.lm_head_slot.is_some() {
+            // The lm head matmul joins the final submission: the logits are
+            // the only readback — no per-token host upload of the head.
+            let head = Linear {
+                name: "lm_head".into(),
+                input_size: hidden,
+                output_size: self.config.vocab_size,
+                weight: self.lm_head.clone(),
+                bias: None,
+                slot: self.lm_head_slot.as_ref().map(|slot| {
+                    crate::chat::vulkan::weights::VulkanWeightSlot { handle: slot.handle }
+                }),
+            };
+            let logits = batch.linear_resident(&head, &normalized, 1)?;
+            let mut logits_host = vec![0.0f32; self.config.vocab_size];
+            batch.readback(&logits, &mut logits_host)?;
+            batch.end()?;
+            Ok(logits_host)
+        } else {
+            let mut normed_host = vec![0.0f32; hidden];
+            batch.readback(&normalized, &mut normed_host)?;
+            batch.end()?;
+            self.lm_head.linear(&normed_host, 1, hidden, self.config.vocab_size)
+        }
     }
 
     /// Ant bucketing: page one weight tensor between the GPU bucket and the
@@ -1454,5 +1517,59 @@ mod batched_parity_tests {
             .max_by(|(_, a), (_, b)| a.total_cmp(b))
             .map(|(index, _)| index as u32)
             .unwrap_or(0)
+    }
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+mod profile_probe {
+    use super::batched_parity_tests::write_fixture;
+    use crate::chat::registry::{self, ModelForward as _};
+    use std::collections::BTreeMap;
+
+    /// Prints the CHEETAH_VK_PROFILE report for one batched decode session
+    /// (the CLI skips destructors, so the substrate never reports there).
+    #[test]
+    #[ignore = "requires a Vulkan compute device"]
+    fn profile_batched_decode() {
+        let _serial = crate::chat::vulkan::batch::device_test_guard();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("cheetah-profile-{nonce}"));
+        write_fixture(&base);
+        crate::native::init_model(&base, &base).unwrap();
+        cheetah::native::vulkan::initialize().unwrap();
+        cheetah::native::vulkan::prepare().unwrap();
+        let paths: Vec<std::path::PathBuf> = std::fs::read_dir(base.join(".cheetah/weights"))
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .collect();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(base.join("config.json")).unwrap()).unwrap();
+        let mut plan = BTreeMap::new();
+        for layer in 0..2usize {
+            for unit in [
+                "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
+                "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
+            ] {
+                plan.insert(format!("model.layers.{layer}.{unit}.weight"), "vram".to_string());
+            }
+        }
+        let registry::BackendLoader::Vulkan(load) =
+            registry::backend_loader_for_architecture("llama", "vulkan").unwrap()
+        else { unreachable!() };
+        let mut model = load(&paths, &[], raw, &plan).unwrap();
+        let mut token = 3u32;
+        for step in 0..8usize {
+            let _ = model.forward(&[token], step).unwrap();
+            token = (token + 5) % 30;
+        }
+        // Drain every lease so the substrate really shuts down and the
+        // CHEETAH_VK_PROFILE report prints.
+        for _ in 0..4 {
+            let _ = cheetah::native::vulkan::shutdown();
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

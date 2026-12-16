@@ -270,7 +270,9 @@ impl GpuKvCache {
         true
     }
 
-    /// Cached positions so far.
+    /// Cached positions so far. Unused until the Vulkan executors adopt
+    /// prefix caching (the eager validation path uses `elements`).
+    #[allow(dead_code)]
     pub(crate) fn len(&self) -> usize {
         self.len_positions
     }
@@ -308,6 +310,8 @@ impl GpuKvCache {
     }
 
     /// Host key/value rows (host storage only; empty for device storage).
+    /// Unused until the Vulkan executors adopt prefix caching.
+    #[allow(dead_code)]
     pub(crate) fn host_rows(&self) -> (&[f32], &[f32]) {
         match &self.storage {
             KvStorage::Host { keys, values } => (keys, values),
@@ -317,11 +321,11 @@ impl GpuKvCache {
 
     /// Grows the device buffers so they hold at least `positions` rows.
     fn grow_device(&mut self, positions: usize) -> Result<(), String> {
-        let (KvStorage::Device {
+        let KvStorage::Device {
             keys,
             values,
             capacity_positions,
-        }) = &mut self.storage
+        } = &mut self.storage
         else {
             return Ok(());
         };

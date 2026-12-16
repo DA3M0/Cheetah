@@ -1,0 +1,44 @@
+#version 450
+
+// M=1 matvec specialization of matmul.comp: one thread per output element
+// (local_size 64, one workgroup per 64 outputs) instead of the 16x16 GEMM
+// tile whose 15/16 rows are masked away at M=1. Push constants and buffer
+// layout match the GEMM shader exactly — the C dispatch swaps the pipeline
+// and group counts only.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer MatrixA {
+    float values[];
+} a;
+
+layout(set = 0, binding = 1, std430) readonly buffer MatrixB {
+    float values[];
+} b;
+
+layout(set = 0, binding = 2, std430) writeonly buffer MatrixC {
+    float values[];
+} c;
+
+layout(push_constant) uniform Dimensions {
+    uint m;
+    uint k;
+    uint n;
+    uint transpose_b;
+} dimensions;
+
+void main() {
+    uint column = gl_GlobalInvocationID.x;
+    if (column >= dimensions.n) {
+        return;
+    }
+
+    float sum = 0.0;
+    for (uint index = 0; index < dimensions.k; ++index) {
+        uint b_index = dimensions.transpose_b == 0u
+                           ? index * dimensions.n + column
+                           : column * dimensions.k + index;
+        sum += a.values[index] * b.values[b_index];
+    }
+    c.values[column] = sum;
+}

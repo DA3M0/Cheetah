@@ -701,3 +701,92 @@ mod cross_backend_tests {
         cheetah::native::vulkan::shutdown().unwrap();
     }
 }
+
+#[cfg(all(test, feature = "vulkan"))]
+mod gemv_parity {
+    use super::*;
+    use crate::chat::precision::{PrecisionBackend, PrecisionKind};
+
+    /// The M=1 GEMV specialization must agree with the M=2 GEMM path
+    /// (row 0 of a duplicated-row GEMM equals the GEMV output) for every
+    /// weight format the C dispatch serves: f32, bf16, q8, q4.
+    #[test]
+    #[ignore = "requires a Vulkan compute device"]
+    fn gemv_matches_gemm_reference_row() {
+        cheetah::native::vulkan::initialize().unwrap();
+        cheetah::native::vulkan::prepare().unwrap();
+        let k = 13usize; // odd width: exercises row padding + nibble parities
+        let n = 7usize;
+        let x: Vec<f32> = (0..k)
+            .map(|index| (index as f32 * 0.9 - 2.0).sin())
+            .collect();
+        let x2: Vec<f32> = x.iter().chain(x.iter()).copied().collect();
+        let tolerance = 2e-3;
+
+        // f32: B is row-major [n, k], transposed multiply.
+        let b_f32: Vec<f32> = (0..n * k)
+            .map(|index| ((index % 17) as f32 - 8.0) * 0.31)
+            .collect();
+        let gemv =
+            cheetah::native::vulkan::matmul_f32_transposed(&x, &b_f32, 1, k, n).unwrap();
+        let gemm =
+            cheetah::native::vulkan::matmul_f32_transposed(&x2, &b_f32, 2, k, n).unwrap();
+        for j in 0..n {
+            assert!(
+                (gemv[j] - gemm[j]).abs() <= tolerance,
+                "f32 row {j}: gemv {} vs gemm {}",
+                gemv[j],
+                gemm[j]
+            );
+        }
+
+        // bf16: B as bf16 bits.
+        let bits = |v: f32| half::bf16::from_f32(v).to_bits();
+        let b_bf16: Vec<u16> = b_f32.iter().map(|v| bits(*v)).collect();
+        let gemv =
+            cheetah::native::vulkan::matmul_bf16_transposed(&x, &b_bf16, 1, k, n).unwrap();
+        let gemm =
+            cheetah::native::vulkan::matmul_bf16_transposed(&x2, &b_bf16, 2, k, n).unwrap();
+        for j in 0..n {
+            assert!(
+                (gemv[j] - gemm[j]).abs() <= tolerance,
+                "bf16 row {j}: gemv {} vs gemm {}",
+                gemv[j],
+                gemm[j]
+            );
+        }
+
+        // q8 / q4: through the precision registry's streaming matmuls (the
+        // C dispatch routes m=1 to the GEMV quant pipelines).
+        for registration in precision::REGISTRY {
+            if registration.kind != PrecisionKind::Quantized {
+                continue;
+            }
+            let PrecisionBackend::Native(cpu) = registration.loader_for("native").unwrap()
+            else {
+                panic!("{}: native entry has the wrong loader kind", registration.id);
+            };
+            let quantize = cpu.quantize.expect("quantized formats must quantize");
+            let values: Vec<f32> = (0..n * k)
+                .map(|index| ((index % 19) as f32 - 9.0) * 0.35)
+                .collect();
+            let buffer = quantize(&values, n, k).unwrap();
+            let PrecisionBackend::Vulkan(vk) = registration.loader_for("vulkan").unwrap()
+            else {
+                panic!("{}: vulkan entry has the wrong loader kind", registration.id);
+            };
+            let gemv = (vk.matmul_streaming)(&x, buffer.buffer(), 1, k, n).unwrap();
+            let gemm = (vk.matmul_streaming)(&x2, buffer.buffer(), 2, k, n).unwrap();
+            for j in 0..n {
+                assert!(
+                    (gemv[j] - gemm[j]).abs() <= tolerance,
+                    "{} row {j}: gemv {} vs gemm {}",
+                    registration.id,
+                    gemv[j],
+                    gemm[j]
+                );
+            }
+        }
+        cheetah::native::vulkan::shutdown().unwrap();
+    }
+}
