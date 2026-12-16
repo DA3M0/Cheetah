@@ -415,8 +415,10 @@ or `0` → attend to the whole cache), resolve the window **per layer**
 `layer_types` list — hybrid gemma-2/3-style attention) and route experts with
 `chat::moe::select_experts` (softmax → top-k → renormalize).
 
-**Cheetah is decoder-only and text-only by design.** Every registered family
-is a causal, autoregressive decoder stack over plain text; the
+**Cheetah is decoder-only by design; text-only is the default posture,
+with image-text arriving as the `image` capability feature (v1.5 — see
+docs/CAPABILITIES.md for the per-domain capability architecture).** Every
+registered family is a causal, autoregressive decoder stack; the
 `ModelForward` contract and the KV-cache design assume it. Encoder or
 encoder–decoder architectures (bidirectional attention, cross-attention) and
 multimodal inputs (vision, audio, image tokens) are out of scope — do not

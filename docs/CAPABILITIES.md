@@ -1,0 +1,104 @@
+# Capability features — the extension architecture
+
+Status: design finalized 2026-12-16; the `image` capability lands in v1.5.
+This document is the contract for how Cheetah gains capabilities (vision,
+audio, video, …) without ever reworking the main logic.
+
+## 1. The principle
+
+A **capability feature** is a cargo feature that carries ONE capability
+domain's full coverage behind a single flag: operators, registration,
+serving surface, preprocessing, and tests. Three rules make it an
+extension architecture rather than a collection of flags:
+
+1. **Per-domain.** Image, audio, video are SEPARATE features
+   (`--features image`, later `--features audio`, `--features video`) —
+   not kinds inside one umbrella flag. Domains never couple to each
+   other; the main logic knows none of them by name.
+2. **Versioned scope.** A domain's feature carries a version that defines
+   its scope — which capabilities of the domain, which operators, which
+   models. `image` v1 (v1.5) covers one model (LLaVA-OneVision-0.5B) and
+   the minimal operator set; v2+ expands the scope additively (more
+   vision capabilities, more operators, more model families) inside an
+   unchanged feature boundary.
+3. **Full coverage, main logic untouched.** Default builds stay
+   text-only in behavior AND dependency graph (capability crates pull in
+   only under the feature). Capability code activates only when the
+   feature is compiled AND the loaded model declares the domain; requests
+   beyond the declaration get clean errors, never silent fallback.
+
+`vulkan` is a *backend* feature (where the math runs); capability features
+are *what the math is for*. The two compose orthogonally: `--features
+vulkan,multimodal` runs the vision tower on the GPU.
+
+## 2. The declaration model
+
+- The registry's `ModelRegistration` gains an optional modality
+  declaration referencing the domain feature. Text-only remains the
+  default posture; a model that needs vision declares it.
+- The engine routes on the declaration: content parts matching a declared
+  domain are processed by that domain's pipeline; everything else gets a
+  clean, specific error ("capability not compiled in" vs "capability not
+  declared by this model" vs "kind not yet supported by this version").
+- Preprocessing is declaration-driven data (resize/normalize parameters
+  live in the registration), while preprocessing CODE is platform
+  (engine-side, family-free).
+
+## 3. The growth model — two additive acts
+
+| Growth | Act | Main-logic change |
+|--------|-----|-------------------|
+| In-domain (image v1 → v2) | expand the version's scope: more vision capabilities, operators, model families | none — the feature boundary never changes |
+| New domain (image → audio) | one new feature, same shape as `image` | none — domains are self-contained and zero-coupled |
+
+Both are the same act as the registry's additive-model expansion: data
+plus one self-contained module.
+
+## 4. The `image` feature (v1.5)
+
+First model: **LLaVA-OneVision-0.5B** (Qwen2-0.5B decoder backbone + SigLIP
+vision tower). What the feature gates:
+
+- the **vision tower** module (SigLIP: patch embedding expressed through
+  existing matmul primitives host-side, transformer blocks over the
+  existing operator surface);
+- the **one new dual-backend operator**: non-causal dense attention
+  (additive catalog — operators are still added, never mutated);
+- the **LLaVA registration** declaring vision, splicing tower features
+  into the EXISTING Qwen2 decoders (native + Vulkan — decoders are
+  reused, not forked);
+- **serving**: `/v1/chat/completions` accepts image content parts when
+  the feature is compiled and the model declares vision;
+- the **image preprocessor** (decode/resize/normalize) engine-side,
+  parameters from the declaration;
+- **all vision tests**, feature-gated so the default suites are
+  byte-identical in count.
+
+Bring-up order: declaration + serve gating → non-causal attention op →
+native vision tower + HF embeds parity → splice + decoder parity → API
+end-to-end → Vulkan vision tower.
+
+## 5. Future domains — the same shape
+
+`audio` and `video` follow identically: one feature per domain, a
+versioned scope starting minimal (one model, minimal operators), expanding
+additively. Nothing in the engine, the registry, or the serving surface
+predetermines their internals — the domain's tower module and declaration
+parameters carry the difference.
+
+## 6. v1.5 roadmap (2027 opening release)
+
+| Phase | Content |
+|-------|---------|
+| L0 | llama.cpp benchmark baseline (docs/BENCHMARKS.md) — the gate |
+| L2 | `image` capability feature (above) |
+| L3 | model expansion: `cheetah init <hf-repo>` (Hub-direct) + the embedding family (decoder + mean pooling) |
+| L4 | memory/perf line, gated on L0's numbers (streaming quantization, chunked pool, Q8-KV, prefix-cache, fusion) |
+| L5 | verification + v1.5.0 |
+
+## 7. Policy
+
+Cheetah is decoder-only by design. **Text-only is the default posture;
+image-text is an optional declared capability** (the `image` feature,
+v1.5), with audio/video as future declared domains. Encoder and
+encoder-decoder architectures (BERT/T5-style) remain out of scope.
