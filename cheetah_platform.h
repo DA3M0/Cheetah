@@ -59,6 +59,10 @@ static int platform_fstat_regular(int fd, long long *size_out) {
     return (status.st_mode & _S_IFREG) != 0 && status.st_size > 0;
 }
 
+static int platform_file_exists(const char *path) {
+    return _access(path, 0) == 0;
+}
+
 static int platform_mkdir(const char *path) {
     return _mkdir(path) == 0 || errno == EEXIST ? 0 : -1;
 }
@@ -125,6 +129,10 @@ static int platform_fstat_regular(int fd, long long *size_out) {
 
 static int platform_mkdir(const char *path) {
     return mkdir(path, 0755) == 0 || errno == EEXIST ? 0 : -1;
+}
+
+static int platform_file_exists(const char *path) {
+    return access(path, F_OK) == 0;
 }
 
 static int platform_fsync_file(FILE *file) {

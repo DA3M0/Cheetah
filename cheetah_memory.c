@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "cheetah_memory.h"
+#include "cheetah_platform.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -386,7 +387,7 @@ int cheetah_ant_model_is_initialized(const CheetahAnt *ant, const char *dst_dir)
     if (!ant || !dst_dir) return 0;
     char path[4096];
     snprintf(path, sizeof(path), "%s/.cheetah/weights", dst_dir);
-    return access(path, F_OK) == 0;
+    return platform_file_exists(path);
 }
 
 int cheetah_ant_requires_init(const CheetahAnt *ant) {
