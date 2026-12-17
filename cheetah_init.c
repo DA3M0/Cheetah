@@ -2238,7 +2238,6 @@ static int scan_special_tokens(const char *path, ModelInfo *model) {
                                            "<|fim_suffix|>",
                                            "<eos>"};
   int fd;
-  struct stat status;
   char *mapping;
   size_t length;
   size_t i;

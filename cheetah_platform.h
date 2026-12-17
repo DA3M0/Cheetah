@@ -22,25 +22,25 @@
 typedef __int64 platform_off_t;
 
 /* Opens a file read-only in binary mode; returns a CRT fd or -1. */
-static void *platform_aligned_alloc(size_t alignment, size_t size) {
+static inline void *platform_aligned_alloc(size_t alignment, size_t size) {
     return _aligned_malloc(size, alignment);
 }
 
-static void platform_aligned_free(void *pointer) {
+static inline void platform_aligned_free(void *pointer) {
     _aligned_free(pointer);
 }
 
-static int platform_open_ro(const char *path) {
+static inline int platform_open_ro(const char *path) {
     return _open(path, _O_RDONLY | _O_BINARY);
 }
 
-static void platform_close(int fd) {
+static inline void platform_close(int fd) {
     _close(fd);
 }
 
 /* Read-only mapping of an open fd; NULL on failure. The view stays valid
  * until platform_munmap_read. */
-static void *platform_mmap_read(int fd, size_t length) {
+static inline void *platform_mmap_read(int fd, size_t length) {
     HANDLE handle = (HANDLE)_get_osfhandle(fd);
     if (handle == INVALID_HANDLE_VALUE || handle == NULL) {
         return NULL;
@@ -55,13 +55,13 @@ static void *platform_mmap_read(int fd, size_t length) {
     return view;
 }
 
-static void platform_munmap_read(void *view, size_t length) {
+static inline void platform_munmap_read(void *view, size_t length) {
     (void)length;
     UnmapViewOfFile(view);
 }
 
 /* 1 when fd is a regular file with a positive size. */
-static int platform_fstat_regular(int fd, long long *size_out) {
+static inline int platform_fstat_regular(int fd, long long *size_out) {
     struct _stat status;
     if (_fstat(fd, &status) != 0) {
         return 0;
@@ -70,24 +70,24 @@ static int platform_fstat_regular(int fd, long long *size_out) {
     return (status.st_mode & _S_IFREG) != 0 && status.st_size > 0;
 }
 
-static int platform_file_exists(const char *path) {
+static inline int platform_file_exists(const char *path) {
     return _access(path, 0) == 0;
 }
 
-static int platform_mkdir(const char *path) {
+static inline int platform_mkdir(const char *path) {
     return _mkdir(path) == 0 || errno == EEXIST ? 0 : -1;
 }
 
-static int platform_fsync_file(FILE *file) {
+static inline int platform_fsync_file(FILE *file) {
     return _commit(_fileno(file)) == 0 ? 0 : -1;
 }
 
-static platform_off_t platform_ftello(FILE *file) {
+static inline platform_off_t platform_ftello(FILE *file) {
     return _ftelli64(file);
 }
 
 /* Monotonic timestamp into a timespec (seconds + nanoseconds). */
-static void platform_monotonic(struct timespec *ts) {
+static inline void platform_monotonic(struct timespec *ts) {
     static LARGE_INTEGER frequency;
     LARGE_INTEGER counter;
     if (frequency.QuadPart == 0) {
@@ -113,33 +113,33 @@ static void platform_monotonic(struct timespec *ts) {
 
 typedef off_t platform_off_t;
 
-static void *platform_aligned_alloc(size_t alignment, size_t size) {
+static inline void *platform_aligned_alloc(size_t alignment, size_t size) {
     void *pointer = NULL;
     return posix_memalign(&pointer, alignment, size) == 0 ? pointer : NULL;
 }
 
-static void platform_aligned_free(void *pointer) {
+static inline void platform_aligned_free(void *pointer) {
     free(pointer);
 }
 
-static int platform_open_ro(const char *path) {
+static inline int platform_open_ro(const char *path) {
     return open(path, O_RDONLY);
 }
 
-static void platform_close(int fd) {
+static inline void platform_close(int fd) {
     close(fd);
 }
 
-static void *platform_mmap_read(int fd, size_t length) {
+static inline void *platform_mmap_read(int fd, size_t length) {
     void *view = mmap(NULL, length, PROT_READ, MAP_PRIVATE, fd, 0);
     return view == MAP_FAILED ? NULL : view;
 }
 
-static void platform_munmap_read(void *view, size_t length) {
+static inline void platform_munmap_read(void *view, size_t length) {
     munmap(view, length);
 }
 
-static int platform_fstat_regular(int fd, long long *size_out) {
+static inline int platform_fstat_regular(int fd, long long *size_out) {
     struct stat status;
     if (fstat(fd, &status) != 0) {
         return 0;
@@ -148,23 +148,23 @@ static int platform_fstat_regular(int fd, long long *size_out) {
     return S_ISREG(status.st_mode) && status.st_size > 0;
 }
 
-static int platform_mkdir(const char *path) {
+static inline int platform_mkdir(const char *path) {
     return mkdir(path, 0755) == 0 || errno == EEXIST ? 0 : -1;
 }
 
-static int platform_file_exists(const char *path) {
+static inline int platform_file_exists(const char *path) {
     return access(path, F_OK) == 0;
 }
 
-static int platform_fsync_file(FILE *file) {
+static inline int platform_fsync_file(FILE *file) {
     return fsync(fileno(file)) == 0 ? 0 : -1;
 }
 
-static platform_off_t platform_ftello(FILE *file) {
+static inline platform_off_t platform_ftello(FILE *file) {
     return ftello(file);
 }
 
-static void platform_monotonic(struct timespec *ts) {
+static inline void platform_monotonic(struct timespec *ts) {
     clock_gettime(CLOCK_MONOTONIC, ts);
 }
 
@@ -179,7 +179,7 @@ typedef enum {
 /* Classifies a path: directory / regular file / missing. POSIX resolves
  * symlinks one hop (lstat then stat); Win32 GetFileAttributes resolves
  * them by default — the same observable behavior. */
-static platform_path_kind platform_path_kind_of(const char *path) {
+static inline platform_path_kind platform_path_kind_of(const char *path) {
 #ifdef _WIN32
     DWORD attributes = GetFileAttributesA(path);
     if (attributes == INVALID_FILE_ATTRIBUTES) {
