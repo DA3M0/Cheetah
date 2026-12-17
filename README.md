@@ -521,5 +521,5 @@ Cheetah is distributed under the [Apache-2.0](LICENSE) license.
 
 **Third-party code:** the Windows directory shim (`platform/dirent.h`) is
 vendored from [tronkko/dirent](https://github.com/tronkko/dirent)
-(© Toni Ronkko, MIT license) — the vendored copy retains its original
-license header.
+(© Toni Ronkko, MIT license) — full license text in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
