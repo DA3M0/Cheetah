@@ -330,8 +330,8 @@ cargo build --release --features avx2     # compile-time AVX2/FMA gate (opt-in; 
 cargo build --release --features avx512   # AVX-512 width (implies avx2; binary requires AVX-512)
 cargo build --release --features avx512-vnni  # + VNNI int8-dot instructions (implies avx512)
 
-cargo test                           # default feature tests (231 passed, 3 ignored)
-cargo test --features vulkan         # + Vulkan executor/shader/catalog parity tests (264 passed, 10 ignored)
+cargo test                           # default feature tests (236 passed, 3 ignored)
+cargo test --features vulkan         # + Vulkan executor/shader/catalog parity tests (269 passed, 12 ignored)
 cargo test --features vulkan -- --ignored --skip bench_   # + device-gated tests (parity lockstep, GEMV) on the local device
 cargo test native_                   # all native-backend tests
 cargo test -- --test-threads=4       # parallel (some tests are timing-sensitive)
@@ -420,5 +420,7 @@ docs/CAPABILITIES.md for the per-domain capability architecture).** Every
 registered family is a causal, autoregressive decoder stack; the
 `ModelForward` contract and the KV-cache design assume it. Encoder or
 encoder–decoder architectures (bidirectional attention, cross-attention) and
-multimodal inputs (vision, audio, image tokens) are out of scope — do not
-add them as families.
+multimodal inputs (vision, audio, image tokens) stay out of the MAIN
+LOGIC — do not add them as families; capability domains arrive through
+the capability-feature pattern instead (docs/CAPABILITIES.md — the
+`image` feature, v1.5).

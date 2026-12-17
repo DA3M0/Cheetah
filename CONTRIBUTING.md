@@ -148,7 +148,7 @@ cheetah-vulkan: device '...' (API ..., discrete=N)   ← vulkan builds only
 
 | Error | Cause | Fix |
 |-------|-------|-----|
-| `Architecture 'X' has no native CPU backend available...` | the architecture has no native implementation yet | use `CHEETAH_DEVICE=cuda/metal`, or contribute the family (§3.1) |
+| `Architecture 'X' has no native CPU backend available...` | the architecture has no native implementation yet | run it on Vulkan (`CHEETAH_DEVICE=vulkan`), or contribute the family (§3.1) |
 | `cannot determine the attention head layout for hidden size N` | neither config.json nor the family profile covers this size | provide config.json, or add the profile row to the family table |
 | `Invalid model configuration: missing field ...` (synth path) | family `extra_config_json` lacks a field the family profile covers | extend the family's `extra_config_json` |
 | `Native backend: unknown unit '...'` | the runner requested a unit the family does not carry | make the unit optional (bias/qk-norm pattern) or fix the name |
@@ -178,7 +178,7 @@ CPUs that carry those features (the dev fleet has no AVX-512 machine).
   style.
 - **Errors are sentences**, not codes: `"Native backend: cannot determine ..."`,
   and retirement/guidance messages always name the alternative
-  (`use CHEETAH_DEVICE=cuda or metal ...`).
+  (`use CHEETAH_DEVICE=vulkan ...`).
 - **Capability is declarative**: each family's capability lives in a
   `src/chat/registrations/<family>.rs` file (`&'static` constants —
   fn pointers, `&'static` slices); build.rs generates `REGISTRY` and every
