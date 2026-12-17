@@ -3195,8 +3195,11 @@ mod ppl_tests {
 
     impl ModelForward for MockModel {
         fn forward(&mut self, tokens: &[u32], _offset: usize) -> Result<Vec<f32>, String> {
-            let favored = self.last.map(|prev| (prev + 1) % self.vocab);
             self.last = tokens.last().copied();
+            // The logits this call RETURNS are the prediction for the NEXT
+            // token — they must favor (input + 1) % vocab, matching the
+            // cycle the corpus follows.
+            let favored = self.last.map(|prev| (prev + 1) % self.vocab);
             Ok((0..self.vocab)
                 .map(|v| if Some(v) == favored { 10.0 } else { 0.0 })
                 .collect())
