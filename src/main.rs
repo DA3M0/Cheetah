@@ -96,6 +96,7 @@ fn run(args: Vec<String>) -> Result<(), RunError> {
             let (serve_options, chat_options, mcp_options) = cli::parse_serve_args(&args[1..])?;
             runtime(serve::serve(serve_options, chat_options, &mcp_options))
         }
+        "ppl" => run_ppl_command(&args[1..]),
         value if !value.starts_with('-') => {
             let (path, options, context_options, mcp_options) =
                 cli::parse_chat_args(&args)?;
@@ -323,6 +324,43 @@ fn run_context_command(
     }
 }
 
+/// `cheetah ppl <model> --corpus <file>`: perplexity measurement through
+/// the standard engine load — device selection, Ant plan, and the
+/// quantization environment all apply, so the same command measures FP16
+/// vs Q8/Q4 by toggling `CHEETAH_QUANT_Q8`/`CHEETAH_QUANT_Q4`.
+fn run_ppl_command(args: &[String]) -> Result<(), RunError> {
+    let (path, options) = cli::parse_ppl_args(args)?;
+    let settings = resolve_ant_settings(&path)?;
+    let engine = runtime(chat::load_engine_with_progress(
+        &path,
+        options.threads,
+        options.ctx_size,
+        Some(&settings),
+    ))?;
+    let text = std::fs::read_to_string(&options.corpus).map_err(|error| {
+        RunError::usage(format!(
+            "Cannot read the corpus file '{}': {error}",
+            options.corpus.display()
+        ))
+    })?;
+    let report = runtime(engine.perplexity_text(&text, options.max_tokens))?;
+    println!(
+        "{}",
+        color::stdout(
+            &format!(
+                "perplexity {:.4} | mean nll {:.4} | {} tokens scored ({} fed) | {:.3} bits/token",
+                report.perplexity,
+                report.mean_nll,
+                report.scored,
+                report.tokens,
+                report.bits_per_token()
+            ),
+            color::Color::Cyan
+        )
+    );
+    Ok(())
+}
+
 /// Adapts the backend's `Result<_, String>` errors into [`RunError::Runtime`].
 fn runtime<T>(result: Result<T, String>) -> Result<T, RunError> {
     result.map_err(RunError::Runtime)
@@ -355,6 +393,7 @@ fn print_help() {
     cheetah load <model-path> [options]       Compatibility alias for inspect\n\
     cheetah init <source-dir> <destination-dir>  Prepare aligned static model shards\n\
     cheetah prepare <source-dir> <destination-dir>  Alias for init\n\
+    cheetah ppl <model-path> --corpus <file> [options]  Measure perplexity over a text corpus\n\
     cheetah context list [--context-dir <path>]  List saved contexts\n\
     cheetah context delete <name> [--context-dir <path>]  Delete a context\n\
     cheetah formats                           List supported formats\n\

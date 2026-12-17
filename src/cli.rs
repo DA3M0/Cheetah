@@ -12,7 +12,7 @@
 //! `parse_float_option`, ...) are `pub` because `main.rs` reuses the Ant
 //! flags via `split_ant_args`.
 
-use crate::options::ChatOptions;
+use crate::options::{ChatOptions, DEFAULT_CONTEXT_TOKENS};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -525,6 +525,82 @@ pub fn parse_inspect_args(args: &[String]) -> Result<InspectOptions, RunError> {
 }
 
 /// Parses an option value that must be a strictly positive integer (> 0).
+/// `cheetah ppl <model> --corpus <file> [--max-tokens N] [--ctx-size N]
+/// [--threads N]`: perplexity measurement options. `--max-tokens` caps the
+/// scored tokens (the corpus is truncated, not tiled); `--ctx-size` and
+/// `--threads` pass through to the standard engine load.
+pub struct PplCliOptions {
+    pub corpus: PathBuf,
+    pub max_tokens: usize,
+    pub threads: Option<usize>,
+    pub ctx_size: usize,
+}
+
+pub fn parse_ppl_args(args: &[String]) -> Result<(PathBuf, PplCliOptions), RunError> {
+    let mut path = None;
+    let mut corpus = None;
+    let mut max_tokens = 1024usize;
+    let mut threads = None;
+    let mut ctx_size = DEFAULT_CONTEXT_TOKENS;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--corpus" => {
+                index += 1;
+                let value = args.get(index).ok_or_else(|| {
+                    RunError::usage("--corpus requires a text file path.".to_string())
+                })?;
+                corpus = Some(PathBuf::from(value));
+            }
+            "--max-tokens" => {
+                index += 1;
+                max_tokens = parse_positive_option(args, index, "--max-tokens")?;
+            }
+            "--ctx-size" => {
+                index += 1;
+                ctx_size = parse_positive_option(args, index, "--ctx-size")?;
+            }
+            "--threads" => {
+                index += 1;
+                threads = Some(parse_positive_option(args, index, "--threads")?);
+            }
+            value if value.starts_with('-') => {
+                return Err(RunError::usage(format!(
+                    "Unknown option '{value}' for 'cheetah ppl'."
+                )));
+            }
+            value => {
+                if path.is_some() {
+                    return Err(RunError::usage(
+                        "'cheetah ppl' takes exactly one model path.".to_string(),
+                    ));
+                }
+                path = Some(PathBuf::from(value));
+            }
+        }
+        index += 1;
+    }
+    let Some(path) = path else {
+        return Err(RunError::usage(
+            "'cheetah ppl' requires a model path.".to_string(),
+        ));
+    };
+    let Some(corpus) = corpus else {
+        return Err(RunError::usage(
+            "'cheetah ppl' requires --corpus <text file>.".to_string(),
+        ));
+    };
+    Ok((
+        path,
+        PplCliOptions {
+            corpus,
+            max_tokens,
+            threads,
+            ctx_size,
+        },
+    ))
+}
+
 pub fn parse_positive_option(
     args: &[String],
     index: usize,

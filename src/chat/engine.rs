@@ -2539,6 +2539,120 @@ fn chat_loop(
     }
 }
 
+/// A perplexity measurement: the mean per-token negative log-likelihood,
+/// its exponential (the reported PPL), and how many tokens contributed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PplReport {
+    /// Mean negative log-likelihood over the scored tokens (natural log).
+    pub mean_nll: f64,
+    /// exp(mean_nll) — the reported perplexity.
+    pub perplexity: f64,
+    /// Tokens that contributed to the mean (every token with a predecessor
+    /// inside its window).
+    pub scored: usize,
+    /// Tokens fed to the model (scored plus the per-window priming tokens).
+    pub tokens: usize,
+}
+
+impl PplReport {
+    /// Bits per token: mean NLL converted to base 2.
+    pub fn bits_per_token(&self) -> f64 {
+        self.mean_nll / std::f64::consts::LN_2
+    }
+}
+
+/// Cross-entropy of `target` under `logits`, via a numerically stable
+/// log-softmax in f64.
+fn nll_from_logits(logits: &[f32], target: usize) -> Result<f64, String> {
+    if target >= logits.len() {
+        return Err(format!(
+            "Model logits cover {} entries; target token id {target} is out of range.",
+            logits.len()
+        ));
+    }
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let max = if max.is_finite() { max } else { 0.0 };
+    let log_sum = logits
+        .iter()
+        .map(|&value| ((value - max) as f64).exp())
+        .sum::<f64>()
+        .ln();
+    Ok(max as f64 + log_sum - logits[target] as f64)
+}
+
+/// Mean NLL over `tokens` scored through `model` with non-overlapping
+/// windows of `window` tokens: each window's first token primes the KV
+/// cache and is not scored; every later token's cross-entropy comes from
+/// the logits its predecessor produced. Positions are relative to the
+/// window start because each window starts from a cleared cache.
+pub(crate) fn perplexity_over(
+    model: &mut dyn ModelForward,
+    tokens: &[u32],
+    window: usize,
+) -> Result<(f64, usize), String> {
+    if window < 2 {
+        return Err("The perplexity window must be at least 2 tokens.".into());
+    }
+    if tokens.len() < 2 {
+        return Err("The corpus is too short to score (need at least 2 tokens).".into());
+    }
+    let mut total_nll = 0.0f64;
+    let mut scored = 0usize;
+    let mut start = 0usize;
+    while start + 1 < tokens.len() {
+        let end = (start + window).min(tokens.len());
+        model.clear_cache();
+        let mut logits = model.forward(&[tokens[start]], 0)?;
+        for offset in 1..(end - start) {
+            let target = tokens[start + offset] as usize;
+            total_nll += nll_from_logits(&logits, target)?;
+            scored += 1;
+            logits = model.forward(&[tokens[start + offset]], offset)?;
+        }
+        start = end;
+    }
+    Ok((total_nll / scored as f64, scored))
+}
+
+impl Engine {
+    /// Computes the perplexity of `text` through this engine's model and
+    /// tokenizer: encode, cap at `max_tokens` scored tokens, then score
+    /// with non-overlapping windows of the engine's effective context.
+    /// The device, Ant plan, and quantization environment all apply — the
+    /// same command under CHEETAH_QUANT_Q8/Q4 measures those
+    /// configurations.
+    pub fn perplexity_text(&self, text: &str, max_tokens: usize) -> Result<PplReport, String> {
+        if text.trim().is_empty() {
+            return Err("The corpus is empty.".into());
+        }
+        let mut ids: Vec<u32> = self
+            .tokenizer
+            .encode(text, false)
+            .map_err(|error| format!("Failed to tokenize the corpus: {error}"))?
+            .get_ids()
+            .to_vec();
+        if ids.len() < 2 {
+            return Err("The corpus tokenized to fewer than 2 tokens.".into());
+        }
+        ids.truncate(max_tokens.max(2));
+        let tokens = ids.len();
+        let (mean_nll, scored) = {
+            let mut loaded = self
+                .model
+                .lock()
+                .map_err(|_| "Model lock is poisoned.".to_string())?;
+            perplexity_over(loaded.model.as_mut(), &ids, self.max_position_embeddings)?
+        };
+        let ppl = mean_nll.exp();
+        Ok(PplReport {
+            mean_nll,
+            perplexity: ppl,
+            scored,
+            tokens,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3063,5 +3177,105 @@ mod tool_stream_tests {
         );
         assert_eq!(inner.captured, "text with no marker yet then {\"tool");
         Ok::<(), String>(())
+    }
+}
+
+#[cfg(test)]
+mod ppl_tests {
+    use super::*;
+
+    /// A mock that "knows" one rule: the next token is (prev + 1) % vocab —
+    /// its logits strongly favor exactly that continuation. A corpus
+    /// following the cycle scores near PPL 1; anything else scores high.
+    #[derive(Clone)]
+    struct MockModel {
+        vocab: u32,
+        last: Option<u32>,
+    }
+
+    impl ModelForward for MockModel {
+        fn forward(&mut self, tokens: &[u32], _offset: usize) -> Result<Vec<f32>, String> {
+            let favored = self.last.map(|prev| (prev + 1) % self.vocab);
+            self.last = tokens.last().copied();
+            Ok((0..self.vocab)
+                .map(|v| if Some(v) == favored { 10.0 } else { 0.0 })
+                .collect())
+        }
+
+        fn clear_cache(&mut self) {
+            self.last = None;
+        }
+
+        fn device_name(&self) -> &'static str {
+            "mock"
+        }
+    }
+
+    #[test]
+    fn perplexity_scores_a_learnable_cycle_near_one() {
+        let mut model = MockModel { vocab: 32, last: None };
+        let corpus: Vec<u32> = (0..100).map(|i| (i % 32) as u32).collect();
+        let (nll, scored) = perplexity_over(&mut model, &corpus, 16).unwrap();
+        // 7 windows over 100 tokens (6 full + 1 short): 100 - 7 priming.
+        assert_eq!(scored, 93);
+        assert!(nll < 0.01, "learnable cycle must score near zero NLL: {nll}");
+        assert!((nll.exp() - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn perplexity_scores_a_scrambled_corpus_high() {
+        let mut model = MockModel { vocab: 32, last: None };
+        // +7 steps never coincide with the +1 continuation the mock favors.
+        let corpus: Vec<u32> = (0..100).map(|i| ((i * 7) % 32) as u32).collect();
+        let (nll, _) = perplexity_over(&mut model, &corpus, 16).unwrap();
+        assert!(
+            nll > 5.0,
+            "a corpus that always misses the favored token must score ~10 nll: {nll}"
+        );
+    }
+
+    #[test]
+    fn perplexity_is_deterministic_and_covers_window_boundaries() {
+        let corpus: Vec<u32> = (0..100).map(|i| ((i * 7) % 32) as u32).collect();
+        let run = |v1: u32| -> (f64, usize) {
+            let mut model = MockModel { vocab: 32, last: Some(v1) };
+            perplexity_over(&mut model, &corpus, 16).unwrap()
+        };
+        let a = run(3);
+        let b = run(3);
+        assert_eq!(a, b, "same corpus must score identically");
+        assert!(a.1 >= 90, "a 100-token corpus at window 16 must cross >= 6 windows");
+        // The priming state (v1) must not leak: a different priming changes
+        // only the first scored token's context, not the reported count.
+        let c = run(9);
+        assert_eq!(a.1, c.1);
+    }
+
+    #[test]
+    fn perplexity_rejects_degenerate_inputs() {
+        let mut model = MockModel { vocab: 32, last: None };
+        assert!(perplexity_over(&mut model, &[1], 16).is_err());
+        assert!(perplexity_over(&mut model, &[1, 2, 3], 1).is_err());
+    }
+
+    /// Integration against a real prepared model when present (native CPU,
+    /// no Vulkan needed): finite, positive PPL over a deterministic corpus.
+    #[test]
+    fn perplexity_text_against_real_prepared_model() {
+        let path = Path::new("/home/benny/models/qwen-0.5b-prepared");
+        if !path.is_dir() {
+            eprintln!("skipping: {} not present", path.display());
+            return;
+        }
+        let engine = Engine::load(path, None, 512, None).unwrap();
+        let text = "The quick brown fox jumps over the lazy dog. ".repeat(64);
+        let report = engine.perplexity_text(&text, 256).unwrap();
+        assert!(report.perplexity.is_finite() && report.perplexity > 0.0);
+        assert_eq!(report.tokens, 256);
+        eprintln!(
+            "ppl={:.4} bits/token={:.3}",
+            report.perplexity,
+            report.bits_per_token()
+        );
     }
 }

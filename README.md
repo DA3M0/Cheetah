@@ -108,7 +108,7 @@ Key variables (full list in [docs/CODEBASE.md](docs/CODEBASE.md) §4):
 | Variable | Values | Default |
 |----------|--------|---------|
 | `CHEETAH_DEVICE` | `cpu` / `vulkan` | `cpu` (native backend) |
-| `CHEETAH_QUANT_Q8` | `1` / `0` | `0` (full precision; both backends) — works for EVERY supported model (runtime weight quantization, not a checkpoint format) |
+| `CHEETAH_QUANT_Q8` | `1` / `0` | `0` (full precision; both backends) — works for EVERY supported model (runtime weight quantization, not a checkpoint format). Measure the quality cost with `cheetah ppl <model> --corpus <text-file>`: run it under `CHEETAH_QUANT_Q8=0` and `=1` and compare the perplexity |
 | `CHEETAH_KV_Q8` | `1` / `0` | `1` (int8 KV cache; `0` = bit-exact f32) |
 | `CHEETAH_PREFILL_CHUNK` | positive integer | `256` (rows per chunked-prefill GEMM batch, native backend) |
 | `RUST_LOG` | env-filter | `info` in serve (per-request TTFT/prefill timing on stderr) |
