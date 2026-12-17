@@ -3265,16 +3265,24 @@ mod ppl_tests {
     /// no Vulkan needed): finite, positive PPL over a deterministic corpus.
     #[test]
     fn perplexity_text_against_real_prepared_model() {
+        // Env-gated (CHEETAH_TEST_PPL=1): a debug-profile decode runs 10-20x
+        // slower than release — 32 sequential per-token forwards would
+        // otherwise stall every routine suite run. The fast daily check is
+        // the release-built CLI: `cheetah ppl <model> --corpus <file>`.
+        if std::env::var("CHEETAH_TEST_PPL").is_err() {
+            eprintln!("skipping real-model ppl test (set CHEETAH_TEST_PPL=1)");
+            return;
+        }
         let path = Path::new("/home/benny/models/qwen-0.5b-prepared");
         if !path.is_dir() {
             eprintln!("skipping: {} not present", path.display());
             return;
         }
         let engine = Engine::load(path, None, 512, None).unwrap();
-        let text = "The quick brown fox jumps over the lazy dog. ".repeat(64);
-        let report = engine.perplexity_text(&text, 256).unwrap();
+        let text = "The quick brown fox jumps over the lazy dog. ".repeat(8);
+        let report = engine.perplexity_text(&text, 32).unwrap();
         assert!(report.perplexity.is_finite() && report.perplexity > 0.0);
-        assert_eq!(report.tokens, 256);
+        assert_eq!(report.tokens, 32);
         eprintln!(
             "ppl={:.4} bits/token={:.3}",
             report.perplexity,

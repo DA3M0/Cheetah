@@ -271,7 +271,10 @@ impl MmapWeightStore {
         if end <= start {
             return;
         }
+        #[cfg(unix)]
         madvise_range(start, end - start, libc::MADV_DONTNEED);
+        #[cfg(not(unix))]
+        madvise_range(start, end - start, 0);
     }
 
     /// Drop a unit's pages from the process (Ant evict on the native backend);
@@ -284,7 +287,10 @@ impl MmapWeightStore {
         if slice.is_empty() {
             return;
         }
+        #[cfg(unix)]
         madvise_range(slice.as_ptr() as usize, slice.len(), libc::MADV_DONTNEED);
+        #[cfg(not(unix))]
+        madvise_range(slice.as_ptr() as usize, slice.len(), 0);
     }
 
     /// Drop every disk-tier unit of one layer after the layer's step completed.
@@ -297,6 +303,14 @@ impl MmapWeightStore {
     }
 }
 
+#[cfg(unix)]
+/// Windows: no madvise is wired — the disk-tier drop is a no-op there
+/// (pages stay OS-managed; the RSS benefit of Ant disk tiers is reduced
+/// on Windows, functionality unchanged).
+#[cfg(not(unix))]
+fn madvise_range(_ptr: usize, _len: usize, _advice: i32) {}
+
+#[cfg(unix)]
 /// madvise a page-aligned range; the kernel rounds as needed.
 fn madvise_range(ptr: usize, len: usize, advice: i32) {
     if len == 0 {

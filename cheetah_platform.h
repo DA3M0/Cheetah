@@ -1,0 +1,141 @@
+#ifndef CHEETAH_PLATFORM_H
+#define CHEETAH_PLATFORM_H
+
+/* The single home of every platform difference in the C substrate: the
+ * call sites use the platform_* wrappers only, so a new platform is a new
+ * branch in this header — the business logic never carries #ifdefs. */
+
+#include <stdio.h>
+
+#ifdef _WIN32
+
+#include <windows.h>
+#include <io.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+
+typedef __int64 platform_off_t;
+
+/* Opens a file read-only in binary mode; returns a CRT fd or -1. */
+static int platform_open_ro(const char *path) {
+    return _open(path, _O_RDONLY | _O_BINARY);
+}
+
+static void platform_close(int fd) {
+    _close(fd);
+}
+
+/* Read-only mapping of an open fd; NULL on failure. The view stays valid
+ * until platform_munmap_read. */
+static void *platform_mmap_read(int fd, size_t length) {
+    HANDLE handle = (HANDLE)_get_osfhandle(fd);
+    if (handle == INVALID_HANDLE_VALUE || handle == NULL) {
+        return NULL;
+    }
+    HANDLE mapping = CreateFileMappingA(handle, NULL, PAGE_READONLY, 0, 0,
+                                        NULL);
+    if (mapping == NULL) {
+        return NULL;
+    }
+    void *view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, length);
+    CloseHandle(mapping);
+    return view;
+}
+
+static void platform_munmap_read(void *view, size_t length) {
+    (void)length;
+    UnmapViewOfFile(view);
+}
+
+/* 1 when fd is a regular file with a positive size. */
+static int platform_fstat_regular(int fd, long long *size_out) {
+    struct _stat status;
+    if (_fstat(fd, &status) != 0) {
+        return 0;
+    }
+    *size_out = (long long)status.st_size;
+    return (status.st_mode & _S_IFREG) != 0 && status.st_size > 0;
+}
+
+static int platform_mkdir(const char *path) {
+    return _mkdir(path) == 0 || errno == EEXIST ? 0 : -1;
+}
+
+static int platform_fsync_file(FILE *file) {
+    return _commit(_fileno(file)) == 0 ? 0 : -1;
+}
+
+static platform_off_t platform_ftello(FILE *file) {
+    return _ftelli64(file);
+}
+
+/* Monotonic timestamp into a timespec (seconds + nanoseconds). */
+static void platform_monotonic(struct timespec *ts) {
+    static LARGE_INTEGER frequency;
+    LARGE_INTEGER counter;
+    if (frequency.QuadPart == 0) {
+        QueryPerformanceFrequency(&frequency);
+    }
+    QueryPerformanceCounter(&counter);
+    ts->tv_sec = (time_t)(counter.QuadPart / frequency.QuadPart);
+    ts->tv_nsec = (long)(((counter.QuadPart % frequency.QuadPart) *
+                          1000000000LL) /
+                         frequency.QuadPart);
+}
+
+#else
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef off_t platform_off_t;
+
+static int platform_open_ro(const char *path) {
+    return open(path, O_RDONLY);
+}
+
+static void platform_close(int fd) {
+    close(fd);
+}
+
+static void *platform_mmap_read(int fd, size_t length) {
+    void *view = mmap(NULL, length, PROT_READ, MAP_PRIVATE, fd, 0);
+    return view == MAP_FAILED ? NULL : view;
+}
+
+static void platform_munmap_read(void *view, size_t length) {
+    munmap(view, length);
+}
+
+static int platform_fstat_regular(int fd, long long *size_out) {
+    struct stat status;
+    if (fstat(fd, &status) != 0) {
+        return 0;
+    }
+    *size_out = (long long)status.st_size;
+    return S_ISREG(status.st_mode) && status.st_size > 0;
+}
+
+static int platform_mkdir(const char *path) {
+    return mkdir(path, 0755) == 0 || errno == EEXIST ? 0 : -1;
+}
+
+static int platform_fsync_file(FILE *file) {
+    return fsync(fileno(file)) == 0 ? 0 : -1;
+}
+
+static platform_off_t platform_ftello(FILE *file) {
+    return ftello(file);
+}
+
+static void platform_monotonic(struct timespec *ts) {
+    clock_gettime(CLOCK_MONOTONIC, ts);
+}
+
+#endif
+
+#endif /* CHEETAH_PLATFORM_H */

@@ -364,6 +364,9 @@ fn compile_vulkan(shaders: &[ShaderSource]) {
     let glslc = env::var_os("GLSLC").unwrap_or_else(|| "glslc".into());
     let mut compiled = HashSet::new();
     let mut build = cc::Build::new();
+    build
+        .define("_CRT_NONSTDC_NO_WARNINGS", "1")
+        .define("_CRT_SECURE_NO_WARNINGS", "1");
     let mut definitions = Vec::new();
     build
         .file("cheetah_vulkan.c")

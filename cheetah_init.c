@@ -5,7 +5,10 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include "cheetah_platform.h"
+#ifndef _WIN32
 #include <fcntl.h>
+#endif
 #include <inttypes.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -13,10 +16,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
+#ifndef _WIN32
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <unistd.h>
+#endif
 
 #define ALIGNMENT ((size_t)4096)
 #define COPY_CHUNK ((size_t)1024 * 1024)
@@ -740,7 +743,7 @@ static int make_directories(const char *path) {
     {
       char saved = *cursor;
       *cursor = '\0';
-      if (copy[0] != '\0' && mkdir(copy, 0755) != 0 && errno != EEXIST) {
+      if (copy[0] != '\0' && platform_mkdir(copy) != 0) {
         set_path_error("cannot create directory", copy);
         free(copy);
         return -1;
@@ -1147,8 +1150,7 @@ static int add_source_mapping(ModelInfo *model, const char *path,
 
 static int process_safetensors_file(const char *path, ModelInfo *model) {
   int fd = -1;
-  struct stat status;
-  unsigned char *mapping = MAP_FAILED;
+  unsigned char *mapping = NULL;
   size_t mapping_size;
   uint64_t data_start;
   TensorRecord *tensors = NULL;
@@ -1157,20 +1159,23 @@ static int process_safetensors_file(const char *path, ModelInfo *model) {
   size_t i;
   int result = -1;
 
-  fd = open(path, O_RDONLY);
+  fd = platform_open_ro(path);
   if (fd < 0) {
     set_path_error("cannot open Safetensors file", path);
     goto done;
   }
-  if (fstat(fd, &status) != 0 || !S_ISREG(status.st_mode) ||
-      status.st_size <= 0 || (uintmax_t)status.st_size > SIZE_MAX) {
-    set_path_error("invalid Safetensors file", path);
-    goto done;
+  {
+    long long file_size = 0;
+    if (!platform_fstat_regular(fd, &file_size) ||
+        (uintmax_t)file_size > SIZE_MAX) {
+      set_path_error("invalid Safetensors file", path);
+      goto done;
+    }
+    mapping_size = (size_t)file_size;
   }
-  mapping_size = (size_t)status.st_size;
   mapping =
-      (unsigned char *)mmap(NULL, mapping_size, PROT_READ, MAP_PRIVATE, fd, 0);
-  if (mapping == MAP_FAILED) {
+      (unsigned char *)platform_mmap_read(fd, mapping_size);
+  if (mapping == NULL) {
     set_path_error("cannot mmap Safetensors file", path);
     goto done;
   }
@@ -1182,7 +1187,7 @@ static int process_safetensors_file(const char *path, ModelInfo *model) {
       0) {
     goto done;
   }
-  mapping = MAP_FAILED;
+  mapping = NULL;
 
   for (i = 0; i < tensor_count; ++i) {
     TensorRecord *tensor = &tensors[i];
@@ -1243,10 +1248,10 @@ done:
     }
     free(tensors);
   }
-  if (mapping != MAP_FAILED)
-    munmap(mapping, mapping_size);
+  if (mapping != NULL)
+    platform_munmap_read(mapping, mapping_size);
   if (fd >= 0)
-    close(fd);
+    platform_close(fd);
   return result;
 }
 
@@ -1512,12 +1517,12 @@ static int write_safetensors_shard(ModelInfo *model, size_t shard_index,
     tensor->shard_offset = data_start + tensor->shard_data_offset;
     data_cursor = tensor->shard_data_offset + tensor->payload_size;
   }
-  if (fflush(file) != 0 || fsync(fileno(file)) != 0) {
+  if (fflush(file) != 0 || platform_fsync_file(file) != 0) {
     set_path_error("cannot flush Safetensors shard", shard->path);
     goto fail;
   }
   {
-    off_t end = ftello(file);
+    platform_off_t end = platform_ftello(file);
     if (end < 0) {
       set_path_error("cannot determine Safetensors shard size", shard->path);
       goto fail;
@@ -2243,24 +2248,27 @@ static int scan_special_tokens(const char *path, ModelInfo *model) {
   size_t i;
   int found_any = 0;
 
-  fd = open(path, O_RDONLY);
+  fd = platform_open_ro(path);
   if (fd < 0) {
     if (errno == ENOENT)
       return 0;
     set_path_error("cannot open tokenizer file", path);
     return -1;
   }
-  if (fstat(fd, &status) != 0 || !S_ISREG(status.st_mode) ||
-      status.st_size <= 0 || (uintmax_t)status.st_size > SIZE_MAX) {
-    set_path_error("invalid tokenizer file", path);
-    close(fd);
-    return -1;
+  {
+    long long file_size = 0;
+    if (!platform_fstat_regular(fd, &file_size) ||
+        (uintmax_t)file_size > SIZE_MAX) {
+      set_path_error("invalid tokenizer file", path);
+      platform_close(fd);
+      return -1;
+    }
+    length = (size_t)file_size;
   }
-  length = (size_t)status.st_size;
-  mapping = (char *)mmap(NULL, length, PROT_READ, MAP_PRIVATE, fd, 0);
-  if (mapping == MAP_FAILED) {
+  mapping = (char *)platform_mmap_read(fd, length);
+  if (mapping == NULL) {
     set_path_error("cannot mmap tokenizer file", path);
-    close(fd);
+    platform_close(fd);
     return -1;
   }
   for (i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
@@ -2290,8 +2298,8 @@ static int scan_special_tokens(const char *path, ModelInfo *model) {
     else if (strcmp(candidates[i], "<eos>") == 0)
       model->has_eos = 1;
   }
-  munmap(mapping, length);
-  close(fd);
+  platform_munmap_read(mapping, length);
+  platform_close(fd);
 
   if (!model->model_type_from_config) {
     if (model->has_im_start && model->has_im_end) {
@@ -2443,7 +2451,8 @@ static void free_model_info(ModelInfo *model) {
   }
   for (i = 0; i < model->source_count; ++i) {
     if (model->sources[i].mapping != NULL) {
-      munmap(model->sources[i].mapping, model->sources[i].mapping_size);
+      platform_munmap_read(model->sources[i].mapping,
+                           model->sources[i].mapping_size);
     }
     free(model->sources[i].path);
   }

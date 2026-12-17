@@ -40,6 +40,16 @@ jobs:
           GLSLC=$(command -v glslangValidator) CHEETAH_TEST_VULKAN_LEASES=1 \
             cargo test --features vulkan concurrent_leases -- --test-threads=1
 
+  windows-test:
+    name: Windows — default features (platform port)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test (default features; the C substrate on MSVC + the native backend)
+        run: cargo test
+
   linux-cpu-features:
     name: Linux — CPU feature tiers
     runs-on: ubuntu-latest

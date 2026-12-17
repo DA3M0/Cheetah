@@ -1,4 +1,6 @@
+#define _POSIX_C_SOURCE 200809L
 #include "cheetah_vulkan.h"
+#include "cheetah_platform.h"
 #include "cheetah_color.h"
 
 #include <errno.h>
@@ -137,13 +139,17 @@ static int vk_profile_enabled(void) {
     return value != NULL && value[0] != '\0' && value[0] != '0';
 }
 
+static void platform_monotonic_into(struct timespec *ts) {
+    platform_monotonic(ts);
+}
+
 static void profile_wait_begin(struct timespec *start) {
-    clock_gettime(CLOCK_MONOTONIC, start);
+    platform_monotonic_into(start);
 }
 
 static void profile_wait_end(const struct timespec *start) {
     struct timespec end;
-    clock_gettime(CLOCK_MONOTONIC, &end);
+    platform_monotonic_into(&end);
     g_vk_profile.wait_ns +=
         (unsigned long long)(end.tv_sec - start->tv_sec) * 1000000000ULL +
         (unsigned long long)(end.tv_nsec - start->tv_nsec);
