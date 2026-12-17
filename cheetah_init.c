@@ -1904,7 +1904,7 @@ static int copy_file(const char *source, const char *destination) {
     set_path_error("cannot create destination config", destination);
     goto done;
   }
-  if (posix_memalign(&buffer, ALIGNMENT, COPY_CHUNK) != 0) {
+  if ((buffer = platform_aligned_alloc(ALIGNMENT, COPY_CHUNK)) == NULL) {
     set_error("posix_memalign failed while copying config");
     goto done;
   }
@@ -1924,7 +1924,7 @@ static int copy_file(const char *source, const char *destination) {
   }
   result = 0;
 done:
-  free(buffer);
+  platform_aligned_free(buffer);
   if (input != NULL)
     fclose(input);
   if (output != NULL && fclose(output) != 0)
@@ -2583,7 +2583,7 @@ int cheetah_init_model_with_progress(const char *src_dir, const char *dst_dir,
   }
   if (make_directories(weights_dir) != 0)
     goto done;
-  if (posix_memalign(&aligned_buffer, ALIGNMENT, COPY_CHUNK) != 0) {
+  if ((aligned_buffer = platform_aligned_alloc(ALIGNMENT, COPY_CHUNK)) == NULL) {
     set_error("posix_memalign failed for 4 KiB-aligned transfer buffer");
     goto done;
   }
@@ -2649,7 +2649,7 @@ int cheetah_init_model_with_progress(const char *src_dir, const char *dst_dir,
                   model.tensor_count, model.shard_count, model.num_layers,
                   model.hidden_size);
 done:
-  free(aligned_buffer);
+  platform_aligned_free(aligned_buffer);
   free_model_info(&model);
   for (source_index = 0; source_index < source_count; ++source_index) {
     free(source_files[source_index]);

@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <io.h>
 #include <fcntl.h>
+#include <malloc.h>
 #include <sys/stat.h>
 #include <time.h>
 #include "platform/dirent.h"
@@ -19,6 +20,14 @@
 typedef __int64 platform_off_t;
 
 /* Opens a file read-only in binary mode; returns a CRT fd or -1. */
+static void *platform_aligned_alloc(size_t alignment, size_t size) {
+    return _aligned_malloc(size, alignment);
+}
+
+static void platform_aligned_free(void *pointer) {
+    _aligned_free(pointer);
+}
+
 static int platform_open_ro(const char *path) {
     return _open(path, _O_RDONLY | _O_BINARY);
 }
@@ -100,6 +109,15 @@ static void platform_monotonic(struct timespec *ts) {
 #include <unistd.h>
 
 typedef off_t platform_off_t;
+
+static void *platform_aligned_alloc(size_t alignment, size_t size) {
+    void *pointer = NULL;
+    return posix_memalign(&pointer, alignment, size) == 0 ? pointer : NULL;
+}
+
+static void platform_aligned_free(void *pointer) {
+    free(pointer);
+}
 
 static int platform_open_ro(const char *path) {
     return open(path, O_RDONLY);
