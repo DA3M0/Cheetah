@@ -401,7 +401,7 @@ pub(crate) fn stop_markers_for_architecture(architecture: &str) -> &'static [&'s
 }
 
 /// The `CHEETAH_DEVICE` dispatch entry: `cpu` surfaces the native-backend
-/// guidance error (the Candle CPU path is retired), `vulkan` delegates to
+/// guidance error (no other CPU backend exists), `vulkan` delegates to
 /// `load_vulkan_or_fallback`.
 pub(crate) fn load_model(
     weight_paths: &[PathBuf],

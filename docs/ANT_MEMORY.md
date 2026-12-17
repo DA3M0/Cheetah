@@ -31,10 +31,10 @@ On the native backend, tiers act on **real memory pages**, not bookkeeping.
 That is the central design point: a `Disk`-tier unit contributes ~0 resident
 bytes; its bytes re-fault from the OS page cache on the next access.
 
-History: the first implementation phase ran tiers on the Candle backend, where
+History: the first implementation phase ran tiers on the original owned-tensor backend, where
 they were bookkeeping-only (measured RSS was identical with Ant on or off —
 see §13 for the full measurement history). The native backend exists because
-Candle's owned-tensor design cannot keep weights mmap-backed.
+The original backend's owned-tensor design cannot keep weights mmap-backed.
 
 ---
 
@@ -178,7 +178,7 @@ config.json field  →  units-manifest derivation  →  architecture family defa
 1. **config.json** (authoritative when present). `Engine::load` reads it; if
    the file is missing, `synth_config_from_manifest` rebuilds a minimal config
    from the manifest snapshot, merging the family's `extra_config_json`
-   (Candle-struct fields such as `hidden_act`, `sliding_window`) and family
+   (config fields such as `hidden_act`, `sliding_window`) and family
    fallback values for any field the snapshot does not carry (backwards
    compatible with manifests written before the snapshot was extended).
 2. **units-manifest derivation** (`DecoderConfig::resolve`):
@@ -253,8 +253,8 @@ The full sequence, in order:
    [REGISTRY.md](REGISTRY.md) §2). When the architecture resolves to a native
    backend, the native loader receives `(model_dir, config_bytes, raw_config,
    plan, family)` and builds the runtime with tiers applied to real pages.
-9. Otherwise fall through to the device backends: CUDA/Metal → Candle;
-   Vulkan → the independent executor. The Candle CPU path is retired
+9. Otherwise fall through to the device backends: Vulkan → the
+   independent executor. The original CPU path is retired
    (an explicit guidance error, not a silent fallback).
 10. Seed `AntRuntimeState` from the plan (§7.8) and print the startup banner
     (`ant plan`, `ant layers`, `ant swap`, `backends`).
@@ -640,11 +640,11 @@ Lessons worth keeping:
 
 | Iteration | tok/s | Change |
 |-----------|-------|--------|
-| Candle baseline (F32 materialized) | 3.5–4.0 | retired CPU path; 2.5 GB RSS |
+| Original-backend baseline (F32 materialized) | 3.5–4.0 | retired CPU path; 2.5 GB RSS |
 | Native, scalar `from_le_bytes` gemv | 0.40 | first correct version |
 | + dequant scratch + 4-acc f32 dot | 1.46 | bulk dequant, vectorizable |
 | + 8-lane accumulator (`as_chunks::<8>`) | 2.9 | fixed-width inner loop vectorizes |
-| + fused bf16 (bit widening in accumulator) | 3.7 | parity with retired Candle path |
+| + fused bf16 (bit widening in accumulator) | 3.7 | parity with the retired path |
 | + AVX2 explicit intrinsics | 3.0–3.7 | parity (LLVM already auto-vectorized the portable path) |
 | Machine idle, latest build | **7.9–8.4** | same binary, unloaded host |
 | Vulkan GT 730M, BF16 streaming | 0.3 | old per-step weight copy design |
@@ -664,7 +664,7 @@ Idle RSS ≈ resident plan bytes (VRAM + RAM tiers; disk tier ≈ 0 until touche
 + ~70 MB runtime. The growth over idle is the KV cache (~35 MB at this length)
 plus the KV prefix-cache snapshot (≤ ~25 MB), chunked-prefill working buffers
 and allocator retention. With the default Q8 KV cache the live KV cache and prefix
-snapshot shrink roughly 4×; the rest of the profile is unchanged. vs Candle
+snapshot shrink roughly 4×; the rest of the profile is unchanged. vs the retired baseline
 2,497/3,704 MB (F32 materialized).
 
 Startup timeline (0.2 s sampling, full-resident): spawn ~24 MB → load window
@@ -767,10 +767,10 @@ on GPU): GT 730M 0.3 tok/s, Lavapipe and Haswell iGPU verified functionally.
 
 ## 13. Measurement history — why the native backend exists
 
-The first phase ran tiers on the Candle CPU backend. Measured (2026-11-13,
+The first phase ran tiers on the original CPU backend. Measured (2026-11-13,
 qwen-0.5b, serve RSS): Ant off, the 16M/32M preset, and forced near-full
 budgets all produced identical RSS (~2,565 MB), and all-disk budgets failed
-with `cannot find tensor`. Three structural causes, all rooted in Candle's
+with `cannot find tensor`. Three structural causes, all rooted in the original backend's
 owned-tensor design:
 
 1. **Sliver effect**: tiny units from every layer fit into budget slivers, so
@@ -781,6 +781,6 @@ owned-tensor design:
 3. **DType::F32 conversion dominates**: BF16 (~988 MB) shards upconvert to
    ~2 GB regardless of tiering.
 
-A custom `SimpleBackend` could not fix this (Candle tensors always own their
+A custom `SimpleBackend` could not fix this (the original backend's tensors always own their
 bytes; `from_raw_buffer` copies). The native backend keeps weights mmap-backed
 instead — that is the entire reason it exists.

@@ -223,7 +223,7 @@ each registration file owns its `<family>_vulkan_loader`, building the
 generic transformer executor around the family's feature set — and a family
 with a different block topology hosts its own executor in its registration
 file (phi's executor lives in `registrations/phi.rs`), keeping
-one-family-one-file true on both backends. Keep the executors Candle-free (the shared shader library lives in
+one-family-one-file true on both backends. Keep the executors backend-agnostic (the shared shader library lives in
 `*.comp` at the repo root; shaders are discovered from `src/chat/registrations/` at
 build time).
 
@@ -283,8 +283,8 @@ before dispatching a catalog op.
    (`native/ops.rs` OpsToolbox on the CPU side, the generic executors on the
    Vulkan side). Low-level math is statically dispatched free functions with
    frozen names — the only `dyn` is the engine boundary.
-5. **Candle CPU path retirement.** The Candle CPU backend is retired (explicit
-   guidance error) — CPU belongs to native, Candle remains the CUDA/Metal option
+5. **Original CPU path retirement.** The pre-registry CPU backend is retired (explicit
+   guidance error) — CPU belongs to native
    via `CHEETAH_DEVICE=cuda|metal`.
 6. **Vulkan resident bucket.** Vulkan executor devices keep weights in host RAM
    with DEVICE_LOCAL bucketing for VRAM-tier units; oversized uploads fall back

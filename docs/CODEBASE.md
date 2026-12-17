@@ -16,7 +16,7 @@ Line numbers are approximate (they drift); function names are the anchors.
 
 ```
 cheetah/
-├── Cargo.toml                  features: default={} | vulkan (GPU strategy) | avx2/avx512/avx512-vnni (CPU tiers) | cuda/metal (Candle, legacy paths) | image (v1.5 planned)
+├── Cargo.toml                  features: default={} | vulkan (GPU strategy) | avx2/avx512/avx512-vnni (CPU tiers) | image (v1.5 planned)
 ├── build.rs                    shader discovery + generated model/precision/ops registries
 ├── cheetah_init.c/.h           native model preparation (init) + manifest/units writers
 ├── cheetah_memory.c/.h         Ant C manager: units index, tier bookkeeping (metadata)
@@ -229,8 +229,8 @@ run_init_command      src/main.rs:90
 | `BackendLoader` / `ModelFamily` / `ModelRegistration` | registry.rs | backend enum + family constants + declarative registration entry |
 | generated `REGISTRY` include | mod.rs | build.rs → `OUT_DIR/model_registry.rs`; the `<family>_registration` modules are children of `chat`, so registration files reach the boundary types via `super::` |
 | `backend_loader_for_architecture` / `vulkan_loader_for_architecture` / `registered_backends` / `family_for_architecture` / `chat_template_for_architecture` / `stop_markers_for_architecture` | registry.rs | lookups derived from the generated `REGISTRY` |
-| `load_model` / `load_model_for_device` | registry.rs | device/backend dispatch + Candle CPU retirement policy |
-| `<Family>VulkanExecutor` (llama/qwen2/qwen3/mistral/gemma/mixtral/phi) | registrations/<family>.rs | each family's own Candle-free Vulkan executor (Ant GPU-bucket residency) — one family, one file on both backends; `vulkan/transformer.rs` carries only the config surface |
+| `load_model` / `load_model_for_device` | registry.rs | device/backend dispatch (cpu/vulkan) |
+| `<Family>VulkanExecutor` (llama/qwen2/qwen3/mistral/gemma/mixtral/phi) | registrations/<family>.rs | each family's own Vulkan executor (Ant GPU-bucket residency) — one family, one file on both backends; `vulkan/transformer.rs` carries only the config surface |
 | `WeightData` / `Linear` / `take_linear` / resident upload | vulkan/weights.rs | shared weight layer; streaming/resident matmuls dispatch through the precision registry |
 
 ### `src/chat/precision.rs` + `src/chat/precision/` — weight-precision operator registry
@@ -277,7 +277,7 @@ run_init_command      src/main.rs:90
 
 | Variable | Read by | Values | Effect |
 |----------|---------|--------|--------|
-| `CHEETAH_DEVICE` | registry.rs, engine.rs | `cpu` / `vulkan` (`cuda`/`metal` Candle paths legacy) | backend selection. `cpu` (default) → native mmap backend for architecture-resolved families; `vulkan` → independent executor (the sole GPU strategy — CUDA backend dropped 2026-12-17, see docs/PLAN_REDUCTIONS.md Part N; Candle cuda/metal remain as legacy third-party paths). |
+| `CHEETAH_DEVICE` | registry.rs, engine.rs | `cpu` / `vulkan` | backend selection. `cpu` (default) → native mmap backend for architecture-resolved families; `vulkan` → independent executor (the sole GPU strategy — a CUDA backend will not be built, see docs/PLAN_REDUCTIONS.md Part N). |
 | `CHEETAH_NATIVE` | engine.rs | `0` / `1` | `0` skips native selection (surfaces the guidance error for architectures without a native backend on CPU). Kept for policy testing. |
 | `CHEETAH_QUANT_Q8` | precision registry (`chat::precision::selected_format`) → both backends | `1` / `true` | Selects the registered `q8` format: Linear projections quantize to row-wise int8 at load time through the format's registered operators — Vulkan (streaming + resident matmul) and native (quantize-at-first-use gemv, source pages released). Halves the weight footprint; norms/biases/embeddings stay in original precision. |
 | `CHEETAH_QUANT_Q4` | precision registry (`chat::precision::selected_format`) → both backends | `1` / `true` | Selects the registered `q4` format: Linear projections quantize to row-wise symmetric int4 (two codes per byte, scale = max\|w\|/7) — a quarter of the BF16 footprint. Same dual-backend operator table as q8 (`matmul_q4.comp` pipeline on Vulkan, `gemv_q4` on native). |
@@ -322,14 +322,12 @@ Constant filenames (not env): `cheetah_units.json`, `cheetah_manifest.json`,
 ## 5. Build & test matrix
 
 ```sh
-cargo build                          # default: native (+ Candle legacy paths)
+cargo build                          # default: native backend
 cargo build --release                # recommended for any performance measurement
 cargo build --release --features vulkan   # + shader compilation (needs glslc) + executors
 cargo build --release --features avx2     # compile-time AVX2/FMA gate (opt-in; binary requires AVX2)
 cargo build --release --features avx512   # AVX-512 width (implies avx2; binary requires AVX-512)
 cargo build --release --features avx512-vnni  # + VNNI int8-dot instructions (implies avx512)
-cargo build --release --features cuda     # Candle CUDA (needs CUDA toolkit)
-cargo build --release --features metal    # Candle Metal (macOS)
 
 cargo test                           # default feature tests (231 passed, 3 ignored)
 cargo test --features vulkan         # + Vulkan executor/shader/catalog parity tests (264 passed, 10 ignored)

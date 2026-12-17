@@ -26,7 +26,6 @@ Feature builds:
 
 ```sh
 cargo build --release --features vulkan   # needs glslc (Vulkan shader compilation)
-cargo build --release --features cuda     # Candle CUDA (legacy path; needs a CUDA toolkit) — the engine GPU strategy is Vulkan-only
 cargo build --release --features metal    # macOS only
 # Compile-time CPU feature tiers (opt-in; the binary then requires a CPU
 # with the feature): avx2 < avx512 < avx512-vnni — 512-bit kernel variants
@@ -37,8 +36,7 @@ cargo build --release --features avx512-vnni
 ```
 
 Device selection is `CHEETAH_DEVICE` (`cpu` default → native; `vulkan` → the
-independent executor and the sole GPU strategy; `cuda`/`metal` Candle paths
-are legacy). See
+independent executor and the sole GPU strategy). See
 [docs/CODEBASE.md](docs/CODEBASE.md) §4 for the full environment surface.
 
 ---
@@ -141,8 +139,8 @@ cheetah-vulkan: device '...' (API ..., discrete=N)   ← vulkan builds only
 
 | Variable | Use when |
 |----------|----------|
-| `CHEETAH_DEVICE=cpu\|vulkan` | force a device path (`cuda`/`metal` Candle paths legacy; the engine GPU strategy is Vulkan-only) |
-| `CHEETAH_NATIVE=0` | policy testing: skip native selection (Candle CPU is retired — expect the guidance error) |
+| `CHEETAH_DEVICE=cpu\|vulkan` | force a device path (the GPU strategy is Vulkan-only) |
+| `CHEETAH_NATIVE=0` | policy testing: skip native selection (expect the guidance error) |
 | `CHEETAH_VRAM_POOL_SIZE=<bytes>` | Vulkan allocator pool size |
 | `GLSLC=<path>` | nonstandard shader compiler location |
 

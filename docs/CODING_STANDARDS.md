@@ -496,7 +496,7 @@ enforces — the source doc comments carry the same story in place.
 | `family_for_architecture(arch)` | Family constants for a native backend family, straight from the registration file. |
 | `chat_template_for_architecture(arch)` | Chat prompt renderer resolved through the registration (init-time metadata keys prompt families by architecture). |
 | `stop_markers_for_architecture(arch)` | Stop marker names resolved through the registration; an unknown architecture stops on nothing. |
-| `load_model(weight_paths, config_bytes, raw, arch, plan)` | The `CHEETAH_DEVICE` dispatch entry: cpu → native-guidance error (Candle CPU retired), vulkan → `load_vulkan_or_fallback`. |
+| `load_model(weight_paths, config_bytes, raw, arch, plan)` | The `CHEETAH_DEVICE` dispatch entry: cpu → native-guidance error (no other CPU backend exists), vulkan → `load_vulkan_or_fallback`. |
 | `no_native_backend_message(arch)` | The guidance error shown when an architecture has no native backend in this build. |
 | `backend_device(selected)` | Maps a device name to the `Device` descriptor (both backends are host-resident today). |
 | `load_model_for_device(...)` | Device-parameterized load used by the engine; honors the `CHEETAH_DEVICE` override for Vulkan. |

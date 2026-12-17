@@ -19,7 +19,7 @@
                                                                       ▼
                     ┌──────────────────────┬──────────────────────────┐
                     │ native (CPU)         │ Vulkan executor           │
-                    │ mmap + Ant tiers     │ Candle-free, Ant buckets │
+                    │ mmap + Ant tiers     │ Ant GPU buckets       │
                     └──────────────────────┴──────────────────────────┘
 ```
 
@@ -337,7 +337,7 @@ On the default CPU path (the native backend), tiers act on **real memory pages**
 
 | Ant plan | idle RSS | inference peak | after request |
 |----------|----------|----------------|---------------|
-| tiered (16 MB VRAM / 32 MB RAM, rest disk) | **123 MB** (vs 2,497 MB for the retired Candle CPU path) | **~220 MB** | ~210 MB |
+| tiered (16 MB VRAM / 32 MB RAM, rest disk) | **123 MB** (vs 2,497 MB pre-tiering) | **~220 MB** | ~210 MB |
 | RAM-tier plan (16 MB VRAM / 512 MB RAM, rest disk) | **~603 MB** | **~735 MB** | ~689 MB |
 | **default** — full-resident (8 GiB/16 GiB budgets; measured both via a model preset and with no preset file — identical) | **~1.0 GB** | **~1.12 GB** | ~1.10 GB |
 
@@ -356,7 +356,7 @@ The interactive preset wizard was removed in v1.3.3: `cheetah init` auto-configu
 | Device | Backend | Notes |
 |--------|---------|-------|
 | `CHEETAH_DEVICE=cpu` (default) | native mmap backend (Qwen2, Llama, Qwen3, Mixtral MoE, Mistral, Gemma, Phi) | Ant-tiered, SIMD kernels; requires a prepared model directory (`cheetah init`); architectures without a native backend report guidance |
-| `CHEETAH_DEVICE=vulkan` | independent Vulkan executor (`--features vulkan`) | Candle-free; Ant bucketed residency (VRAM/streams); Q8 quantization; device-resident KV + batched decode + GEMV — minimum driver per vendor table in the Vulkan section (NVIDIA 470 legacy branch unsupported for batched decode) |
+| `CHEETAH_DEVICE=vulkan` | independent Vulkan executor (`--features vulkan`) | Ant bucketed residency (VRAM/streams); Q8 quantization; device-resident KV + batched decode + GEMV — minimum driver per vendor table in the Vulkan section (NVIDIA 470 legacy branch unsupported for batched decode) |
 
 The startup banner prints the backend capability list per architecture (`backends: native, vulkan`) and the resolved device (`device: native-cpu` / `device: Vulkan`). If the device does not match your expectation, check that `CHEETAH_DEVICE` is exported — an unexported variable silently falls back to the default. The OpenAI-compatible server resolves Ant from the model's preset file like chat; generation requests may additionally pass a `resident_units` override list.
 
@@ -470,7 +470,7 @@ The server loads one model at a time. Generation requests are queued in arrival 
   (LLaVA-OneVision family first — see [docs/CAPABILITIES.md](docs/CAPABILITIES.md)), with
   audio/video as future declared domains. Supported families: Qwen2, Llama, Qwen3, Mixtral (native CPU backend, Ant-tiered; Mixtral is the mixture-of-experts with per-token expert routing via `num_experts_per_tok`), plus the dense delta families Mistral (decoding-time sliding window), Gemma (offset norms, sqrt(hidden) embedding scale, GeGLU), and Phi (biased LayerNorms, parallel residual, fused projections, partial rotary). Every family also runs on the independent Vulkan executor with F32, F16, BF16, Q8 (row-wise int8) or Q4 (row-wise int4) weights, subject to model configuration compatibility. Supported families: Qwen2, Llama, Qwen3, Mixtral (native CPU backend, Ant-tiered; Mixtral is the mixture-of-experts with per-token expert routing via `num_experts_per_tok`), plus the dense delta families Mistral (decoding-time sliding window), Gemma (offset norms, sqrt(hidden) embedding scale, GeGLU), and Phi (biased LayerNorms, parallel residual, fused projections, partial rotary). Every family also runs on the independent Vulkan executor with F32, F16, BF16, Q8 (row-wise int8) or Q4 (row-wise int4) weights, subject to model configuration compatibility.
 - **Inspection and preparation:** Safetensors model directories and weight files.
-- **Not supported:** encoder or encoder–decoder architectures (BERT/T5-style), GGUF inference, ONNX, and PyTorch `.bin`/pickle inference. Cheetah's `formats` command lists its supported inputs. Multimodal model inputs arrive as the `image` capability feature in v1.5 (see [docs/CAPABILITIES.md](docs/CAPABILITIES.md)); audio/video follow as future declared domains. Also not supported by policy: a CUDA backend (Vulkan is the sole GPU strategy; the Candle cuda legacy path remains).
+- **Not supported:** encoder or encoder–decoder architectures (BERT/T5-style), GGUF inference, ONNX, and PyTorch `.bin`/pickle inference. Cheetah's `formats` command lists its supported inputs. Multimodal model inputs arrive as the `image` capability feature in v1.5 (see [docs/CAPABILITIES.md](docs/CAPABILITIES.md)); audio/video follow as future declared domains. Also not supported by policy: a CUDA backend — Vulkan is the sole GPU strategy.
 
 Model inference requires enough system or GPU memory for the weights, context, and generated output. Actual performance depends on model size, backend, and hardware.
 
