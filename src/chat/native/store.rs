@@ -303,15 +303,11 @@ impl MmapWeightStore {
     }
 }
 
-#[cfg(unix)]
+/// madvise a page-aligned range; the kernel rounds as needed.
 /// Windows: no madvise is wired — the disk-tier drop is a no-op there
 /// (pages stay OS-managed; the RSS benefit of Ant disk tiers is reduced
 /// on Windows, functionality unchanged).
-#[cfg(not(unix))]
-fn madvise_range(_ptr: usize, _len: usize, _advice: i32) {}
-
 #[cfg(unix)]
-/// madvise a page-aligned range; the kernel rounds as needed.
 fn madvise_range(ptr: usize, len: usize, advice: i32) {
     if len == 0 {
         return;
@@ -327,3 +323,6 @@ fn madvise_range(ptr: usize, len: usize, advice: i32) {
         );
     }
 }
+
+#[cfg(not(unix))]
+fn madvise_range(_ptr: usize, _len: usize, _advice: i32) {}
