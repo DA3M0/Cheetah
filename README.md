@@ -518,3 +518,8 @@ Older builds used case-sensitive device lookup. This was fixed — all casing no
 ## License
 
 Cheetah is distributed under the [Apache-2.0](LICENSE) license.
+
+**Third-party code:** the Windows directory shim (`platform/dirent.h`) is
+vendored from [tronkko/dirent](https://github.com/tronkko/dirent)
+(© Toni Ronkko, MIT license) — the vendored copy retains its original
+license header.
