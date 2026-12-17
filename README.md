@@ -207,6 +207,13 @@ cargo build --release --features vulkan
 CHEETAH_DEVICE=vulkan ./target/release/cheetah /path/to/model   # inline = one-shot
 ```
 
+**Windows native** is also supported for the CPU (native) backend — no
+WSL2 needed: install Rust and run `cargo build --release` (MSVC compiles
+the C substrate automatically; the platform layer is a single header).
+The `vulkan` feature on Windows compiles but has no device validation on
+this line yet (a Windows Vulkan GPU has not been in the verification
+loop — see the device & driver requirements above).
+
 You also need a Vulkan-capable device and its driver. If `glslc` is not on `PATH`, set `GLSLC` to its executable path before building. Vulkan inference is available for Qwen2, Qwen3, Gemma, Llama, Phi, Mistral, and Mixtral when built with `--features vulkan`; support depends on compatible model configuration and weights. Vulkan builds on platforms other than Linux require a compatible Vulkan SDK and loader.
 
 #### Vulkan device & driver requirements

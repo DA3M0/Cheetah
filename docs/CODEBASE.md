@@ -16,6 +16,7 @@ Line numbers are approximate (they drift); function names are the anchors.
 
 ```
 cheetah/
+├── cheetah_platform.h          ★ the C substrate's platform layer: every OS difference lives here (mmap/fsync/clock wrappers; Win32 + POSIX branches) — call sites carry no #ifdefs
 ├── Cargo.toml                  features: default={} | vulkan (GPU strategy) | avx2/avx512/avx512-vnni (CPU tiers) | image (v1.5 planned)
 ├── build.rs                    shader discovery + generated model/precision/ops registries
 ├── cheetah_init.c/.h           native model preparation (init) + manifest/units writers
