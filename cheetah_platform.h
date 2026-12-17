@@ -13,6 +13,7 @@
 #include <io.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include "platform/dirent.h"
 
 typedef __int64 platform_off_t;
 
@@ -85,6 +86,7 @@ static void platform_monotonic(struct timespec *ts) {
 
 #else
 
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -137,5 +139,36 @@ static void platform_monotonic(struct timespec *ts) {
 }
 
 #endif
+
+typedef enum {
+    PLATFORM_PATH_MISSING = 0,
+    PLATFORM_PATH_DIR = 1,
+    PLATFORM_PATH_FILE = 2
+} platform_path_kind;
+
+/* Classifies a path: directory / regular file / missing. POSIX resolves
+ * symlinks one hop (lstat then stat); Win32 GetFileAttributes resolves
+ * them by default — the same observable behavior. */
+static platform_path_kind platform_path_kind_of(const char *path) {
+#ifdef _WIN32
+    DWORD attributes = GetFileAttributesA(path);
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        return PLATFORM_PATH_MISSING;
+    }
+    return (attributes & FILE_ATTRIBUTE_DIRECTORY) ? PLATFORM_PATH_DIR
+                                                   : PLATFORM_PATH_FILE;
+#else
+    struct stat status;
+    if (lstat(path, &status) != 0) {
+        return PLATFORM_PATH_MISSING;
+    }
+    if (S_ISLNK(status.st_mode) &&
+        stat(path, &status) != 0) {
+        return PLATFORM_PATH_MISSING;
+    }
+    return S_ISDIR(status.st_mode) ? PLATFORM_PATH_DIR : PLATFORM_PATH_FILE;
+#endif
+}
+
 
 #endif /* CHEETAH_PLATFORM_H */

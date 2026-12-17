@@ -3,7 +3,9 @@
 #include "cheetah_init.h"
 #include "cheetah_color.h"
 
+#ifndef _WIN32
 #include <dirent.h>
+#endif
 #include <errno.h>
 #include "cheetah_platform.h"
 #ifndef _WIN32
@@ -805,8 +807,6 @@ static int collect_source_directory(const char *directory_path, char ***files,
   }
   while ((entry = readdir(directory)) != NULL) {
     char *path;
-    struct stat status;
-    int is_symlink;
     if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0 ||
         strcmp(entry->d_name, ".cheetah") == 0) {
       continue;
@@ -816,22 +816,18 @@ static int collect_source_directory(const char *directory_path, char ***files,
       set_error("out of memory while joining a source path");
       return -1;
     }
-    if (lstat(path, &status) != 0) {
+    platform_path_kind kind = platform_path_kind_of(path);
+    if (kind == PLATFORM_PATH_MISSING) {
       free(path);
       continue;
     }
-    is_symlink = S_ISLNK(status.st_mode);
-    if (is_symlink && (stat(path, &status) != 0 || S_ISDIR(status.st_mode))) {
-      free(path);
-      continue;
-    }
-    if (S_ISDIR(status.st_mode)) {
+    if (kind == PLATFORM_PATH_DIR) {
       if (collect_source_directory(path, files, count, capacity) != 0) {
         free(path);
         closedir(directory);
         return -1;
       }
-    } else if (S_ISREG(status.st_mode) &&
+    } else if (kind == PLATFORM_PATH_FILE &&
                ends_with_safetensors(entry->d_name)) {
       if (grow_array((void **)files, capacity, *count, sizeof(**files)) != 0) {
         free(path);
@@ -2362,7 +2358,6 @@ static int remove_unsharded_weights(const char *directory) {
   }
   while ((entry = readdir(dir)) != NULL) {
     char *path;
-    struct stat status;
     if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0 ||
         strcmp(entry->d_name, ".cheetah") == 0) {
       continue;
@@ -2372,15 +2367,14 @@ static int remove_unsharded_weights(const char *directory) {
       result = -1;
       break;
     }
-    if (lstat(path, &status) == 0) {
-      if (S_ISDIR(status.st_mode)) {
-        if (remove_unsharded_weights(path) != 0)
-          result = -1;
-      } else if (S_ISREG(status.st_mode) &&
-                 ends_with_safetensors(entry->d_name) && unlink(path) != 0) {
-        set_path_error("cannot remove unsharded destination weights", path);
+    platform_path_kind kind = platform_path_kind_of(path);
+    if (kind == PLATFORM_PATH_DIR) {
+      if (remove_unsharded_weights(path) != 0)
         result = -1;
-      }
+    } else if (kind == PLATFORM_PATH_FILE &&
+               ends_with_safetensors(entry->d_name) && unlink(path) != 0) {
+      set_path_error("cannot remove unsharded destination weights", path);
+      result = -1;
     }
     free(path);
     if (result != 0)
