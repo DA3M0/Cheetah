@@ -13,6 +13,8 @@
 #include <io.h>
 #include <fcntl.h>
 #include <malloc.h>
+#include <stdlib.h>
+#define strtok_r strtok_s
 #include <sys/stat.h>
 #include <time.h>
 #include "platform/dirent.h"
@@ -102,6 +104,7 @@ static void platform_monotonic(struct timespec *ts) {
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
