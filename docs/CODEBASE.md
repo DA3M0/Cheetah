@@ -16,7 +16,7 @@ Line numbers are approximate (they drift); function names are the anchors.
 
 ```
 cheetah/
-├── Cargo.toml                  features: default={} | metal | cuda | vulkan
+├── Cargo.toml                  features: default={} | vulkan (GPU strategy) | avx2/avx512/avx512-vnni (CPU tiers) | cuda/metal (Candle, legacy paths) | image (v1.5 planned)
 ├── build.rs                    shader discovery + generated model/precision/ops registries
 ├── cheetah_init.c/.h           native model preparation (init) + manifest/units writers
 ├── cheetah_memory.c/.h         Ant C manager: units index, tier bookkeeping (metadata)
@@ -277,7 +277,7 @@ run_init_command      src/main.rs:90
 
 | Variable | Read by | Values | Effect |
 |----------|---------|--------|--------|
-| `CHEETAH_DEVICE` | registry.rs, engine.rs | `cpu` / `cuda` / `metal` / `vulkan` | backend selection. `cpu` (default) → native mmap backend for architecture-resolved families (Qwen2, Llama, Qwen3); `cuda`/`metal` → Candle; `vulkan` → independent executor. |
+| `CHEETAH_DEVICE` | registry.rs, engine.rs | `cpu` / `vulkan` (`cuda`/`metal` Candle paths legacy) | backend selection. `cpu` (default) → native mmap backend for architecture-resolved families; `vulkan` → independent executor (the sole GPU strategy — CUDA backend dropped 2026-12-17, see docs/PLAN_REDUCTIONS.md Part N; Candle cuda/metal remain as legacy third-party paths). |
 | `CHEETAH_NATIVE` | engine.rs | `0` / `1` | `0` skips native selection (surfaces the guidance error for architectures without a native backend on CPU). Kept for policy testing. |
 | `CHEETAH_QUANT_Q8` | precision registry (`chat::precision::selected_format`) → both backends | `1` / `true` | Selects the registered `q8` format: Linear projections quantize to row-wise int8 at load time through the format's registered operators — Vulkan (streaming + resident matmul) and native (quantize-at-first-use gemv, source pages released). Halves the weight footprint; norms/biases/embeddings stay in original precision. |
 | `CHEETAH_QUANT_Q4` | precision registry (`chat::precision::selected_format`) → both backends | `1` / `true` | Selects the registered `q4` format: Linear projections quantize to row-wise symmetric int4 (two codes per byte, scale = max\|w\|/7) — a quarter of the BF16 footprint. Same dual-backend operator table as q8 (`matmul_q4.comp` pipeline on Vulkan, `gemv_q4` on native). |
@@ -322,7 +322,7 @@ Constant filenames (not env): `cheetah_units.json`, `cheetah_manifest.json`,
 ## 5. Build & test matrix
 
 ```sh
-cargo build                          # default: native + Candle CPU/metal/cuda paths
+cargo build                          # default: native (+ Candle legacy paths)
 cargo build --release                # recommended for any performance measurement
 cargo build --release --features vulkan   # + shader compilation (needs glslc) + executors
 cargo build --release --features avx2     # compile-time AVX2/FMA gate (opt-in; binary requires AVX2)
