@@ -13,6 +13,7 @@
 #include <io.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <time.h>
 #include "platform/dirent.h"
 
 typedef __int64 platform_off_t;
