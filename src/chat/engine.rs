@@ -1799,14 +1799,67 @@ impl Engine {
         sink: &mut dyn TextSink,
         resident_overrides: &HashSet<String>,
     ) -> Result<Generation, String> {
-        self.generate_inner(prompt, options, extra_stop, sink, resident_overrides)
+        self.generate_inner(prompt, options, extra_stop, sink, resident_overrides, None)
+    }
+
+    /// The image-text chat entry (Part E1.2, the serve image-part path):
+    /// the prompt tokens carry the single `<image>` token; the encoded image
+    /// is preprocessed per the model's declaration, expanded into the
+    /// declared grid span, and spliced into the prefill. Text-only models
+    /// get a clean capability error.
+    #[cfg(feature = "image")]
+    pub fn generate_image(
+        &self,
+        prompt: &[u32],
+        image_bytes: &[u8],
+        options: &ChatOptions,
+        extra_stop: &[String],
+        sink: &mut dyn TextSink,
+        resident_overrides: &HashSet<String>,
+    ) -> Result<Generation, String> {
+        let spec = self
+            .model
+            .lock()
+            .map_err(|_| "Model mutex was poisoned.".to_string())?
+            .model
+            .image_spec()
+            .ok_or_else(|| "This model does not declare the image capability.".to_string())?;
+        let pixels = crate::chat::image::preprocess::preprocess(image_bytes, &spec)?;
+        let grid = spec.image_size / spec.patch_size;
+        let span = grid * grid;
+        let start_idx = prompt
+            .iter()
+            .position(|token| *token == spec.image_token_id)
+            .ok_or_else(|| {
+                format!("The prompt carries no {} image token.", spec.image_token_id)
+            })?;
+        // Expand the single image token into the declared grid span; the
+        // placement's start_idx refers to the expanded stream.
+        let mut expanded = Vec::with_capacity(prompt.len() + span - 1);
+        expanded.extend_from_slice(&prompt[..start_idx]);
+        expanded.extend(std::iter::repeat(spec.image_token_id).take(span));
+        expanded.extend_from_slice(&prompt[start_idx + 1..]);
+        let placement = crate::chat::registry::ImagePlacement {
+            start_idx,
+            grid_h: grid,
+            grid_w: grid,
+            pixels,
+        };
+        self.generate_inner(
+            &expanded,
+            options,
+            extra_stop,
+            sink,
+            resident_overrides,
+            Some(&placement),
+        )
     }
 
     /// Generation entry that extends the stop list with the chat template's own
     /// stop markers carried in [`ChatParams`].
     pub fn generate_with_chat_params(
         &self,
-        context: &mut InferenceContext,
+        _context: &mut InferenceContext,
         prompt: &[u32],
         options: &ChatOptions,
         extra_stop: &[String],
@@ -1818,7 +1871,14 @@ impl Engine {
         let template_stops: Vec<String> = serde_json::from_str(&params.additional_stops_json)
             .map_err(|error| format!("Failed to parse template stop markers: {error}"))?;
         stops.extend(template_stops);
-        self.generate(context, prompt, options, &stops, sink, resident_overrides)
+        self.generate_inner(
+            prompt,
+            options,
+            &stops,
+            sink,
+            resident_overrides,
+            None,
+        )
     }
 
     /// The core generation loop.
@@ -1836,6 +1896,7 @@ impl Engine {
         extra_stop: &[String],
         sink: &mut dyn TextSink,
         resident_overrides: &HashSet<String>,
+        images: Option<&crate::chat::registry::ImagePlacement>,
     ) -> Result<Generation, String> {
         if prompt.is_empty() {
             return Err("Input is empty after tokenization.".into());
@@ -1871,20 +1932,30 @@ impl Engine {
         model.clear_cache();
         // KV prefix reuse: restore a cached prefix's KV state and prefill only
         // the suffix (multi-turn history, tool rounds, identical retries).
+        // Image turns skip the reuse — the placement indexes the full stream.
         let mut reused_positions = 0usize;
-        let cached_prefix = self
-            .prefix_cache
-            .lock()
-            .map_err(|_| "Prefix cache mutex was poisoned.".to_string())?
-            .longest_prefix(prompt);
+        let cached_prefix = if images.is_none() {
+            self.prefix_cache
+                .lock()
+                .map_err(|_| "Prefix cache mutex was poisoned.".to_string())?
+                .longest_prefix(prompt)
+        } else {
+            None
+        };
         if let Some((positions, snapshot)) = cached_prefix
             && model.restore_kv_prefix(&snapshot, positions)
         {
             reused_positions = positions;
         }
-        let mut logits_values = model
-            .forward(&prompt[reused_positions..], reused_positions)
-            .map_err(|error| format!("Model inference failed: {error}"))?;
+        let mut logits_values = if let Some(placement) = images {
+            model
+                .forward_with_images(&prompt[reused_positions..], std::slice::from_ref(placement))
+                .map_err(|error| format!("Model inference failed: {error}"))?
+        } else {
+            model
+                .forward(&prompt[reused_positions..], reused_positions)
+                .map_err(|error| format!("Model inference failed: {error}"))?
+        };
         let prefill_duration = started.elapsed();
         // Cache the post-prefill KV state (before the decode loop appends
         // generated tokens) so future prompts sharing this history skip its

@@ -107,6 +107,14 @@ pub(crate) trait ModelForward: ModelForwardClone + Send {
     /// return the logits of the final position. Backend-agnostic inference boundary.
     fn forward(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String>;
 
+    /// The declared vision wiring, when this model declares the image
+    /// capability — the engine reads it to drive preprocessing (Part E1.3:
+    /// parameters are data) and token-span expansion.
+    #[allow(dead_code)] // consumed by the engine image entry (L3 product surface)
+    fn image_spec(&self) -> Option<ImageTextSpec> {
+        None
+    }
+
     /// The image-text forward (Part E1.2): `tokens` marks image spans with
     /// the model's image token id; each placement carries the span's
     /// engine-preprocessed pixels. Default: a clean error — only declared

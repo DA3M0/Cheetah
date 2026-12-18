@@ -3,4 +3,5 @@
 //! feature-gated — default builds never compile this module, keep its
 //! dependency graph, or run its tests.
 
+pub(crate) mod preprocess;
 pub(crate) mod tower;

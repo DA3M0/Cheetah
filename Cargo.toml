@@ -28,6 +28,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 indicatif = "0.18"
 
+# The `image` capability's preprocessing deps — compiled only under the
+# feature, keeping default builds' dependency graph clean (L0).
+image = { version = "0.25", optional = true }
+base64 = { version = "0.22", optional = true }
+
 [build-dependencies]
 cc = "1.2"
 
@@ -37,7 +42,7 @@ vulkan = []
 # The `image` capability feature (Part E / CAPABILITIES.md): vision tower +
 # image preprocessing + serve image content parts. Default builds stay
 # text-only in behavior AND dependency graph.
-image = []
+image = ["dep:image", "dep:base64"]
 # Compile-time CPU feature gates: the whole crate compiles with the target
 # features enabled (compiler auto-vectorization + the runtime detection
 # short-circuits to true). OPT-IN — the resulting binary requires a CPU with

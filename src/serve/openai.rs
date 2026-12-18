@@ -39,6 +39,15 @@ pub(crate) struct ContentPart {
     kind: String,
     #[serde(default)]
     text: String,
+    /// The `image_url` part's payload — a `data:image/...;base64,...` URL
+    /// for v1 (http fetches ride the L4 hub later).
+    #[serde(default)]
+    image_url: Option<ImageUrl>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct ImageUrl {
+    url: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -144,6 +153,9 @@ impl Default for PromptValue {
 pub(crate) struct PreparedChat {
     pub(crate) system: Option<String>,
     pub(crate) messages: Vec<ChatMessage>,
+    /// The request's encoded images (raw bytes; v1 carries at most one).
+    #[cfg(feature = "image")]
+    pub(crate) images: Vec<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,23 +180,69 @@ fn role_kind(role: &str) -> Result<RoleKind, ApiError> {
     }
 }
 
-/// Joins content parts into one string; non-text parts are rejected — there
-/// is no multimodal input.
-fn parse_content(content: &Content) -> Result<String, ApiError> {
+/// Joins content parts into one string, collecting image parts. Without
+/// the `image` feature every non-text part is rejected — there is no
+/// multimodal input. With it, `image_url` parts (data URLs for v1) decode
+/// to raw bytes and leave an `<image>` marker at their position in the
+/// text — the marker the engine's image path expands into the declared
+/// grid span.
+fn parse_content(content: &Content) -> Result<(String, Vec<Vec<u8>>), ApiError> {
+    #[cfg(feature = "image")]
+    let mut images: Vec<Vec<u8>> = Vec::new();
+    #[cfg(not(feature = "image"))]
+    let images: Vec<Vec<u8>> = Vec::new();
     match content {
-        Content::Text(text) => Ok(text.clone()),
+        Content::Text(text) => Ok((text.clone(), images)),
         Content::Parts(parts) => {
             let mut joined = String::new();
             for part in parts {
-                if part.kind != "text" {
-                    return Err(ApiError::bad_request(format!(
-                        "Message content supports text parts only; received type '{}'.",
-                        part.kind
-                    )));
+                match part.kind.as_str() {
+                    "text" => joined.push_str(&part.text),
+                    "image_url" => {
+                        #[cfg(feature = "image")]
+                        {
+                            let url = part
+                                .image_url
+                                .as_ref()
+                                .map(|wrapper| wrapper.url.as_str())
+                                .unwrap_or_default();
+                            let payload = url
+                                .strip_prefix("data:")
+                                .and_then(|rest| rest.split_once(";base64,"))
+                                .map(|(_, payload)| payload)
+                                .ok_or_else(|| {
+                                    ApiError::bad_request(
+                                        "image_url parts must carry a data URL (data:image/...;base64,...)"
+                                            .to_string(),
+                                    )
+                                })?;
+                            use base64::Engine as _;
+                            let bytes = base64::engine::general_purpose::STANDARD
+                                .decode(payload)
+                                .map_err(|error| {
+                                    ApiError::bad_request(format!(
+                                        "image_url base64 payload is invalid: {error}"
+                                    ))
+                                })?;
+                            images.push(bytes);
+                            joined.push_str("<image>");
+                        }
+                        #[cfg(not(feature = "image"))]
+                        {
+                            return Err(ApiError::bad_request(format!(
+                                "Message content supports text parts only; received type '{}'.",
+                                part.kind
+                            )));
+                        }
+                    }
+                    other => {
+                        return Err(ApiError::bad_request(format!(
+                            "Message content supports text parts only; received type '{other}'."
+                        )));
+                    }
                 }
-                joined.push_str(&part.text);
             }
-            Ok(joined)
+            Ok((joined, images))
         }
     }
 }
@@ -198,6 +256,8 @@ pub(crate) fn build_chat_messages(
     request: &ChatCompletionRequest,
 ) -> Result<PreparedChat, ApiError> {
     let mut system_parts = Vec::new();
+    #[cfg(feature = "image")]
+    let mut collected_images: Vec<Vec<u8>> = Vec::new();
     let mut messages = Vec::new();
     // Keep system/developer content separate so the model prompt can place it before chat turns.
     for message in &request.messages {
@@ -219,7 +279,17 @@ pub(crate) fn build_chat_messages(
             ));
         }
         let mut content = match &message.content {
-            Some(content) => parse_content(content)?,
+            Some(content) => {
+                let (text, images) = parse_content(content)?;
+                #[cfg(feature = "image")]
+                {
+                    let mut images = images;
+                    collected_images.append(&mut images);
+                }
+                #[cfg(not(feature = "image"))]
+                drop(images);
+                text
+            }
             None if message.role == "assistant" && message.tool_calls.is_some() => {
                 serde_json::to_string(&message.tool_calls)
                     .map_err(|error| ApiError::bad_request(error.to_string()))?
@@ -254,7 +324,18 @@ pub(crate) fn build_chat_messages(
         ));
     }
     let system = (!system_parts.is_empty()).then(|| system_parts.join("\n\n"));
-    Ok(PreparedChat { system, messages })
+    #[cfg(feature = "image")]
+    if collected_images.len() > 1 {
+        return Err(ApiError::bad_request(
+            "v1 carries at most one image per request.".to_string(),
+        ));
+    }
+    Ok(PreparedChat {
+        system,
+        messages,
+        #[cfg(feature = "image")]
+        images: collected_images,
+    })
 }
 
 /// Validates the tool declarations (function type only, unique non-empty

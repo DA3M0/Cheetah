@@ -119,6 +119,31 @@ Key variables (full list in [docs/CODEBASE.md](docs/CODEBASE.md) §4):
 | `CHEETAH_VK_PROFILE` | `1` / `0` | off (print per-op dispatch/submit/byte-traffic/fence-wait statistics at Vulkan shutdown) |
 | `CHEETAH_VK_DEVICE` | name substring | unset (first eligible device) — pin a device on multi-GPU hosts: `Intel`, `NVIDIA`, `Radeon`… |
 
+### Multimodal (image-text) quickstart
+
+Models that declare the vision capability (first: LLaVA-OneVision) accept
+image content parts on `/v1/chat/completions` when built with the `image`
+feature:
+
+```sh
+cargo build --release --features image
+cheetah serve /path/to/prepared-llava-model
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "llava",
+  "messages": [{"role": "user", "content": [
+    {"type": "image_url",
+     "image_url": {"url": "data:image/png;base64,<payload>"}},
+    {"type": "text", "text": "Describe this picture."}
+  ]}]
+}'
+```
+
+v1 carries one base64 data-URL image per request at the model's declared
+base resolution (the vision weights ride the model checkpoint and tier
+through Ant like every other unit); http(s) fetches ride the L4 hub later.
+Models without the declaration reject image parts with a clean error —
+never a silent fallback.
+
 ### 5. Run a chat
 
 ```sh

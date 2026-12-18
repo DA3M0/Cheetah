@@ -519,6 +519,8 @@ async fn handle_chat_completions(
         };
     }
 
+    #[cfg(feature = "image")]
+    let image = prepared.images.into_iter().next();
     let mut messages = prepared.messages;
     let tokenize_started = Instant::now();
     let tokens = match state
@@ -556,6 +558,8 @@ async fn handle_chat_completions(
                 &stop,
                 &mut sink,
                 &resident_overrides,
+                #[cfg(feature = "image")]
+                image,
             );
             match result {
                 Ok(generation) => {
@@ -610,6 +614,8 @@ async fn handle_chat_completions(
                 &stop,
                 &mut sink,
                 &resident_overrides,
+                #[cfg(feature = "image")]
+                image,
             );
             if let Ok(generation) = &result {
                 tracing::info!(
@@ -819,6 +825,8 @@ async fn handle_completions(
                 &stop,
                 &mut sink,
                 &resident_overrides,
+                #[cfg(feature = "image")]
+                None,
             )?;
             Ok((generation, options))
         })
@@ -898,7 +906,19 @@ fn generate_chat(
     stop: &[String],
     sink: &mut dyn TextSink,
     resident_overrides: &HashSet<String>,
+    #[cfg(feature = "image")] image: Option<Vec<u8>>,
 ) -> Result<Generation, String> {
+    #[cfg(feature = "image")]
+    if let Some(image) = image {
+        return state.engine.generate_image(
+            &tokens,
+            &image,
+            options,
+            stop,
+            sink,
+            resident_overrides,
+        );
+    }
     let mut context = state.engine.new_context()?;
     state.engine.generate(
         &mut context,

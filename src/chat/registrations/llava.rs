@@ -106,6 +106,10 @@ impl ModelForward for LlavaNative {
         self.qwen.forward(tokens, offset)
     }
 
+    fn image_spec(&self) -> Option<ImageTextSpec> {
+        Some(self.spec)
+    }
+
     /// The splice (Part E1.2): tower → projector → masked-scatter into the
     /// embedding stream, then the qwen2 decoder over the embedded stream.
     /// Image-token spans take their stream positions (no rope, no KV
@@ -336,3 +340,76 @@ mod full_model_parity {
         );
     }
 }
+    /// The end-to-end functional gate: the prepared llava model through the
+    /// ENGINE entry (preprocess → expand → splice → generate) produces a
+    /// finite, non-empty greedy description of a synthetic image. The
+    /// LOGITS-level parity is the phase-4 test above; this one proves the
+    /// product pipeline.
+    #[test]
+    fn image_chat_end_to_end() {
+        if std::env::var("CHEETAH_TEST_LLAVA").is_err() {
+            eprintln!("SKIP: CHEETAH_TEST_LLAVA not set");
+            return;
+        }
+        use crate::chat::engine::{load_engine_with_progress, ChatMessage, TextSink};
+
+        struct Collect(String);
+        impl TextSink for Collect {
+            fn push(&mut self, text: &str) -> Result<(), String> {
+                self.0.push_str(text);
+                Ok(())
+            }
+            fn finish(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn capture_text(&self) -> bool {
+                true
+            }
+        }
+
+        let dir = std::env::var("CHEETAH_LLAVA_MODEL")
+            .unwrap_or_else(|_| "/home/benny/models/llava-ov-0.5b-prepared".into());
+        let engine = load_engine_with_progress(
+            std::path::Path::new(&dir),
+            None,
+            4096,
+            None,
+        )
+        .expect("load the prepared llava engine");
+
+        // A synthetic image through the real encoding path.
+        let buffer = image::Rgb32FImage::from_pixel(64, 64, image::Rgb([0.9, 0.3, 0.1]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb32F(buffer)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+
+        let message = ChatMessage {
+            role: "user".to_string(),
+            content: "<image>Describe this picture.".to_string(),
+        };
+        let (tokens, _) = engine
+            .prepare(&mut vec![message], None, 64)
+            .expect("prepare the image turn");
+
+        let options = crate::options::DEFAULT_CHAT_OPTIONS;
+        let mut sink = Collect(String::new());
+        let generation = engine
+            .generate_image(
+                &tokens,
+                png.get_ref(),
+                &options,
+                &[],
+                &mut sink,
+                &std::collections::HashSet::new(),
+            )
+            .expect("image generation");
+        assert!(generation.generated_tokens > 0, "tokens were generated");
+        assert!(
+            sink.0.chars().all(|c| c.is_whitespace() || !c.is_control()),
+            "the emitted text is clean: {:?}",
+            sink.0
+        );
+        println!("generated: {:?}", sink.0);
+    }
+
