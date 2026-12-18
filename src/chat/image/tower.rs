@@ -32,7 +32,7 @@ mod parity {
         };
         let raw = std::fs::read(&path).expect("read fixture");
         let mut cursor = 0usize;
-        let mut take_u32 = |cursor: &mut usize| {
+        let take_u32 = |cursor: &mut usize| {
             let value = u32::from_le_bytes(raw[*cursor..*cursor + 4].try_into().unwrap());
             *cursor += 4;
             value as usize

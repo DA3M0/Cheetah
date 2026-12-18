@@ -1393,7 +1393,7 @@ mod vulkan_feature_tests {
 
 #[cfg(all(test, feature = "vulkan"))]
 mod qwen3_batched_parity {
-    use super::*;
+    use crate::chat::registry;
     use std::collections::BTreeMap;
 
     /// Writes a tiny BF16 qwen3 checkpoint matching the llama parity fixture.
