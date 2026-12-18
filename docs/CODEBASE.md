@@ -280,10 +280,11 @@ run_init_command      src/main.rs:90
 | Variable | Read by | Values | Effect |
 |----------|---------|--------|--------|
 | `CHEETAH_DEVICE` | registry.rs, engine.rs | `cpu` / `vulkan` | backend selection. `cpu` (default) → native mmap backend for architecture-resolved families; `vulkan` → independent executor (the sole GPU strategy — a CUDA backend will not be built, see docs/PLAN_REDUCTIONS.md Part N). |
+| `RUST_LOG` | tracing/env-filter (serve) | `info` in serve | per-request TTFT/prefill timing on stderr; standard env-filter syntax |
 | `CHEETAH_NATIVE` | engine.rs | `0` / `1` | `0` skips native selection (surfaces the guidance error for architectures without a native backend on CPU). Kept for policy testing. |
 | `CHEETAH_QUANT_Q8` | precision registry (`chat::precision::selected_format`) → both backends | `1` / `true` | Selects the registered `q8` format: Linear projections quantize to row-wise int8 at load time through the format's registered operators — Vulkan (streaming + resident matmul) and native (quantize-at-first-use gemv, source pages released). Halves the weight footprint; norms/biases/embeddings stay in original precision. |
 | `CHEETAH_QUANT_Q4` | precision registry (`chat::precision::selected_format`) → both backends | `1` / `true` | Selects the registered `q4` format: Linear projections quantize to row-wise symmetric int4 (two codes per byte, scale = max\|w\|/7) — a quarter of the BF16 footprint. Same dual-backend operator table as q8 (`matmul_q4.comp` pipeline on Vulkan, `gemv_q4` on native). |
-| `CHEETAH_KV_Q8` | `ops::kv_q8_enabled` (native backend) | `0` / `false` opts out (default: int8) | The KV cache stores signed int8 codes with one f32 scale per `(position, kv_head)` — default since v1.3.3, cutting live KV and prefix-snapshot memory ~4× and speeding attention up (half the KV bytes). Attention dequantizes per head inside the score/value loops (AVX2 widening when available); quantization is lossy, so `CHEETAH_KV_Q8=0` restores bit-exact f32-cache behavior. |
+| `CHEETAH_KV_Q8` | `ops::kv_q8_enabled` (native backend) | `0` / `false` opts out (default: int8) | The KV cache stores signed int8 codes with one f32 scale per `(position, kv_head)` — default since v1.3.3, cutting live KV and prefix-snapshot memory ~4× and speeding attention up (half the KV bytes). Attention dequantizes per head inside the score/value loops (AVX2 widening when available); quantization is lossy, so `CHEETAH_KV_Q8=0` restores bit-exact f32-cache behavior (`CHEETAH_KV_QUANT_Q8` is an accepted alias of the same variable). |
 | `CHEETAH_PREFILL_CHUNK` | `ops::prefill_chunk_size` (native backend) | positive integer (default 256) | Rows per chunked-prefill batched-GEMM pass. Single-token decode steps are unaffected; only prefill batching changes. |
 | `RUST_LOG` | `tracing_subscriber` (serve only) | env-filter syntax (serve default `info`) | Per-request timing lines (queue wait / tokenize / prefill / TTFT / decode rate) log at `info` on stderr. |
 
@@ -303,17 +304,32 @@ run_init_command      src/main.rs:90
 | `CHEETAH_QWEN_OPS_SPV` | cheetah_vulkan.c | .spv path | overrides the shared_ops shader (rmsnorm/rope/attention/silu/gelu/elementwise + catalog op codes 10..18) |
 | `CHEETAH_MISH_OPS_SPV` | cheetah_vulkan.c | .spv path | overrides the custom `act.mish` shader (`src/chat/ops/shaders/mish.comp`); every `CustomShader` registration names its own override variable |
 
+Context archives (`/save`, `--context <name>`) live under the platform
+data directory: Windows `%LOCALAPPDATA%` (fallback `%APPDATA%`), macOS
+`$HOME/Library/Application Support`, other Unix `$XDG_DATA_HOME` (absolute
+values only, per the XDG spec) else `$HOME/.local/share` — always under a
+`cheetah/contexts` subdirectory.
+
 ### 4.3 Build-time
 
 | Variable | Read by | Effect |
 |----------|---------|--------|
 | `GLSLC` | build.rs | shader compiler path (default: `glslc` on PATH) |
 
+The default shader FILENAMES in the C substrate (`CHEETAH_DEFAULT_MATMUL_SPV`,
+`CHEETAH_DEFAULT_SHARED_OPS_SPV`, …) are `#ifndef` compile-time macros, not
+environment variables — override them with cc flags if ever needed; the
+runtime shader overrides are the `CHEETAH_*_SPV` env rows above.
+
 ### 4.4 Testing
 
 | Variable | Read by | Effect |
 |----------|---------|--------|
 | `CHEETAH_TEST_VULKAN_Q8` | vulkan/transformer.rs (tests) | set `1` to run the q8 resident-matmul forward test (needs a Vulkan device) |
+| `CHEETAH_TEST_VULKAN_LEASES` | native.rs (tests) | set `1` to run the substrate lease stress test (4 threads leasing/initializing concurrently — the issue-#3 race regression test; needs a Vulkan device) |
+| `CHEETAH_TEST_NATIVE_Q8` | native/decoder.rs (tests) | set `1` to run the native q8 forward test (self-selects `CHEETAH_QUANT_Q8`, asserts the quantized-unit table populates and terminates) |
+| `CHEETAH_TEST_PPL` | engine.rs (tests) | set `1` to run the real-prepared-model perplexity integration test (debug decode is 10-20× slower, hence gated; skips when the reference prepared model is absent) |
+| `CHEETAH_REDUCE_FIXTURE` | ops/reductions.rs (tests) | path to the torch-generated reference fixture (sum/mean/max/argmax over a seeded buffer); the cross-verification test skips without it |
 | `NO_COLOR` | color.rs | disable ANSI coloring |
 
 Constant filenames (not env): `cheetah_units.json`, `cheetah_manifest.json`,

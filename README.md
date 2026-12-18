@@ -110,6 +110,7 @@ Key variables (full list in [docs/CODEBASE.md](docs/CODEBASE.md) §4):
 | `CHEETAH_DEVICE` | `cpu` / `vulkan` | `cpu` (native backend) |
 | `CHEETAH_QUANT_Q8` | `1` / `0` | `0` (full precision; both backends) — works for EVERY supported model (runtime weight quantization, not a checkpoint format). Measure the quality cost with `cheetah ppl <model> --corpus <text-file>`: run it under `CHEETAH_QUANT_Q8=0` and `=1` and compare the perplexity |
 | `CHEETAH_KV_Q8` | `1` / `0` | `1` (int8 KV cache; `0` = bit-exact f32) |
+| `CHEETAH_QUANT_Q4` | `1` / `0` | `0` (runtime row-wise int4 — a quarter of the BF16 weight footprint; both backends; quality-check with `cheetah ppl` exactly like Q8) |
 | `CHEETAH_PREFILL_CHUNK` | positive integer | `256` (rows per chunked-prefill GEMM batch, native backend) |
 | `RUST_LOG` | env-filter | `info` in serve (per-request TTFT/prefill timing on stderr) |
 | `CHEETAH_VRAM_POOL_SIZE` | bytes | `838860800` (800 MiB; Vulkan C substrate pool — also bounds the device-resident KV cache; raise it for long contexts on the Vulkan path) |
