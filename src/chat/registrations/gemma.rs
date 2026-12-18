@@ -1315,7 +1315,7 @@ mod vulkan_feature_tests {
 #[cfg(all(test, feature = "vulkan"))]
 mod gemma_batched_parity {
     use super::*;
-    use crate::chat::registry::{self, ModelForward as _};
+    use crate::chat::registry::self;
     use std::collections::BTreeMap;
 
     /// Writes a tiny BF16 gemma checkpoint: tied embeddings, tanh-gelu

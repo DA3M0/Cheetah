@@ -1375,7 +1375,7 @@ mod vulkan_feature_tests {
 #[cfg(all(test, feature = "vulkan"))]
 mod qwen2_batched_parity {
     use super::*;
-    use crate::chat::registry::{self, ModelForward as _};
+    use crate::chat::registry::self;
     use std::collections::BTreeMap;
 
     /// Writes a tiny BF16 qwen2 checkpoint WITH attention biases — the
@@ -1414,7 +1414,7 @@ mod qwen2_batched_parity {
             ("lm_head.weight".into(), vec![32, 8], pattern(32 * 8, 2.7)),
         ];
         for layer in 0..2usize {
-            let prefix = format!("{}.layers.{layer}.", self.unit_prefix);
+            let prefix = format!("model.layers.{layer}.");
             tensors.push((
                 format!("{prefix}input_layernorm.weight"),
                 vec![8],

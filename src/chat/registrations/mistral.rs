@@ -1252,7 +1252,7 @@ impl AntTierControl for MistralVulkanExecutor {
 #[cfg(all(test, feature = "vulkan"))]
 mod mistral_batched_parity {
     use super::*;
-    use crate::chat::registry::{self, ModelForward as _};
+    use crate::chat::registry::self;
     use std::collections::BTreeMap;
 
     /// Writes a tiny BF16 mistral checkpoint with a small sliding window —

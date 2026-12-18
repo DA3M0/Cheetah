@@ -1328,7 +1328,7 @@ impl AntTierControl for LlamaVulkanExecutor {
 #[cfg(all(test, feature = "vulkan"))]
 mod batched_parity_tests {
     use super::*;
-    use crate::chat::registry::{self, ModelForward as _};
+    use crate::chat::registry::self;
     use std::collections::BTreeMap;
 
     /// Writes a tiny BF16 llama checkpoint: every tensor (and embedding row)
@@ -1524,7 +1524,7 @@ mod batched_parity_tests {
 #[cfg(all(test, feature = "vulkan"))]
 mod profile_probe {
     use super::batched_parity_tests::write_fixture;
-    use crate::chat::registry::{self, ModelForward as _};
+    use crate::chat::registry::self;
     use std::collections::BTreeMap;
 
     /// Prints the CHEETAH_VK_PROFILE report for one batched decode session
