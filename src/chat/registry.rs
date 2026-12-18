@@ -300,10 +300,12 @@ pub(crate) struct ImageTextSpec {
     pub(crate) image_size: usize,
     /// SigLIP hidden width (1152 for SO400M).
     pub(crate) vision_hidden_size: usize,
-    /// Which tower hidden state feeds the projector (LLaVA: -2, the
-    /// penultimate; the CLS token is dropped before the projector).
+    /// Which tower hidden state feeds the projector (LLaVA-OneVision:
+    /// -1, the last layer; select strategy 'full' keeps the CLS token, so
+    /// the projector sees `grid² + 1` tokens).
     pub(crate) vision_feature_layer: i32,
-    /// Token id marking image-token positions in the input stream.
+    /// Token id marking image-token positions in the input stream (the
+    /// config's `image_token_index`; 151646 for LLaVA-OneVision).
     pub(crate) image_token_id: u32,
     /// Language-model hidden width the projector outputs (896 for the
     /// Qwen2-0.5B backbone).
@@ -346,8 +348,8 @@ mod modality_invariants {
             patch_size: 14,
             image_size: 384,
             vision_hidden_size: 1152,
-            vision_feature_layer: -2,
-            image_token_id: 151648,
+            vision_feature_layer: -1,
+            image_token_id: 151646,
             projector_output: 896,
             norm_mean: [0.5, 0.5, 0.5],
             norm_std: [0.5, 0.5, 0.5],
