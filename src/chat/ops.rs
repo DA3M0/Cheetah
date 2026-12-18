@@ -407,10 +407,19 @@ mod invariants {
         }
     }
 
+    /// Ops registered native-only while their Vulkan arm rides a later
+    /// tower leg (PLAN_REDUCTIONS.md Part O bring-up order). The exception
+    /// list is itself invariant-tested: the Vulkan-tower work must EMPTY it.
+    #[cfg(feature = "vulkan")]
+    const NATIVE_ONLY_PENDING: &[&str] = &["attn.dense"];
+
     #[cfg(feature = "vulkan")]
     #[test]
     fn every_registered_op_has_vulkan_backend() {
         for id in registered_op_ids() {
+            if NATIVE_ONLY_PENDING.contains(&id) {
+                continue;
+            }
             assert!(
                 vulkan_op_for(id).is_some(),
                 "op {id} is missing a vulkan backend"
@@ -418,10 +427,25 @@ mod invariants {
         }
     }
 
+    /// The native-only set must equal the declared pending set exactly — a
+    /// new op without a Vulkan arm has to be listed here, not slipped in.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn native_only_ops_are_exactly_the_pending_set() {
+        let native_only: Vec<_> = registered_op_ids()
+            .into_iter()
+            .filter(|id| vulkan_op_for(id).is_none())
+            .collect();
+        assert_eq!(native_only, NATIVE_ONLY_PENDING);
+    }
+
     #[cfg(feature = "vulkan")]
     #[test]
     fn vulkan_kind_matches_native_shape() {
         for id in registered_op_ids() {
+            if NATIVE_ONLY_PENDING.contains(&id) {
+                continue;
+            }
             let n = native_op_for(id).expect(id);
             let v = vulkan_op_for(id).expect(id);
             let expected = match n {
@@ -436,6 +460,7 @@ mod invariants {
                 NativeOp::Conv1dStep(_) => OpKind::Conv1dStep,
                 NativeOp::GatedDeltaStep(_) => OpKind::GatedDeltaStep,
                 NativeOp::Reduce(_) => OpKind::Reduce,
+                NativeOp::DenseAttention(_) => OpKind::DenseAttention,
             };
             assert_eq!(v.kind, expected, "op {id} kind mismatch");
         }
@@ -446,6 +471,9 @@ mod invariants {
     fn custom_op_codes_and_shaders_are_consistent() {
         let mut custom_codes = std::collections::HashSet::new();
         for id in registered_op_ids() {
+            if NATIVE_ONLY_PENDING.contains(&id) {
+                continue;
+            }
             let v = vulkan_op_for(id).expect(id);
             if v.op_code >= CUSTOM_OP_BASE {
                 assert!(
