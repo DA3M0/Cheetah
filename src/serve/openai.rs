@@ -47,6 +47,7 @@ pub(crate) struct ContentPart {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct ImageUrl {
+    #[serde(default)]
     url: String,
 }
 
@@ -947,19 +948,56 @@ mod tests {
 
     #[test]
     fn rejects_non_text_and_unknown_roles() {
-        let request: ChatCompletionRequest = parse(
-            r#"{
-                "messages": [
-                    {"role": "user", "content": [{"type": "image_url", "image_url": {}}]}
-                ]
-            }"#,
-        );
-        assert!(
-            build_chat_messages(&request)
-                .unwrap_err()
-                .message
-                .contains("text parts only")
-        );
+        // image_url parts are feature-dependent: rejected without the
+        // `image` feature, accepted (data URL required) with it.
+        #[cfg(not(feature = "image"))]
+        {
+            let request: ChatCompletionRequest = parse(
+                r#"{
+                    "messages": [
+                        {"role": "user", "content": [{"type": "image_url", "image_url": {}}]}
+                    ]
+                }"#,
+            );
+            assert!(
+                build_chat_messages(&request)
+                    .unwrap_err()
+                    .message
+                    .contains("text parts only")
+            );
+        }
+        #[cfg(feature = "image")]
+        {
+            // A valid data URL parses and carries one image.
+            let request: ChatCompletionRequest = parse(
+                r#"{
+                    "messages": [
+                        {"role": "user", "content": [
+                            {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}}
+                        ]}
+                    ]
+                }"#,
+            );
+            let prepared = build_chat_messages(&request).unwrap();
+            assert_eq!(prepared.images.len(), 1);
+            // A non-data URL is rejected at the payload gate.
+            let request: ChatCompletionRequest = parse(
+                r#"{
+                    "messages": [
+                        {"role": "user", "content": [
+                            {"type": "image_url", "image_url": {"url": "http://example.invalid/x.png"}}
+                        ]}
+                    ]
+                }"#,
+            );
+            assert!(
+                build_chat_messages(&request)
+                    .unwrap_err()
+                    .message
+                    .contains("data URL"),
+                "http fetches ride the L4 hub later"
+            );
+        }
 
         let request: ChatCompletionRequest = parse(
             r#"{

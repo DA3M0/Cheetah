@@ -57,9 +57,9 @@ mod tests {
     #[test]
     fn decode_resize_normalize_round_trip() {
         let spec = spec();
-        let buffer = image::Rgb32FImage::new(100, 100);
+        let buffer = image::RgbImage::new(100, 100);
         let mut png = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb32F(buffer)
+        image::DynamicImage::ImageRgb8(buffer)
             .write_to(&mut png, image::ImageFormat::Png)
             .unwrap();
         let pixels = preprocess(png.get_ref(), &spec).unwrap();
