@@ -304,6 +304,18 @@ run_init_command      src/main.rs:90
 | `CHEETAH_QWEN_OPS_SPV` | cheetah_vulkan.c | .spv path | overrides the shared_ops shader (rmsnorm/rope/attention/silu/gelu/elementwise + catalog op codes 10..18) |
 | `CHEETAH_MISH_OPS_SPV` | cheetah_vulkan.c | .spv path | overrides the custom `act.mish` shader (`src/chat/ops/shaders/mish.comp`); every `CustomShader` registration names its own override variable |
 
+**Physical-device selection** (`select_physical_device`, cheetah_vulkan.c):
+devices are walked in `vkEnumeratePhysicalDevices` order and the first one
+passing all three filters wins — (1) a `HOST_VISIBLE | HOST_COHERENT`
+memory type on a heap ≥ `CHEETAH_VRAM_POOL_SIZE` (raising the pool narrows
+eligibility), (2) the `CHEETAH_VK_DEVICE` case-sensitive name substring
+(unset or empty = no filter), (3) a queue family with `queueCount > 0` and
+`VK_QUEUE_COMPUTE_BIT` (its index becomes the submission queue family).
+There is no discrete-over-integrated preference by design; the selection is
+announced on stderr (`cheetah-vulkan: device '...' (API x.y.z,
+discrete=N)`), and no eligible device is a hard init error naming the
+failed requirements.
+
 Context archives (`/save`, `--context <name>`) live under the platform
 data directory: Windows `%LOCALAPPDATA%` (fallback `%APPDATA%`), macOS
 `$HOME/Library/Application Support`, other Unix `$XDG_DATA_HOME` (absolute

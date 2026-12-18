@@ -225,6 +225,15 @@ You also need a Vulkan-capable device and its driver. If `glslc` is not on `PATH
 - a `HOST_VISIBLE | HOST_COHERENT` memory heap of at least `CHEETAH_VRAM_POOL_SIZE` (default 800 MiB — this also bounds the device-resident KV cache);
 - `maxComputeWorkGroupInvocations ≥ 256` and 16×16 workgroups (the matmul shaders).
 
+**Device selection**: devices are walked in driver enumeration order and the
+first one passing all three filters wins — a `HOST_VISIBLE | HOST_COHERENT`
+heap large enough for the pool, a compute queue, and (when set) a
+case-sensitive `CHEETAH_VK_DEVICE` name-substring match. There is no
+discrete-over-integrated preference: on iGPU+dGPU hosts the default may be
+the iGPU, so pin one explicitly with `CHEETAH_VK_DEVICE=...`. The chosen
+device is announced on stderr at startup
+(`cheetah-vulkan: device '...' (API x.y.z, discrete=N)`).
+
 **Minimum driver versions** (per vendor; the batched decode path records multi-dispatch command buffers, which one legacy driver stack is known to mishandle):
 
 | Vendor | Batched decode | Notes |
