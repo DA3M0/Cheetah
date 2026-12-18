@@ -1,0 +1,59 @@
+name: Multimodal parity
+
+# The heavy env-gated multimodal tests (full-model logits parity, the
+# end-to-end image chat) need the real checkpoint + the transformers
+# reference — they run here, on demand, not on every push (the python
+# stack alone is a multi-gigabyte install). The cloud runner reaches
+# huggingface.co directly (no mirror needed, unlike the reference
+# network).
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_e2e:
+        description: "Also run the end-to-end image chat test (slower)"
+        type: boolean
+        default: true
+
+jobs:
+  llava-parity:
+    name: LLaVA-OneVision — full-model parity + e2e
+    runs-on: ubuntu-latest
+    env:
+      CHEETAH_TEST_LLAVA: "1"
+      CHEETAH_LLAVA_MODEL: /home/runner/models/llava-ov-0.5b-prepared
+      CHEETAH_LLAVA_FIXTURE: /tmp/llava_full
+      CHEETAH_IMAGE_FIXTURE: /tmp/llava_tower_fixture.bin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: image-feature
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the reference stack (torch + transformers)
+        run: pip install torch --index-url https://download.pytorch.org/whl/cpu && pip install transformers safetensors huggingface_hub
+      - name: Download the checkpoint (cloud-direct) + prepare it
+        run: |
+          python -c "
+          from huggingface_hub import snapshot_download
+          snapshot_download('llava-hf/llava-onevision-qwen2-0.5b-ov-hf',
+                            local_dir='/home/runner/models/llava-ov-0.5b',
+                            allow_patterns=['*.json', '*.txt', '*.safetensors', '*.model'])"
+          cargo run --release --features image -- init \
+            /home/runner/models/llava-ov-0.5b /home/runner/models/llava-ov-0.5b-prepared
+      - name: Generate the parity fixtures (transformers fp32 reference)
+        run: |
+          python parity/llava_tower_fixture.py \
+            /home/runner/models/llava-ov-0.5b /tmp/llava_tower_fixture.bin
+          python parity/llava_full_logits_fixture.py \
+            /home/runner/models/llava-ov-0.5b /tmp/llava_full
+      - name: Tower block-boundary parity
+        run: cargo test --release --features image tower_matches -- --nocapture
+      - name: Full-model logits parity
+        run: cargo test --release --features image image_forward_matches -- --nocapture
+      - name: End-to-end image chat (optional, slower)
+        if: ${{ inputs.run_e2e }}
+        run: cargo test --release --features image image_chat_end_to_end -- --nocapture
