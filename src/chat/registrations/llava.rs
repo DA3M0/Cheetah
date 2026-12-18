@@ -19,15 +19,24 @@ use super::templates::qwen;
 use super::{BackendLoader, ChatTemplate, ModelRegistration, Modality};
 #[cfg(feature = "image")]
 use super::{AntTierControl, ImagePlacement, ModelForward};
-use crate::chat::registry::ImageTextSpec;
+use crate::chat::registry::{ImageTextSpec, ModelFamily};
 #[cfg(feature = "image")]
-use crate::chat::registry::{KvSnapshot, ModelFamily};
+use crate::chat::registry::KvSnapshot;
 #[cfg(feature = "image")]
 use serde_json::Value;
 #[cfg(feature = "image")]
 use std::collections::BTreeMap;
 #[cfg(feature = "image")]
 use std::path::Path;
+
+/// The qwen2 family with the fused-checkpoint unit namespace: the language
+/// side's units live under `language_model.model.` in the LLaVA
+/// checkpoint — one prefix rewrite, everything else verbatim.
+pub(crate) const fn llava_family() -> ModelFamily {
+    let mut family = qwen2_family();
+    family.unit_prefix = "language_model.model";
+    family
+}
 
 /// The declared vision wiring, read from the downloaded checkpoint's config
 /// (2026-12-18): vision_feature_layer = -1 with select strategy 'full' (no
@@ -54,7 +63,7 @@ pub(crate) const REGISTRATION: ModelRegistration = ModelRegistration {
     },
     stop_markers: &["<|im_end|>"],
     backends: llava_backends(),
-    family: Some(qwen2_family()),
+    family: Some(llava_family()),
     modality: Modality::ImageText(SPEC),
 };
 
@@ -132,7 +141,11 @@ impl ModelForward for LlavaNative {
             } else {
                 self.qwen
                     .ctx
-                    .embedding_row_into(tokens[token_index] as usize, &mut row)?;
+                    .embedding_row_into_unit(
+                        self.qwen.embed_unit,
+                        tokens[token_index] as usize,
+                        &mut row,
+                    )?;
                 stream.extend_from_slice(&row);
                 token_index += 1;
             }
@@ -168,6 +181,20 @@ impl ModelForward for LlavaNative {
 /// Native backend loader: the qwen2 decoder runtime (store + config +
 /// Ant plan through the shared toolbox path) plus the tower, whose weights
 /// ride the same prepared store as ordinary units (Ant tiers them).
+/// Flattens the fused llava config: `text_config` (the Qwen2 backbone's own
+/// values) takes precedence over the wrapper's top-level defaults; the
+/// wrapper-only keys (vision config, image token metadata) stay untouched.
+#[cfg(feature = "image")]
+fn flatten_text_config(raw: &Value) -> Value {
+    let mut flat = raw.clone();
+    if let (Some(top), Some(text)) = (flat.as_object_mut(), raw.get("text_config").and_then(|v| v.as_object())) {
+        for (key, value) in text {
+            top.insert(key.clone(), value.clone());
+        }
+    }
+    flat
+}
+
 #[cfg(feature = "image")]
 fn llava_native_loader(
     model_dir: &Path,
@@ -176,7 +203,18 @@ fn llava_native_loader(
     plan: &BTreeMap<String, String>,
     family: ModelFamily,
 ) -> Result<Box<dyn ModelForward>, String> {
-    let ctx = crate::chat::native::ops::OpsToolbox::open(model_dir, raw_config, plan, family)?;
+    // The fused llava config nests the backbone's parameters under
+    // `text_config`, and the wrapper's own defaults at the top level
+    // (tie_word_embeddings: false) would shadow the backbone's real values —
+    // flatten with text_config taking precedence, so the toolbox/decoder
+    // read a standard qwen2-shaped config.
+    let flattened = flatten_text_config(raw_config);
+    let ctx = crate::chat::native::ops::OpsToolbox::open(
+        model_dir,
+        &flattened,
+        plan,
+        family,
+    )?;
     let tower = crate::chat::image::tower::SiglipTower::load(&|name| {
         ctx.store().slice(name).ok().map(|(bytes, dtype, _)| {
             let label = match dtype {
@@ -188,8 +226,113 @@ fn llava_native_loader(
         })
     });
     Ok(Box::new(LlavaNative {
-        qwen: Qwen2Native::new(ctx),
+        qwen: Qwen2Native::new(ctx, family.unit_prefix),
         tower,
         spec: SPEC,
     }))
+}
+
+/// The ultimate cross-check (Part E6): the COMPLETE llava forward — tower →
+/// projector → scatter → qwen2 decoder — against the transformers fp32
+/// reference over the same token stream and image
+/// (parity/llava_full_logits_fixture.py). Env-gated: CHEETAH_TEST_LLAVA=1
+/// with the fixture prefix (default /tmp/llava_full) and the prepared model
+/// directory.
+#[cfg(all(test, feature = "image"))]
+mod full_model_parity {
+    use super::*;
+
+    #[test]
+    fn image_forward_matches_transformers_logits() {
+        if std::env::var("CHEETAH_TEST_LLAVA").is_err() {
+            eprintln!("SKIP: CHEETAH_TEST_LLAVA not set — generate the fixture with parity/llava_full_logits_fixture.py and prepare the model first");
+            return;
+        }
+        // The reference runs f32 KV; the engine's Q8-KV default is a
+        // deliberate precision/memory trade — disable it here so the gate
+        // measures fp32 accumulation-order noise, not the documented trade.
+        // SAFETY: test-scoped process env mutation before any runtime loads
+        // (same pattern as the native q8 forward test).
+        unsafe { std::env::set_var("CHEETAH_KV_Q8", "0") };
+        let prefix =
+            std::env::var("CHEETAH_LLAVA_FIXTURE").unwrap_or_else(|_| "/tmp/llava_full".into());
+        let dir = std::env::var("CHEETAH_LLAVA_MODEL")
+            .unwrap_or_else(|_| "/home/benny/models/llava-ov-0.5b-prepared".into());
+
+        // The fixture: pixels, token stream, reference logits.
+        let read_f32 = |path: String| -> Vec<f32> {
+            let raw = std::fs::read(&path).expect("read fixture file");
+            raw.chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+        let pixels = read_f32(format!("{prefix}.pixels"));
+        let reference = read_f32(format!("{prefix}.logits"));
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(format!("{prefix}.meta.json")).unwrap())
+                .unwrap();
+        let tokens: Vec<u32> = meta["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        let image_token = meta["image_token"].as_u64().unwrap() as u32;
+        let span_start = tokens.iter().position(|t| *t == image_token).unwrap();
+
+        // The runtime through the real loader path (prepared store + config
+        // + family fallback; an empty plan = pure Ant defaults).
+        let model_dir = std::path::Path::new(&dir);
+        let config_bytes = std::fs::read(model_dir.join("config.json")).unwrap();
+        let raw_config: Value = serde_json::from_slice(&config_bytes).unwrap();
+        let plan = BTreeMap::new();
+        let mut runtime = llava_native_loader(
+            model_dir,
+            &config_bytes,
+            &raw_config,
+            &plan,
+            llava_family(),
+        )
+        .expect("load the prepared llava runtime");
+
+        let logits = runtime
+            .forward_with_images(
+                &tokens,
+                &[ImagePlacement {
+                    start_idx: span_start,
+                    grid_h: 27,
+                    grid_w: 27,
+                    pixels,
+                }],
+            )
+            .expect("image forward");
+
+        assert_eq!(logits.len(), reference.len(), "vocab width");
+        let max_diff = logits
+            .iter()
+            .zip(&reference)
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        let argmax_rust = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap()
+            .0;
+        let argmax_torch = reference
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap()
+            .0;
+        println!("full-model logits max|Δ| = {max_diff:.5} | argmax rust={argmax_rust} torch={argmax_torch}");
+        assert_eq!(argmax_rust, argmax_torch, "greedy continuation must match");
+        // f32-KV measured: 0.0017 — fp32 accumulation-order noise through 50
+        // layers, the same magnitude as the tower-only parity. With the Q8-KV
+        // default the deviation is 2.75 with the argmax still identical: the
+        // documented 4× memory trade, tracked by the ppl quality column.
+        assert!(
+            max_diff < 1e-2,
+            "logits deviation {max_diff} exceeds the fp32-order gate"
+        );
+    }
 }

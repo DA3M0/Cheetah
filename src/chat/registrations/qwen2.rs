@@ -100,31 +100,64 @@ pub(crate) struct Qwen2Native {
     pub(crate) scratch: Scratch,
     /// Chunked-prefill activation buffers (`[rows, width]` stacks).
     pub(crate) chunk: ChunkScratch,
+    /// The family's unit-name prefix (`"model"`, or a fused-checkpoint
+    /// namespace like `"language_model.model"` for the llava splice) — every
+    /// runtime unit lookup composes through this instead of hardcoding.
+    pub(crate) unit_prefix: &'static str,
+    /// The composed embedding-table and final-norm unit ids (leaked statics
+    /// built from the prefix at construction — one allocation per load).
+    pub(crate) embed_unit: &'static str,
+    pub(crate) norm_unit: &'static str,
 }
 
 impl Qwen2Native {
     /// Fixture/test constructor around an already-resolved config and store.
     #[cfg(test)]
     pub(crate) fn with_store(cfg: DecoderConfig, store: Arc<MmapWeightStore>) -> Self {
+        Self::with_store_prefixed(cfg, store, "model")
+    }
+
+    /// The test constructor with an explicit unit prefix (the fused-
+    /// checkpoint namespace path).
+    #[cfg(test)]
+    pub(crate) fn with_store_prefixed(
+        cfg: DecoderConfig,
+        store: Arc<MmapWeightStore>,
+        unit_prefix: &'static str,
+    ) -> Self {
         let ctx = OpsToolbox::with_store(cfg.clone(), store);
+        let embed_unit: &'static str =
+            Box::leak(format!("{unit_prefix}.embed_tokens.weight").into_boxed_str());
+        let norm_unit: &'static str =
+            Box::leak(format!("{unit_prefix}.norm").into_boxed_str());
         Self {
             scratch: Scratch::new(&cfg),
             chunk: ChunkScratch::new(),
             cfg,
             ctx,
+            unit_prefix,
+            embed_unit,
+            norm_unit,
         }
     }
 
     /// Loader-path constructor: the toolbox already carries the resolved
     /// config and the installed Ant residency plan. `pub(crate)`: the llava
     /// registration composes the image-text runtime around this decoder.
-    pub(crate) fn new(ctx: OpsToolbox) -> Self {
+    pub(crate) fn new(ctx: OpsToolbox, unit_prefix: &'static str) -> Self {
         let cfg = ctx.cfg.clone();
+        let embed_unit: &'static str =
+            Box::leak(format!("{unit_prefix}.embed_tokens.weight").into_boxed_str());
+        let norm_unit: &'static str =
+            Box::leak(format!("{unit_prefix}.norm").into_boxed_str());
         Self {
             scratch: Scratch::new(&cfg),
             chunk: ChunkScratch::new(),
             cfg,
             ctx,
+            unit_prefix,
+            embed_unit,
+            norm_unit,
         }
     }
 
@@ -162,7 +195,7 @@ impl Qwen2Native {
     /// disk-tier ones drop now and re-fault from the OS page cache.
     fn lm_head(&mut self) -> Result<Vec<f32>, String> {
         let head_unit = if self.cfg.tie_word_embeddings {
-            "model.embed_tokens.weight"
+            self.embed_unit
         } else {
             "lm_head.weight"
         };
@@ -176,14 +209,14 @@ impl Qwen2Native {
     /// final norm.
     fn forward_position(&mut self, token: usize, position: usize) -> Result<(), String> {
         self.ctx
-            .embedding_row_into(token, &mut self.scratch.hidden)?;
+            .embedding_row_into_unit(self.embed_unit, token, &mut self.scratch.hidden)?;
         for layer in 0..self.cfg.num_layers {
             self.forward_layer(layer, position)?;
             // Ant: release this layer's disk-tier pages right away so the
             // transient footprint stays near one layer, not the whole model.
             self.ctx.drop_disk_units_of_layer(layer as i32);
         }
-        self.ctx.rmsnorm("model.norm", &mut self.scratch.hidden)?;
+        self.ctx.rmsnorm(self.norm_unit, &mut self.scratch.hidden)?;
         Ok(())
     }
 
@@ -215,7 +248,7 @@ impl Qwen2Native {
         self.chunk.hidden.clear();
         let mut row = std::mem::take(&mut self.scratch.hidden);
         for &token in tokens {
-            self.ctx.embedding_row_into(token as usize, &mut row)?;
+            self.ctx.embedding_row_into_unit(self.embed_unit, token as usize, &mut row)?;
             self.chunk.hidden.extend_from_slice(&row);
         }
         self.scratch.hidden = row;
@@ -239,7 +272,7 @@ impl Qwen2Native {
         self.scratch
             .hidden
             .extend_from_slice(&self.chunk.hidden[last_row_start..last_row_start + hidden]);
-        self.ctx.rmsnorm("model.norm", &mut self.scratch.hidden)?;
+        self.ctx.rmsnorm(self.norm_unit, &mut self.scratch.hidden)?;
         Ok(())
     }
 
@@ -288,7 +321,7 @@ impl Qwen2Native {
         let kv_dim = cfg.kv_heads * cfg.head_dim;
         let hidden = cfg.hidden_size;
         let intermediate = cfg.intermediate_size;
-        let prefix = format!("model.layers.{layer}.");
+        let prefix = format!("{}.layers.{layer}.", self.unit_prefix);
 
         // Input norm per row.
         self.chunk.normed.clear();
@@ -470,7 +503,7 @@ impl Qwen2Native {
     /// One decoder layer: input norm → attention → residual add →
     /// post-attention norm → MLP → residual add.
     fn forward_layer(&mut self, layer: usize, position: usize) -> Result<(), String> {
-        let prefix = format!("model.layers.{layer}.");
+        let prefix = format!("{}.layers.{layer}.", self.unit_prefix);
 
         // Input norm: the attention reads it.
         self.scratch.normed.clear();
@@ -704,7 +737,7 @@ fn qwen2_native_loader(
     family: ModelFamily,
 ) -> Result<Box<dyn ModelForward>, String> {
     let ctx = OpsToolbox::open(model_dir, raw_config, plan, family)?;
-    Ok(Box::new(Qwen2Native::new(ctx)))
+    Ok(Box::new(Qwen2Native::new(ctx, family.unit_prefix)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1381,7 +1414,7 @@ mod qwen2_batched_parity {
             ("lm_head.weight".into(), vec![32, 8], pattern(32 * 8, 2.7)),
         ];
         for layer in 0..2usize {
-            let prefix = format!("model.layers.{layer}.");
+            let prefix = format!("{}.layers.{layer}.", self.unit_prefix);
             tensors.push((
                 format!("{prefix}input_layernorm.weight"),
                 vec![8],

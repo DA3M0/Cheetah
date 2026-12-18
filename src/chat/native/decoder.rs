@@ -362,15 +362,16 @@ impl DecoderConfig {
         // Attention projection naming: phi fuses q/k/v into one `qkv_proj`
         // tensor, the llama-shaped families carry split `q/k_proj` units.
         let features = family.features;
+        let layer0_prefix = format!("{}.layers.0.", family.unit_prefix);
         let q_unit = if features.fused_qkv {
-            "model.layers.0.self_attn.qkv_proj.weight"
+            format!("{layer0_prefix}self_attn.qkv_proj.weight")
         } else {
-            "model.layers.0.self_attn.q_proj.weight"
+            format!("{layer0_prefix}self_attn.q_proj.weight")
         };
         // q projection row count: the full query width for split families, or
         // the stacked q+k+v width for phi's fused tensor.
         let q_out = store
-            .unit_shape(q_unit)
+            .unit_shape(&q_unit)
             .ok_or_else(|| format!("Native backend: units manifest has no {q_unit} tensor."))?[0];
         // k projection width. Fused tensors carry it inside `q_out`, so the
         // same row count is used as a stand-in; otherwise the manifest's
@@ -379,7 +380,7 @@ impl DecoderConfig {
             q_out
         } else {
             store
-                .unit_shape("model.layers.0.self_attn.k_proj.weight")
+                .unit_shape(&format!("{layer0_prefix}self_attn.k_proj.weight"))
                 .ok_or_else(|| "Native backend: units manifest has no k_proj tensor.".to_string())?
                 [0]
         };
@@ -393,13 +394,13 @@ impl DecoderConfig {
         // and resolution aborts below.
         let intermediate_size = field_u("intermediate_size").unwrap_or_else(|| {
             store
-                .unit_shape("model.layers.0.mlp.gate_proj.weight")
+                .unit_shape(&format!("{layer0_prefix}mlp.gate_proj.weight"))
                 .map(|shape| shape[0])
                 // phi names its MLP projections fc1/fc2; fc1's rows carry the
                 // intermediate size.
                 .or_else(|| {
                     store
-                        .unit_shape("model.layers.0.mlp.fc1.weight")
+                        .unit_shape(&format!("{layer0_prefix}mlp.fc1.weight"))
                         .map(|shape| shape[0])
                 })
                 // Sparse feed-forward: a sparse layer has no `mlp.*` units, so
