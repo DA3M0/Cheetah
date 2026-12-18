@@ -43,6 +43,7 @@ pub(crate) const REGISTRATION: ModelRegistration = ModelRegistration {
     stop_markers: &["<|eot_id|>", "</s>"],
     backends: model_backends(),
     family: Some(llama_family()),
+    modality: super::Modality::TextOnly,
 };
 
 /// Backends registered for this architecture: the native mmap backend (real

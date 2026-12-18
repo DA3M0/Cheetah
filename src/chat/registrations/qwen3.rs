@@ -41,6 +41,7 @@ pub(crate) const REGISTRATION: ModelRegistration = ModelRegistration {
     stop_markers: &["<|im_end|>"],
     backends: model_backends(),
     family: Some(qwen3_family()),
+    modality: super::Modality::TextOnly,
 };
 
 /// Backends registered for this architecture: the native mmap backend (real

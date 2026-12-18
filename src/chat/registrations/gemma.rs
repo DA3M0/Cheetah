@@ -44,6 +44,7 @@ pub(crate) const REGISTRATION: ModelRegistration = ModelRegistration {
     stop_markers: &["<end_of_turn>"],
     backends: model_backends(),
     family: Some(gemma_family()),
+    modality: super::Modality::TextOnly,
 };
 
 /// Backends registered for this architecture: the native mmap backend (real

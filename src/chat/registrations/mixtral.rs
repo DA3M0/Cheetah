@@ -40,6 +40,7 @@ pub(crate) const REGISTRATION: ModelRegistration = ModelRegistration {
     stop_markers: &["</s>"],
     backends: model_backends(),
     family: Some(mixtral_family()),
+    modality: super::Modality::TextOnly,
 };
 
 /// Backends registered for this architecture: the native mmap backend (real

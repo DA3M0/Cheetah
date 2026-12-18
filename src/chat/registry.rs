@@ -267,6 +267,93 @@ pub(crate) struct ModelRegistration {
     /// Family constants for the native backend's parameter fallback chain;
     /// `None` for families the native backend does not serve.
     pub(super) family: Option<ModelFamily>,
+    /// The declared modality (Part E1): text-only is the default posture; an
+    /// image-text model declares the vision capability here. Read by the
+    /// serve image-part gating (L3 product surface); declaration-first until
+    /// then.
+    #[allow(dead_code)]
+    pub(super) modality: Modality,
+}
+
+/// The modality declaration (Part E1 / CAPABILITIES.md §2): text-only is the
+/// default posture; declared capabilities opt in per model. This enum is
+/// plain data — the capability CODE (tower, preprocessing, serve parts)
+/// lives behind the `image` cargo feature, so a declaration without the
+/// feature still gets clean "capability not compiled in" errors.
+#[allow(dead_code)] // ImageTextSpec data is consumed by the image-feature code
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Modality {
+    /// Pure text in, text out (every built-in registration today).
+    TextOnly,
+    /// Image-text: the tower + projector ride the `image` feature.
+    ImageText(ImageTextSpec),
+}
+
+/// The vision wiring an image-text declaration carries: engine-side
+/// preprocessing parameters and family-side tower routing (Part E1.3).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ImageTextSpec {
+    /// SigLIP patch size in pixels (14 for SO400M).
+    pub(crate) patch_size: usize,
+    /// Base-resolution side in pixels (384 → 27×27 grid → 729 image tokens).
+    pub(crate) image_size: usize,
+    /// SigLIP hidden width (1152 for SO400M).
+    pub(crate) vision_hidden_size: usize,
+    /// Which tower hidden state feeds the projector (LLaVA: -2, the
+    /// penultimate; the CLS token is dropped before the projector).
+    pub(crate) vision_feature_layer: i32,
+    /// Token id marking image-token positions in the input stream.
+    pub(crate) image_token_id: u32,
+    /// Language-model hidden width the projector outputs (896 for the
+    /// Qwen2-0.5B backbone).
+    pub(crate) projector_output: usize,
+    /// Channel mean for preprocessing (SigLIP convention).
+    pub(crate) norm_mean: [f32; 3],
+    /// Channel std for preprocessing (SigLIP convention).
+    pub(crate) norm_std: [f32; 3],
+}
+
+/// Whether a modality declares the vision capability.
+#[allow(dead_code)]
+pub(crate) fn declares_vision(modality: &Modality) -> bool {
+    matches!(modality, Modality::ImageText(_))
+}
+
+#[cfg(test)]
+mod modality_invariants {
+    use super::*;
+
+    /// Text-only is the DEFAULT posture: every built-in registration must
+    /// declare it — an image-text declaration arrives only with the LLaVA
+    /// registration under the `image` feature (Part E policy amendment).
+    #[test]
+    fn builtin_registrations_are_text_only() {
+        for registration in crate::chat::REGISTRY {
+            assert!(
+                matches!(registration.modality, Modality::TextOnly),
+                "{} declared a non-text modality",
+                registration.architectures[0]
+            );
+        }
+    }
+
+    /// The vision flag follows the declaration, not the feature.
+    #[test]
+    fn vision_flag_follows_the_modality() {
+        assert!(!declares_vision(&Modality::TextOnly));
+        let spec = ImageTextSpec {
+            patch_size: 14,
+            image_size: 384,
+            vision_hidden_size: 1152,
+            vision_feature_layer: -2,
+            image_token_id: 151648,
+            projector_output: 896,
+            norm_mean: [0.5, 0.5, 0.5],
+            norm_std: [0.5, 0.5, 0.5],
+        };
+        assert!(declares_vision(&Modality::ImageText(spec)));
+    }
 }
 
 impl ModelRegistration {

@@ -16,7 +16,7 @@ pub(crate) mod vulkan;
 // through `super::` — and so the registry's pub(crate) lookups can carry
 // these types at the same visibility.
 use registry::{
-    AntTierControl, BackendLoader, ChatTemplate, KvSnapshot, ModelFamily, ModelForward,
+    AntTierControl, BackendLoader, ChatTemplate, KvSnapshot, Modality, ModelFamily, ModelForward,
     ModelRegistration,
 };
 

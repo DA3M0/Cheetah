@@ -67,6 +67,8 @@ pub(crate) const OP_GATED_DELTA_STEP: u32 = 17;
 /// Reduction over one axis of a row-major f32 buffer (sub-op picks
 /// sum/mean/max/argmax; axis rides a push constant).
 pub(crate) const OP_REDUCE: u32 = 18;
+/// Non-causal dense attention over full q/k/v tensors (the vision-tower op).
+pub(crate) const OP_DENSE_ATTENTION: u32 = 19;
 
 /// Op codes >= this base route to a registration-supplied custom SPIR-V shader
 /// (see [`CustomShader`]) instead of the shared `shared_ops` pipeline. This is
@@ -124,6 +126,8 @@ pub(crate) enum OpKind {
     GatedDeltaStep,
     /// Reduction over one axis (sum / mean / max / argmax).
     Reduce,
+    /// Non-causal dense attention over full q/k/v (no mask, no rope, no KV).
+    DenseAttention,
 }
 
 /// One native CPU operator, tagged by its calling signature. The variants are
@@ -158,6 +162,11 @@ pub(crate) enum NativeOp {
     /// Reduction over one axis of a row-major `[rows, width]` buffer:
     /// `(x, rows, width, axis, out)`; the sub-op picks the reduction.
     Reduce(fn(&[f32], u32, u32, u32, &mut [f32])),
+    /// Non-causal dense attention over full row-major
+    /// `[tokens, heads, head_dim]` q/k/v: `(q, k, v, tokens, heads,
+    /// head_dim, out)` — softmax(Q·Kᵀ/√dim)·V per head, no causal mask, no
+    /// rope, no KV cache (the vision-tower operator).
+    DenseAttention(fn(&[f32], &[f32], &[f32], u32, u32, u32, &mut [f32])),
 }
 
 /// A registration-supplied compute shader (op codes >= `CUSTOM_OP_BASE`).

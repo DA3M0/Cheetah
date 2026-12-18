@@ -567,6 +567,73 @@ fn dot_row_i8_multi(codes: &[i8], x: &[f32], token_start: usize, token_count: us
     totals
 }
 
+/// Non-causal dense attention over full q/k/v tensors — the vision-tower op
+/// (catalog `attn.dense`, op code 19): per head, softmax(Q·Kᵀ/√dim)·V with NO
+/// causal mask, NO rope, and NO KV cache. `q`/`k`/`v` are row-major
+/// `[tokens, heads, head_dim]` f32; `out` receives the same layout. The
+/// SigLIP tower's sequences (27×27 = 729 tokens) keep the O(n²) score matrix
+/// trivial; a vectorized variant can follow under torch parity.
+pub(crate) fn dense_attention_noncausal(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    tokens: u32,
+    heads: u32,
+    head_dim: u32,
+    out: &mut [f32],
+) {
+    let tokens = tokens as usize;
+    let heads = heads as usize;
+    let head_dim = head_dim as usize;
+    assert_eq!(q.len(), tokens * heads * head_dim, "dense attention q width");
+    assert_eq!(k.len(), tokens * heads * head_dim, "dense attention k width");
+    assert_eq!(v.len(), tokens * heads * head_dim, "dense attention v width");
+    assert_eq!(
+        out.len(),
+        tokens * heads * head_dim,
+        "dense attention out width"
+    );
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let base = |token: usize, head: usize| (token * heads + head) * head_dim;
+    let mut scores = vec![0f32; tokens.max(1)];
+    for head in 0..heads {
+        for query in 0..tokens {
+            let q_row = &q[base(query, head)..base(query, head) + head_dim];
+            let mut max = f32::NEG_INFINITY;
+            for key in 0..tokens {
+                let k_row = &k[base(key, head)..base(key, head) + head_dim];
+                let mut dot = 0f32;
+                for d in 0..head_dim {
+                    dot += q_row[d] * k_row[d];
+                }
+                let score = dot * scale;
+                scores[key] = score;
+                if score > max {
+                    max = score;
+                }
+            }
+            let mut total = 0f32;
+            for key in 0..tokens {
+                let weight = (scores[key] - max).exp();
+                scores[key] = weight;
+                total += weight;
+            }
+            let inv_total = 1.0 / total;
+            let out_row = base(query, head);
+            for d in 0..head_dim {
+                out[out_row + d] = 0.0;
+            }
+            for key in 0..tokens {
+                let weight = scores[key] * inv_total;
+                let v_row = &v[base(key, head)..base(key, head) + head_dim];
+                for d in 0..head_dim {
+                    out[out_row + d] += weight * v_row[d];
+                }
+            }
+        }
+    }
+}
+
 /// Multi-token int8 row dot over AVX2+FMA: one weight row against
 /// `token_count` (≤ 4) input rows, four explicitly unrolled accumulator
 /// pairs (a runtime-indexed accumulator array spills to the stack on LLVM).

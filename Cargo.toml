@@ -34,6 +34,10 @@ cc = "1.2"
 [features]
 default = []
 vulkan = []
+# The `image` capability feature (Part E / CAPABILITIES.md): vision tower +
+# image preprocessing + serve image content parts. Default builds stay
+# text-only in behavior AND dependency graph.
+image = []
 # Compile-time CPU feature gates: the whole crate compiles with the target
 # features enabled (compiler auto-vectorization + the runtime detection
 # short-circuits to true). OPT-IN — the resulting binary requires a CPU with
