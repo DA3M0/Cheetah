@@ -64,7 +64,7 @@ const fn model_backends() -> &'static [(&'static str, BackendLoader)] {
 /// Family constants for the Qwen2 family: attention biases (q/k/v/o), tied
 /// embeddings, and the decoding window the HF modeling never engages
 /// (`use_sliding_window: false`).
-const fn qwen2_family() -> ModelFamily {
+pub(crate) const fn qwen2_family() -> ModelFamily {
     ModelFamily {
         rope_theta: 1_000_000.0,
         rms_norm_eps: 1e-6,
@@ -116,8 +116,9 @@ impl Qwen2Native {
     }
 
     /// Loader-path constructor: the toolbox already carries the resolved
-    /// config and the installed Ant residency plan.
-    fn new(ctx: OpsToolbox) -> Self {
+    /// config and the installed Ant residency plan. `pub(crate)`: the llava
+    /// registration composes the image-text runtime around this decoder.
+    pub(crate) fn new(ctx: OpsToolbox) -> Self {
         let cfg = ctx.cfg.clone();
         Self {
             scratch: Scratch::new(&cfg),
@@ -209,7 +210,6 @@ impl Qwen2Native {
     /// norm of the last position (the only one whose logits the caller reads).
     fn forward_chunk(&mut self, tokens: &[u32], offset: usize) -> Result<(), String> {
         let rows = tokens.len();
-        let hidden = self.cfg.hidden_size;
         self.chunk.resize_for(&self.cfg, rows);
         // Stack the embedding rows into `chunk.hidden` = [rows, hidden].
         self.chunk.hidden.clear();
@@ -219,6 +219,14 @@ impl Qwen2Native {
             self.chunk.hidden.extend_from_slice(&row);
         }
         self.scratch.hidden = row;
+        self.run_chunk_layers(offset, rows)
+    }
+
+    /// The layer stack + final norm over whatever `chunk.hidden` currently
+    /// holds — the shared tail of the token-stacked and embedding-spliced
+    /// chunk paths.
+    fn run_chunk_layers(&mut self, offset: usize, rows: usize) -> Result<(), String> {
+        let hidden = self.cfg.hidden_size;
         for layer in 0..self.cfg.num_layers {
             self.forward_layer_chunk(layer, offset, rows)?;
             // Ant: same per-layer page release as the per-position path.
@@ -233,6 +241,36 @@ impl Qwen2Native {
             .extend_from_slice(&self.chunk.hidden[last_row_start..last_row_start + hidden]);
         self.ctx.rmsnorm("model.norm", &mut self.scratch.hidden)?;
         Ok(())
+    }
+
+    /// The image-text splice point (Part E1.2): run the decoder over a
+    /// precomputed embedding stream — text tokens' embedding rows with the
+    /// projected vision features scattered into the image-token spans.
+    /// Same KV/lm-head contract as [`Self::forward_with_chunk`]; positions
+    /// stay sequential (image tokens take their stream positions).
+    #[cfg(any(feature = "image", test))]
+    pub(crate) fn forward_embedded(
+        &mut self,
+        embeddings: &[f32],
+        offset: usize,
+        chunk_rows: usize,
+    ) -> Result<Vec<f32>, String> {
+        assert_eq!(
+            embeddings.len() % self.cfg.hidden_size,
+            0,
+            "embedded stream must be a multiple of the hidden width"
+        );
+        self.ctx.reserve_kv(offset + embeddings.len() / self.cfg.hidden_size);
+        for start in (0..embeddings.len() / self.cfg.hidden_size).step_by(chunk_rows.max(1)) {
+            let rows = (chunk_rows.max(1)).min(embeddings.len() / self.cfg.hidden_size - start);
+            self.chunk.resize_for(&self.cfg, rows);
+            self.chunk.hidden.clear();
+            self.chunk.hidden.extend_from_slice(
+                &embeddings[start * self.cfg.hidden_size..(start + rows) * self.cfg.hidden_size],
+            );
+            self.run_chunk_layers(offset + start, rows)?;
+        }
+        self.lm_head()
     }
 
     /// One decoder layer over a whole chunk: input norm per row → batched

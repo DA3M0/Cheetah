@@ -2407,6 +2407,34 @@ mod forward_tests {
         );
     }
 
+    /// The image-text splice contract (Part E1.2): running the decoder over
+    /// the embedding rows of `tokens` must match the token forward
+    /// BIT-EXACTLY — the spliced stream is the same math over the same
+    /// values, so the llava image path inherits the decoder's parity for
+    /// free.
+    #[test]
+    fn forward_embedded_matches_token_forward_bit_exact() {
+        let fixture = Fixture::new("embedded_splice", FeedForward::Dense, true);
+        let mut runtime = crate::chat::qwen2_registration::Qwen2Native::with_store(
+            dense_config(0),
+            Arc::clone(&fixture.store),
+        );
+        let tokens: Vec<u32> = vec![3, 7, 11, 5];
+        let direct = runtime.forward(&tokens, 0).unwrap();
+        runtime.clear_cache();
+        let mut embeddings = Vec::new();
+        let mut row = vec![0f32; runtime.cfg.hidden_size];
+        for &token in &tokens {
+            runtime
+                .ctx
+                .embedding_row_into(token as usize, &mut row)
+                .unwrap();
+            embeddings.extend_from_slice(&row);
+        }
+        let embedded = runtime.forward_embedded(&embeddings, 0, 2).unwrap();
+        assert_eq!(direct, embedded, "the spliced stream must be bit-exact");
+    }
+
     /// MoE prefill 的分桶收益基准：旧路径（逐 token × 逐选中专家的 gemv）
     /// 对比新路径（每专家一个按桶行的 gemm），Mixtral-8x7B 比例的 FFN 形状
     /// （intermediate 6144 / hidden 2048，256 token、top-2、8 专家 → 每桶

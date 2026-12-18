@@ -106,6 +106,21 @@ pub(crate) trait ModelForward: ModelForwardClone + Send {
     /// Run the model over `tokens` starting at absolute position `offset` and
     /// return the logits of the final position. Backend-agnostic inference boundary.
     fn forward(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String>;
+
+    /// The image-text forward (Part E1.2): `tokens` marks image spans with
+    /// the model's image token id; each placement carries the span's
+    /// engine-preprocessed pixels. Default: a clean error — only declared
+    /// image-text families implement it ("capability not declared" vs "not
+    /// compiled in" is the engine's distinction, per CAPABILITIES.md §2).
+    #[allow(dead_code)] // consumed by the serve image-part gating (L3 product surface)
+    fn forward_with_images(
+        &mut self,
+        tokens: &[u32],
+        images: &[ImagePlacement],
+    ) -> Result<Vec<f32>, String> {
+        let _ = (tokens, images);
+        Err("this model does not declare the image capability".to_string())
+    }
     /// Drops the runtime's KV state between generations.
     fn clear_cache(&mut self);
     /// Backend label for the startup banner and log lines.
@@ -316,6 +331,24 @@ pub(crate) struct ImageTextSpec {
     pub(crate) norm_std: [f32; 3],
 }
 
+/// One image span inside a `forward_with_images` call: where its image
+/// tokens sit in the token stream, the patch grid, and the standardized
+/// pixel tensor the engine's preprocessing produced (Part E1.3 — the family
+/// receives tensors, preprocessing code is platform).
+/// Declaration-first: the fields are read by the llava splice (under the
+/// `image` feature) and the engine's image-part gating (L3 product surface).
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct ImagePlacement {
+    /// Index in `tokens` where this image's image-tokens begin; the span
+    /// runs `grid_h * grid_w` tokens from there.
+    pub(crate) start_idx: usize,
+    pub(crate) grid_h: usize,
+    pub(crate) grid_w: usize,
+    /// Channel-first `[3, image_size, image_size]` f32 pixels.
+    pub(crate) pixels: Vec<f32>,
+}
+
 /// Whether a modality declares the vision capability.
 #[allow(dead_code)]
 pub(crate) fn declares_vision(modality: &Modality) -> bool {
@@ -326,15 +359,19 @@ pub(crate) fn declares_vision(modality: &Modality) -> bool {
 mod modality_invariants {
     use super::*;
 
-    /// Text-only is the DEFAULT posture: every built-in registration must
-    /// declare it — an image-text declaration arrives only with the LLaVA
-    /// registration under the `image` feature (Part E policy amendment).
+    /// Text-only is the DEFAULT posture for the built-in text families; the
+    /// ONLY declared image-text registration is LLaVA (the `image`
+    /// feature's first model). The exception list is itself the assertion:
+    /// an accidental modality change on any family trips this test.
     #[test]
-    fn builtin_registrations_are_text_only() {
+    fn builtin_registrations_declare_the_expected_modality() {
+        const IMAGE_TEXT: &[&str] = &["LlavaOnevisionForConditionalGeneration"];
         for registration in crate::chat::REGISTRY {
-            assert!(
-                matches!(registration.modality, Modality::TextOnly),
-                "{} declared a non-text modality",
+            let declared = matches!(registration.modality, Modality::ImageText(_));
+            let expected = IMAGE_TEXT.contains(&registration.architectures[0]);
+            assert_eq!(
+                declared, expected,
+                "{} modality deviates from the declaration table",
                 registration.architectures[0]
             );
         }

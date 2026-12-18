@@ -2684,6 +2684,13 @@ impl OpsToolbox {
     /// Test constructor: pins the KV cache to f32 so reference-math and
     /// parity fixtures stay exact regardless of the process default. The
     /// production path (`open`) follows `kv_q8_enabled`.
+    /// Read handle to the mapped store — the image tower's loader reads
+    /// its weights as ordinary units through this.
+    #[cfg(feature = "image")]
+    pub(crate) fn store(&self) -> &Arc<MmapWeightStore> {
+        &self.store
+    }
+
     pub(crate) fn with_store(cfg: DecoderConfig, store: Arc<MmapWeightStore>) -> Self {
         Self::with_store_kv_q8(cfg, store, false)
     }

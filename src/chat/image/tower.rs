@@ -101,6 +101,7 @@ mod parity {
 
 /// One encoder layer's weights, dequantized to f32 at load (the checkpoint
 /// is fp16; f16→f32 is exact, so the math matches a torch fp32 reference).
+#[derive(Clone)]
 struct LayerWeights {
     ln1_weight: Vec<f32>,
     ln1_bias: Vec<f32>,
@@ -122,6 +123,7 @@ struct LayerWeights {
 
 /// The loaded tower: patch embedding (bf16 raw `[1152, 588]`), learned
 /// position embeddings, 26 layers, post LayerNorm, and the projector.
+#[derive(Clone)]
 pub(crate) struct SiglipTower {
     patch_weight: Vec<f32>,
     patch_bias: Vec<f32>,
@@ -150,6 +152,10 @@ fn dequant(dtype: &str, data: &[u8]) -> Vec<f32> {
         "bf16" => data
             .chunks_exact(2)
             .map(|pair| bf16::from_le_bytes([pair[0], pair[1]]).to_f32())
+            .collect(),
+        "f32" => data
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
             .collect(),
         other => panic!("unexpected tower weight dtype {other}"),
     }
