@@ -340,11 +340,17 @@ mod full_model_parity {
         );
     }
 }
-    /// The end-to-end functional gate: the prepared llava model through the
-    /// ENGINE entry (preprocess → expand → splice → generate) produces a
-    /// finite, non-empty greedy description of a synthetic image. The
-    /// LOGITS-level parity is the phase-4 test above; this one proves the
-    /// product pipeline.
+
+/// The end-to-end functional gate (feature-gated: it drives the image crate
+/// and the engine entry, which only exist under the feature). The prepared
+/// llava model through the ENGINE entry — preprocess → expand → splice →
+/// generate — produces a finite, non-empty greedy description of a synthetic
+/// image. The logits-level parity is the phase-4 test above; this one proves
+/// the product pipeline.
+#[cfg(all(test, feature = "image"))]
+mod image_chat_e2e {
+    use super::*;
+
     #[test]
     fn image_chat_end_to_end() {
         if std::env::var("CHEETAH_TEST_LLAVA").is_err() {
@@ -359,9 +365,6 @@ mod full_model_parity {
                 self.0.push_str(text);
                 Ok(())
             }
-            fn finish(&mut self) -> Result<(), String> {
-                Ok(())
-            }
             fn capture_text(&self) -> bool {
                 true
             }
@@ -369,13 +372,8 @@ mod full_model_parity {
 
         let dir = std::env::var("CHEETAH_LLAVA_MODEL")
             .unwrap_or_else(|_| "/home/benny/models/llava-ov-0.5b-prepared".into());
-        let engine = load_engine_with_progress(
-            std::path::Path::new(&dir),
-            None,
-            4096,
-            None,
-        )
-        .expect("load the prepared llava engine");
+        let engine = load_engine_with_progress(std::path::Path::new(&dir), None, 4096, None)
+            .expect("load the prepared llava engine");
 
         // A synthetic image through the real encoding path.
         let buffer = image::Rgb32FImage::from_pixel(64, 64, image::Rgb([0.9, 0.3, 0.1]));
@@ -412,4 +410,4 @@ mod full_model_parity {
         );
         println!("generated: {:?}", sink.0);
     }
-
+}
