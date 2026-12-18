@@ -1028,7 +1028,13 @@ mod forward_tests {
         let logits_first = decoder.forward(&tokens, 0).unwrap();
         assert!(logits_first.iter().all(|value| value.is_finite()));
         assert!(
-            !decoder.ctx.quant.buffers.is_empty(),
+            !decoder
+                .ctx
+                .quant
+                .buffers
+                .lock()
+                .expect("quantized-buffer table lock poisoned")
+                .is_empty(),
             "linear units must quantize at first use"
         );
         assert!(
@@ -1036,6 +1042,8 @@ mod forward_tests {
                 .ctx
                 .quant
                 .buffers
+                .lock()
+                .expect("quantized-buffer table lock poisoned")
                 .contains_key("model.embed_tokens.weight"),
             "the embedding stays in its stored precision"
         );
@@ -2295,6 +2303,73 @@ mod forward_tests {
             "gemv 256x({rows}x{cols}): {gemv_s:.4}s per batch = {:.1} GMACs/s effective",
             (rows * cols * n) as f64 / gemv_s / 1e9
         );
+
+        // Q8 对照：同一矩阵量化成注册缓冲布局（rows 项 f32 scale 头 +
+        // 行主 int8 码，补齐到 4 字节），与 bf16 gemm 同形状计时 ——
+        // L2 "Q8 prefill 病态" 的算子级验收基准（BENCHMARKS.md 发现 2）。
+        let quantize_q8 = |weight: &[u8], rows: usize, cols: usize| -> Vec<u8> {
+            let row_bytes = (cols + 3) / 4 * 4;
+            let mut buffer = Vec::with_capacity(rows * 4 + rows * row_bytes);
+            for row in 0..rows {
+                let values: Vec<f32> = weight[row * cols * 2..(row + 1) * cols * 2]
+                    .chunks_exact(2)
+                    .map(|pair| {
+                        f32::from_bits(
+                            (u16::from_le_bytes([pair[0], pair[1]]) as u32) << 16,
+                        )
+                    })
+                    .collect();
+                let absmax = values.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let scale = if absmax > 0.0 { absmax / 127.0 } else { 1.0 };
+                buffer.extend_from_slice(&scale.to_le_bytes());
+                for value in &values {
+                    let code = (value / scale).round().clamp(-127.0, 127.0) as i8;
+                    buffer.push(code as u8);
+                }
+                for _ in cols..row_bytes {
+                    buffer.push(0u8);
+                }
+            }
+            buffer
+        };
+        let q8_weight = quantize_q8(&weight, rows, cols);
+        for tokens in [24usize, n] {
+            let x_small: Vec<f32> = (0..tokens * cols)
+                .map(|index| ((index % 31) as f32 - 15.0) / 32.0)
+                .collect();
+            let mut y_bf16 = vec![0f32; tokens * rows];
+            let mut y_q8 = vec![0f32; tokens * rows];
+            let rounds_small = rounds.max(20);
+            let started = std::time::Instant::now();
+            for _ in 0..rounds_small {
+                ops::gemm(
+                    &weight,
+                    crate::chat::native::store::WeightDType::Bf16,
+                    rows,
+                    cols,
+                    &x_small,
+                    tokens,
+                    &mut y_bf16,
+                );
+            }
+            let bf16_s = started.elapsed().as_secs_f64() / rounds_small as f64;
+            let started = std::time::Instant::now();
+            for _ in 0..rounds_small {
+                ops::gemm_q8(&q8_weight, rows, cols, &x_small, tokens, &mut y_q8);
+            }
+            let q8_s = started.elapsed().as_secs_f64() / rounds_small as f64;
+            let max_diff = y_bf16
+                .iter()
+                .zip(&y_q8)
+                .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            println!(
+                "n={tokens}: gemm bf16 {bf16_s:.4}s vs gemm_q8 {q8_s:.4}s \
+                 (ratio {:.2}x, {:.1} vs {:.1} GMACs/s, max|Δ| {max_diff:.4})",
+                q8_s / bf16_s,
+                (rows * cols * tokens) as f64 / bf16_s / 1e9,
+                (rows * cols * tokens) as f64 / q8_s / 1e9,
+            );
+        }
 
         // 真实 GQA 形状的 attention：q 14×64，kv 2×64，缓存 1400 位置。
         // attention 只读 cfg 与 KV 缓存，不读权重 —— 直接手工填充缓存即可。

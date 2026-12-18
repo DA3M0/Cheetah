@@ -42,6 +42,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::OnceLock;
 
 // ---------------------------------------------------------------------------
@@ -2289,8 +2290,12 @@ pub(crate) struct QuantState {
     pub(crate) gemv: Option<fn(&[u8], usize, usize, &[f32], &mut [f32])>,
     /// Quantized linear units, keyed by unit id: first use quantizes the
     /// source unit through the registered operator and drops its source
-    /// pages; later steps compute from the quantized buffer.
-    pub(crate) buffers: HashMap<String, Arc<dyn PrecisionBuffer>>,
+    /// pages; later steps compute from the quantized buffer. The table is
+    /// shared behind an Arc so the engine's per-generation runtime clones
+    /// reuse one process-wide quantization instead of re-quantizing every
+    /// unit (and re-reading its dropped source pages from disk) once per
+    /// generation.
+    pub(crate) buffers: Arc<Mutex<HashMap<String, Arc<dyn PrecisionBuffer>>>>,
     /// The registered format's batched multi-token matmul (`None` for the
     /// formats that ride their own blocked kernels or have no batched path).
     pub(crate) gemm: Option<fn(&[u8], rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32])>,
@@ -2588,11 +2593,20 @@ impl Clone for OpsToolbox {
     /// and debug state start fresh — the engine clones the runtime per
     /// generation and clears the cache anyway.
     fn clone(&self) -> Self {
-        // Weights are shared through the Arc'd store; a clone starts from a
-        // fresh KV cache and fresh quantized buffers (the engine clears the
-        // cache before every generation anyway) — the same semantics the
-        // decoder clone always had.
-        Self::with_store(self.cfg.clone(), Arc::clone(&self.store))
+        // Weights are shared through the Arc'd store and the quantized-buffer
+        // table is shared behind its own Arc: a clone starts from a fresh KV
+        // cache (the engine clears it before every generation anyway) but
+        // reuses the process-wide quantization — a fresh table here would
+        // re-quantize every linear unit (and re-read its dropped source pages
+        // from disk) once per generation.
+        let mut clone = Self::with_store(self.cfg.clone(), Arc::clone(&self.store));
+        clone.quant = QuantState {
+            quantize: self.quant.quantize,
+            gemv: self.quant.gemv,
+            gemm: self.quant.gemm,
+            buffers: Arc::clone(&self.quant.buffers),
+        };
+        clone
     }
 }
 
@@ -2809,7 +2823,14 @@ impl OpsToolbox {
         // Fast path: this unit has already been quantized at least once. The
         // buffer owns its shape, so the caller's `rows`/`cols` are not used to
         // compute — they only describe the expected logical shape.
-        if let Some(buffer) = self.quant.buffers.get(unit) {
+        let cached = self
+            .quant
+            .buffers
+            .lock()
+            .expect("quantized-buffer table lock poisoned")
+            .get(unit)
+            .cloned();
+        if let Some(buffer) = cached {
             let gemv = self
                 .quant
                 .gemv
@@ -2818,30 +2839,44 @@ impl OpsToolbox {
             return Ok(());
         }
         if let (Some(quantize), Some(gemv)) = (self.quant.quantize, self.quant.gemv) {
-            // Lazy load-time quantization: dequantize the source unit to f32
+            // Lazy first-use quantization: dequantize the source unit to f32
             // values once, run the registered quantize operator, and release
             // the source pages — the unit computes from the quantized buffer
             // (roughly half the footprint) from then on. Norms, biases and
-            // the embedding never reach this path.
-            let (bytes, dtype, _) = self.store.slice(unit)?;
-            let count = rows
-                .checked_mul(cols)
-                .ok_or_else(|| format!("Linear unit '{unit}' size overflow."))?;
-            if bytes.len() != count * dtype.element_size() {
-                return Err(format!(
-                    "Linear unit '{unit}' does not match its {rows}x{cols} shape."
-                ));
-            }
-            let values = dequant_values(bytes, dtype, count);
-            let buffer = quantize(&values, rows, cols)?;
-            self.quant.buffers.insert(unit.to_owned(), buffer);
-            // The source bytes are never read again once quantized.
-            self.store.drop_pages(unit);
-            let buffer = self
+            // the embedding never reach this path. The table is shared
+            // process-wide, so the re-check under the lock also deduplicates
+            // concurrent generations racing on the same unit.
+            let cached = self
                 .quant
                 .buffers
+                .lock()
+                .expect("quantized-buffer table lock poisoned")
                 .get(unit)
-                .expect("quantized buffer was just inserted");
+                .cloned();
+            let buffer = match cached {
+                Some(buffer) => buffer,
+                None => {
+                    let (bytes, dtype, _) = self.store.slice(unit)?;
+                    let count = rows
+                        .checked_mul(cols)
+                        .ok_or_else(|| format!("Linear unit '{unit}' size overflow."))?;
+                    if bytes.len() != count * dtype.element_size() {
+                        return Err(format!(
+                            "Linear unit '{unit}' does not match its {rows}x{cols} shape."
+                        ));
+                    }
+                    let values = dequant_values(bytes, dtype, count);
+                    let buffer = quantize(&values, rows, cols)?;
+                    self.quant
+                        .buffers
+                        .lock()
+                        .expect("quantized-buffer table lock poisoned")
+                        .insert(unit.to_owned(), buffer.clone());
+                    // The source bytes are never read again once quantized.
+                    self.store.drop_pages(unit);
+                    buffer
+                }
+            };
             (gemv)(buffer.buffer(), buffer.rows(), buffer.cols(), x, y);
             return Ok(());
         }
@@ -2872,7 +2907,14 @@ impl OpsToolbox {
     ) -> Result<(), String> {
         let n = x.len() / cols;
         // Fast path: this unit has already been quantized at least once.
-        if let Some(buffer) = self.quant.buffers.get(unit) {
+        let cached = self
+            .quant
+            .buffers
+            .lock()
+            .expect("quantized-buffer table lock poisoned")
+            .get(unit)
+            .cloned();
+        if let Some(buffer) = cached {
             let bytes = buffer.buffer();
             // Prefill (n > 1) routes through the registered batched matmul
             // when the format wires one — the per-token gemv loop re-reads
@@ -2900,26 +2942,41 @@ impl OpsToolbox {
             return Ok(());
         }
         if let (Some(quantize), Some(gemv)) = (self.quant.quantize, self.quant.gemv) {
-            // Lazy load-time quantization — the same first-use conversion
-            // `linear` performs, then one matvec per input row.
-            let (bytes, dtype, _) = self.store.slice(unit)?;
-            let count = rows
-                .checked_mul(cols)
-                .ok_or_else(|| format!("Linear unit '{unit}' size overflow."))?;
-            if bytes.len() != count * dtype.element_size() {
-                return Err(format!(
-                    "Linear unit '{unit}' does not match its {rows}x{cols} shape."
-                ));
-            }
-            let values = dequant_values(bytes, dtype, count);
-            let buffer = quantize(&values, rows, cols)?;
-            self.quant.buffers.insert(unit.to_owned(), buffer);
-            self.store.drop_pages(unit);
-            let buffer = self
+            // Lazy first-use quantization — the same first-use conversion
+            // `linear` performs, then one matvec per input row. The shared
+            // table's re-check deduplicates concurrent generations racing on
+            // the same unit.
+            let cached = self
                 .quant
                 .buffers
+                .lock()
+                .expect("quantized-buffer table lock poisoned")
                 .get(unit)
-                .expect("quantized buffer was just inserted");
+                .cloned();
+            let buffer = match cached {
+                Some(buffer) => buffer,
+                None => {
+                    let (bytes, dtype, _) = self.store.slice(unit)?;
+                    let count = rows
+                        .checked_mul(cols)
+                        .ok_or_else(|| format!("Linear unit '{unit}' size overflow."))?;
+                    if bytes.len() != count * dtype.element_size() {
+                        return Err(format!(
+                            "Linear unit '{unit}' does not match its {rows}x{cols} shape."
+                        ));
+                    }
+                    let values = dequant_values(bytes, dtype, count);
+                    let buffer = quantize(&values, rows, cols)?;
+                    self.quant
+                        .buffers
+                        .lock()
+                        .expect("quantized-buffer table lock poisoned")
+                        .insert(unit.to_owned(), buffer.clone());
+                    // The source bytes are never read again once quantized.
+                    self.store.drop_pages(unit);
+                    buffer
+                }
+            };
             let bytes = buffer.buffer();
             for index in 0..n {
                 (gemv)(
@@ -3515,7 +3572,7 @@ impl QuantState {
             quantize: ops.and_then(|ops| ops.quantize),
             gemv: ops.map(|ops| ops.gemv),
             gemm: ops.and_then(|ops| ops.gemm),
-            buffers: HashMap::new(),
+            buffers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }

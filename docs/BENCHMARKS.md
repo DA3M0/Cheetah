@@ -1,12 +1,14 @@
 # Benchmarks — cheetah vs llama.cpp (2026 year-end baseline)
 
-Date: 2026-12-17 · Host: 4-core Haswell-era desktop (AVX2), 32 GB RAM ·
-cheetah `1.4.2` (release, `--features avx2,vulkan`) · llama.cpp `e43fe3ba5`
+Date: 2026-12-17 (original) · **re-run 2026-12-18 after the Q8 prefill fix** ·
+Host: 4-core Haswell-era desktop (AVX2), 32 GB RAM ·
+cheetah `1.5.0` (release, `--features avx2,vulkan`) · llama.cpp `e43fe3ba5`
 (release, CPU + Vulkan backends, 4 threads) · Models: Qwen2 0.5B / 1.5B,
 same weights both engines (cheetah: prepared runtime quantization; llama.cpp:
 HF→GGUF f16 + `llama-quantize` q8_0).
 
-Protocol: fixed 24-token prompt, greedy, 64 generated tokens; cheetah side
+Protocol: fixed 24-token prompt (the chat template wraps "Hello" into
+exactly 24 prompt tokens), greedy, 64 generated tokens; cheetah side
 median of 3 runs after one warmup discard (the "Generated/Prefill" line of
 the standard CLI); llama.cpp side `llama-bench -p 24 -n 64 -t 4 -ngl 0`.
 
@@ -14,10 +16,16 @@ the standard CLI); llama.cpp side `llama-bench -p 24 -n 64 -t 4 -ngl 0`.
 
 | Model | Precision | llama.cpp pp24 | llama.cpp tg64 | cheetah prefill | cheetah tg64 | tg ratio |
 |-------|-----------|----------------|----------------|-----------------|--------------|----------|
-| Qwen2 0.5B | f16 / BF16 | 82.1 t/s | 7.22 t/s | 1002 ms | **10.94 t/s** | **cheetah 1.5×** |
-| Qwen2 0.5B | q8_0 / Q8 | 55.7 t/s | **16.35 t/s** | 5702 ms ⚠ | 11.73 t/s | llama.cpp 1.4× |
-| Qwen2 1.5B | f16 / BF16 | 19.8 t/s | 3.02 t/s | 2938 ms | **3.91 t/s** | **cheetah 1.3×** |
-| Qwen2 1.5B | q8_0 / Q8 | 16.3 t/s | **5.17 t/s** | 23120 ms ⚠ | 5.48 t/s | ≈ par |
+| Qwen2 0.5B | f16 / BF16 | 82.1 t/s | 7.22 t/s | 717 ms | 11.42 t/s¹ | — ¹ |
+| Qwen2 0.5B | q8_0 / Q8 | 55.7 t/s | **16.35 t/s** | **369 ms** ✅ | 13.97 t/s | llama.cpp 1.17× |
+| Qwen2 1.5B | f16 / BF16 | 19.8 t/s | 3.02 t/s | 1836 ms | 3.33 t/s¹ | — ¹ |
+| Qwen2 1.5B | q8_0 / Q8 | 16.3 t/s | 5.17 t/s | **1051 ms** ✅ | **5.61 t/s** | **cheetah 1.09×** |
+
+¹ The greedy BF16 runs hit EOS after 9 tokens on this re-run (the original
+run generated the full 64), so the BF16 tg ratios are measured over too few
+tokens to compare — the Q8 rows generated the full 64. Q8 prefill now BEATS
+BF16 prefill at both sizes (1.9× at 0.5B, 1.75× at 1.5B), as the operator
+benchmarks predicted.
 
 ## Results — Vulkan (Intel HD 4600, Mesa ANV "incomplete")
 
@@ -30,20 +38,31 @@ the standard CLI); llama.cpp side `llama-bench -p 24 -n 64 -t 4 -ngl 0`.
 ## Findings
 
 1. **Decode (tg) is competitive on the CPU path**: cheetah wins BF16
-   (1.5×/1.3×) and ties Q8 at 1.5B; llama.cpp wins 0.5B Q8 (1.4×). The
-   native kernel work (AVX2, VNNI-ready) holds up against a decade-tuned
-   baseline.
-2. **⚠ Discovered bug — Q8 prefill pathology**: native Q8 prefill is
-   5.7× (0.5B) to 8× (1.5B) SLOWER than BF16 prefill (23 s vs 2.9 s at
-   1.5B). The batched int8 GEMM path does not scale with rows/chunks.
-   This contradicts the earlier -16% prefill measurement (taken at a
-   smaller chunk shape) and is the top item of the 1.5 performance
-   package.
-3. **⚠ Discovered bug — Q8 + Vulkan release segfault**: release build,
-   Q8 quantization, Vulkan device → core dump after the lm_head page-in
+   (1.5×/1.3× in the original run) and now WINS Q8 at 1.5B (1.09×) after
+   the prefill fix; llama.cpp keeps 0.5B Q8 (1.17×, narrowed from 1.4×).
+   The native kernel work (AVX2, VNNI-ready) holds up against a
+   decade-tuned baseline.
+2. **✅ RESOLVED — the Q8 prefill pathology (fixed 2026-12-18)**: the
+   original run measured Q8 prefill 5.7× (0.5B) to 8× (1.5B) SLOWER than
+   BF16 (23 s vs 2.9 s at 1.5B) and blamed "the batched int8 GEMM does not
+   scale with rows". That attribution was WRONG: the operator-level bench
+   (`bench_prefill_hotspots`, decoder.rs) shows `gemm_q8` is FASTER than
+   the BF16 GEMM at both n=24 (0.55×) and n=256 (0.84×). The real root
+   cause sat one level up: the engine clones the runtime per generation
+   (to release the model mutex), and the toolbox clone started with a
+   FRESH quantized-buffer table — so every generation re-quantized all
+   ~196 linear units (dequant read the just-dropped bf16 source pages back
+   from disk, ~13 s, then ~9 s of quantize) inside the prefill clock.
+   Decode never paid it (the buffers were warm within one clone). The fix:
+   the quantized-buffer table is shared behind `Arc<Mutex<…>>`, so
+   quantization happens once per process and every clone reuses it.
+   1.5B Q8 prefill: 23120 ms → **1051 ms** (22×); the fixed table above is
+   the acceptance evidence.
+3. **⚠ Open bug — Q8 + Vulkan release segfault**: release build, Q8
+   quantization, Vulkan device → core dump after the lm_head page-in
    (debug builds pass the same path). Optimization-sensitive — suspect
    undefined behavior in the Vulkan Q8 prefill/resident path. Blocker for
-   Q8-on-Vulkan until root-caused.
+   Q8-on-Vulkan until root-caused. (Unrelated to the CPU-path fix above.)
 4. **llama.cpp Vulkan is impossible on this iGPU** (no 16-bit storage —
    every GGUF loads through 16-bit intermediates), so the Vulkan column
    is cheetah-only by hardware limitation, not by choice.
@@ -54,11 +73,12 @@ the standard CLI); llama.cpp side `llama-bench -p 24 -n 64 -t 4 -ngl 0`.
 
 ## Decision (the L0 rule)
 
-Decode parity with llama.cpp on the CPU path is confirmed. The Q8 prefill
-pathology and the Q8+Vulkan segfault are promoted to the front of the 1.5
-performance package (Part L4) ahead of fusion. Re-run this matrix after
-each fix — the RATIO per configuration is the transferable signal to
-modern hardware; the absolute numbers on this 2013 host are not.
+Decode parity with llama.cpp on the CPU path is confirmed, and after the
+shared-quant-cache fix Q8 is the BEST native configuration end to end
+(fastest prefill AND decode) — the 8 GB-class laptop story stands on Q8.
+The remaining promoted item is the Q8+Vulkan release segfault. Re-run this
+matrix after each fix — the RATIO per configuration is the transferable
+signal to modern hardware; the absolute numbers on this 2013 host are not.
 
 ## Reproduction
 
@@ -68,4 +88,6 @@ modern hardware; the absolute numbers on this 2013 host are not.
 - cheetah: `cheetah ppl` for the quality column;
   `echo "<prompt>" | cheetah <prepared-model> --max-tokens 64
   --temperature 0` (env: `CHEETAH_DEVICE=cpu|vulkan`,
-  `CHEETAH_VK_DEVICE=Intel`, `CHEETAH_QUANT_Q8=0|1`), median of 3.
+  `CHEETAH_QUANT_Q8=1` selects runtime int8);
+  operator-level: `cargo test --release bench_prefill_hotspots --
+  --ignored --nocapture` (BF16 GEMM vs `gemm_q8` at n=24/256).

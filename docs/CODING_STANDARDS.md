@@ -588,7 +588,7 @@ Each file has the same skeleton; only the family-specific pieces differ.
 | `softmax(scores)` | Numerically stable in-place softmax (max-subtracted) over a masked score vector. |
 | `reduce_sum/mean/max/argmax(x, rows, width, axis, out)` (v1.3.1) | Reductions over one axis of a row-major `[rows, width]` buffer (axis 0 = per-row, axis 1 = per-column pooling). NaN propagates; argmax replicates `sample_token`'s `max_by(total_cmp)` greedy scan exactly (later index on ties, NaN ranks highest) and writes the index as f32. Validated against the PyTorch reference — see docs/REDUCTIONS_VALIDATION.md. |
 | `Scratch::new(cfg)` | Preallocates every activation buffer at its maximum capacity for this config. |
-| `OpsToolbox::clone()` | Clone semantics: weights shared through the Arc'd store, but a fresh KV cache, quantized-buffer table, expert-residency map and debug state (the engine clones per generation). |
+| `OpsToolbox::clone()` | Clone semantics: weights AND the quantized-buffer table shared through Arcs (quantization is process-wide — a fresh table per clone would re-quantize every unit and re-read its dropped source pages once per generation); fresh KV cache, expert-residency map and debug state (the engine clones per generation). |
 | `OpsToolbox::with_store(cfg, store)` | Test/fixture constructor around an already-resolved config + store. |
 | `OpsToolbox::open(dir, raw_config, plan, family)` | Load-path constructor: opens the mmap store, resolves the config through the fallback chain, installs the Ant residency plan. |
 | `OpsToolbox::validate_tokens(tokens)` | Rejects an empty token batch and ids beyond the vocabulary. |
@@ -601,7 +601,7 @@ Each file has the same skeleton; only the family-specific pieces differ.
 | `OpsToolbox::embedding_row_into_unit(unit, token, out)` | The unit-parameterized embedding gather for VL-wrapped checkpoints (the language backbone nests under `model.language_model.`). |
 | `OpsToolbox::unit_values(unit)` | Dequantizes one small parameter unit to f32 (gated-delta `A_log`/`dt_bias`-shaped tensors); reserved for hybrid-family forwards. |
 | `OpsToolbox::add_bias(values, unit)` | Adds `{unit}.bias` values; no-op when absent (families without biases). |
-| `OpsToolbox::linear(unit, rows, cols, x, y)` | The linear dispatch: quantized buffer (fast path) → lazy load-time quantization (dequant once, quantize, drop source pages) → stored-precision gemv via the precision registry. |
+| `OpsToolbox::linear(unit, rows, cols, x, y)` | The linear dispatch: quantized buffer (fast path) → lazy first-use quantization (dequant once, quantize, drop source pages, re-check under the table lock to deduplicate concurrent generations) → stored-precision gemv via the precision registry. |
 | `OpsToolbox::cache_append(layer, k, v)` | Appends one position's K/V rows to a layer's cache. |
 | `OpsToolbox::attention(layer, position, q, out)` | GQA attention over the cached keys: per-head scores with `1/sqrt(head_dim)` scale, the sliding window resolved PER LAYER (global pattern, `sliding_window_pattern` every-Nth-full, or explicit `layer_types`), softmax-weighted value mix; captures head-0 scores when the debug hook is armed. |
 | `OpsToolbox::update_expert_residency(layer, picked)` | RC2-B: evicts experts the router moved away from, pages in newly selected ones; keyed `(layer, expert)`, persists across positions. |
@@ -612,7 +612,7 @@ Each file has the same skeleton; only the family-specific pieces differ.
 | `OpsToolbox::page_in_unit(unit_id)` / `evict_unit(unit_id)` | Ant page control on single units; bool = the manifest knows the unit. |
 | `OpsToolbox::drop_disk_units_of_layer(layer_id)` | Drops every disk-tier unit of one layer after its step, keeping the transient footprint near one layer. |
 | `OpsToolbox::arm_debug_capture()` / `take_debug_capture()` (cfg(test)) | Test hooks around the layer-0 attention capture. |
-| `QuantState::selected()` | Reads the precision registry for the selected quantization format's native operators; inert when none is selected. |
+| `QuantState::selected()` | Reads the precision registry for the selected quantization format's native operators; inert when none is selected. `buffers` is the process-wide `Arc<Mutex<HashMap>>` of quantized units — first use quantizes, every later generation (including runtime clones) reuses it. |
 | 14 tests *(test)* | Cover bf16 widening, gemv (f32+bf16), q8/q4 rowwise-scale references, quantize-operator cross-consumption, RMSNorm, rope (magnitude + rotate-half reference), the `rope_heads` partial span, silu, softmax shift invariance, and the AVX2-vs-dequant dot isolation at 8 and 896 lanes. |
 
 ### 10.16 `src/chat/native/store.rs` — mmap weight store (16 runtime)

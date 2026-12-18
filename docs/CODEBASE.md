@@ -124,10 +124,11 @@ kv_head)`, and snapshots keep that quantized form, so both live cache and
 prefix cache shrink roughly 4× while attention expands codes on the fly.
 Backends without KV snapshot support (Vulkan, currently) simply never
 reuse; mixtral's sparse feed-forward buckets its chunk rows per picked expert
-(batched per-expert GEMMs, bit-exact vs the per-position path). Known limitation:
-with `CHEETAH_QUANT_Q8`/`Q4`, quantized buffers start fresh per generation
-(the runtime clone resets them), so quantize-at-first-use repeats inside every
-request's TTFT — full-resident bf16 does not have this cost.
+(batched per-expert GEMMs, bit-exact vs the per-position path). With
+`CHEETAH_QUANT_Q8`/`Q4`, quantized buffers are shared process-wide behind an
+Arc: quantize-at-first-use happens once (the per-generation runtime clone
+reuses the table), so later requests' TTFT carries no quantization cost —
+the one-time cost lands in the first generation that touches each unit.
 
 Measured TTFT on the reference laptop (i5-4200M, 2C/4T, native bf16,
 qwen-0.5b-prepared, ~1.4k-token prompt, `max_tokens=8`, streaming, first
