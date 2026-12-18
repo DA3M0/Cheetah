@@ -8,6 +8,8 @@ pub(crate) mod precision;
 pub(crate) mod registry;
 pub(crate) mod templates;
 pub(crate) mod toolcalls;
+#[cfg(feature = "image")]
+pub(crate) mod image;
 #[cfg(feature = "vulkan")]
 pub(crate) mod vulkan;
 
