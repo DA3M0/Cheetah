@@ -16,19 +16,46 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const DEFAULT_ENDPOINT: &str = "https://huggingface.co";
 
+/// The named endpoint presets (issue #12): the CLI `--endpoint <name>`
+/// resolves through this table; anything with a scheme passes as-is.
+pub(crate) const ENDPOINT_PRESETS: &[(&str, &str)] = &[
+    ("hf", DEFAULT_ENDPOINT),
+    ("hf-mirror", "https://hf-mirror.com"),
+];
+
+/// The endpoint resolution order: the CLI flag > the `HF_ENDPOINT` env >
+/// the default. A flag value with a scheme is a URL; a bare name is a
+/// preset lookup (an unknown name is a hard error listing the presets).
+fn endpoint(override_value: Option<&str>) -> Result<String, String> {
+    if let Some(value) = override_value {
+        let value = value.trim();
+        if value.contains("://") {
+            return Ok(value.to_string());
+        }
+        return ENDPOINT_PRESETS
+            .iter()
+            .find(|(name, _)| *name == value)
+            .map(|(_, url)| url.to_string())
+            .ok_or_else(|| {
+                let known: Vec<&str> = ENDPOINT_PRESETS.iter().map(|(name, _)| *name).collect();
+                format!(
+                    "Unknown endpoint '{value}' (known: {}; or an https URL).",
+                    known.join(", ")
+                )
+            });
+    }
+    Ok(std::env::var("HF_ENDPOINT")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_ENDPOINT.to_string()))
+}
+
 /// The file set a prepared model needs: weights, config, tokenizer.
 fn wanted(name: &str) -> bool {
     name.ends_with(".safetensors")
         || name.ends_with(".json")
         || name.ends_with(".txt")
         || name.ends_with(".model")
-}
-
-fn endpoint() -> String {
-    std::env::var("HF_ENDPOINT")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_ENDPOINT.to_string())
 }
 
 fn token() -> Option<String> {
@@ -58,8 +85,11 @@ fn get(url: &str, range_from: Option<u64>) -> Result<ureq::Response, String> {
 
 /// Lists the repo's wanted files: `(filename, byte size, sha256-or-None)`
 /// from the models API (`siblings`; the LFS entries carry the sha256 oid).
-pub(crate) fn list_repo_files(repo: &str) -> Result<Vec<(String, u64, Option<String>)>, String> {
-    let url = format!("{}/api/models/{}", endpoint(), repo);
+pub(crate) fn list_repo_files(
+    repo: &str,
+    endpoint_override: Option<&str>,
+) -> Result<Vec<(String, u64, Option<String>)>, String> {
+    let url = format!("{}/api/models/{}", endpoint(endpoint_override)?, repo);
     let response = get(&url, None)?;
     let mut body = String::new();
     response
@@ -105,8 +135,14 @@ fn download_file(
     size: u64,
     sha256: Option<&str>,
     dest: &Path,
+    endpoint_override: Option<&str>,
 ) -> Result<u64, String> {
-    let url = format!("{}/{}/resolve/main/{}", endpoint(), repo, name);
+    let url = format!(
+        "{}/{}/resolve/main/{}",
+        endpoint(endpoint_override)?,
+        repo,
+        name
+    );
     let partial = dest.with_extension("part");
     let mut offset = 0u64;
     if partial.exists() {
@@ -175,14 +211,17 @@ fn download_file(
 /// (`<data>/cheetah/hub/<repo>`) and returns the directory — the input the
 /// existing local init flow consumes unchanged. Range-resume reuses any
 /// `.part` leftovers, so an interrupted run continues.
-pub(crate) fn download_repo(repo: &str) -> Result<PathBuf, String> {
+pub(crate) fn download_repo(
+    repo: &str,
+    endpoint_override: Option<&str>,
+) -> Result<PathBuf, String> {
     let repo = repo.trim_matches('/');
     if !repo.contains('/') || repo.split('/').any(|part| part.is_empty()) {
         return Err(format!(
             "'{repo}' is not a Hugging Face repo id (expected org/name)."
         ));
     }
-    let files = list_repo_files(repo)?;
+    let files = list_repo_files(repo, endpoint_override)?;
     let cache = default_data_directory()?.join("cheetah").join("hub").join(repo);
     std::fs::create_dir_all(&cache)
         .map_err(|error| format!("Failed to create the cache directory: {error}"))?;
@@ -205,7 +244,14 @@ pub(crate) fn download_repo(repo: &str) -> Result<PathBuf, String> {
             continue; // Already downloaded (a previous run).
         }
         let started = std::time::Instant::now();
-        let bytes = download_file(repo, name, *size, sha256.as_deref(), &dest)?;
+        let bytes = download_file(
+            repo,
+            name,
+            *size,
+            sha256.as_deref(),
+            &dest,
+            endpoint_override,
+        )?;
         println!(
             "{}",
             crate::color::stdout(
@@ -326,7 +372,7 @@ mod tests {
             std::env::set_var("XDG_DATA_HOME", &data_dir);
         }
 
-        let cache = download_repo(repo).expect("download the repo");
+        let cache = download_repo(repo, None).expect("download the repo");
         assert!(cache.join("config.json").exists());
         assert_eq!(
             std::fs::read(cache.join("weights.safetensors")).unwrap(),
@@ -362,7 +408,7 @@ mod tests {
         std::fs::create_dir_all(partial.parent().unwrap()).unwrap();
         std::fs::write(&partial, &payload[..6]).unwrap(); // 6 bytes in.
 
-        let cache = download_repo(repo).expect("resumed download");
+        let cache = download_repo(repo, None).expect("resumed download");
         let final_bytes = std::fs::read(cache.join("weights.safetensors")).unwrap();
         assert_eq!(final_bytes, payload);
         let _ = std::fs::remove_dir_all(&data_dir);
@@ -402,11 +448,39 @@ mod tests {
             std::env::set_var("HF_ENDPOINT", &addr);
             std::env::set_var("XDG_DATA_HOME", &data_dir);
         }
-        let error = download_repo(repo).unwrap_err();
+        let error = download_repo(repo, None).unwrap_err();
         assert!(
             error.contains("sha256") || error.contains("incomplete"),
             "the sha256 gate must fire: {error}"
         );
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// The endpoint resolution order (issue #12): the CLI flag overrides the
+    /// env, the env overrides the default; the presets resolve; a URL
+    /// passes as-is; an unknown name is a hard error listing the presets.
+    #[test]
+    fn endpoint_resolution_order() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        // The default (no flag, no env).
+        unsafe { std::env::remove_var("HF_ENDPOINT") };
+        assert_eq!(endpoint(None).unwrap(), DEFAULT_ENDPOINT);
+        // The env (no flag).
+        unsafe { std::env::set_var("HF_ENDPOINT", "https://env.example") };
+        assert_eq!(endpoint(None).unwrap(), "https://env.example");
+        // The flag overrides the env.
+        assert_eq!(
+            endpoint(Some("hf-mirror")).unwrap(),
+            "https://hf-mirror.com"
+        );
+        // A URL passes as-is.
+        assert_eq!(
+            endpoint(Some("https://mirror.lan")).unwrap(),
+            "https://mirror.lan"
+        );
+        // An unknown name is a hard error listing the presets.
+        let error = endpoint(Some("nope")).unwrap_err();
+        assert!(error.contains("hf-mirror") && error.contains("nope"));
+        unsafe { std::env::remove_var("HF_ENDPOINT") };
     }
 }

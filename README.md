@@ -82,7 +82,18 @@ cheetah init /tmp/qwen-0.5b /tmp/qwen-0.5b-prepared
 cheetah /tmp/qwen-0.5b-prepared
 ```
 
-(No `huggingface-cli`? Download the files directly from the model page.)
+(No `huggingface-cli`? With the `hub` feature, `cheetah init` downloads
+straight from the Hugging Face Hub — no external tooling:
+
+```sh
+cargo build --release --features hub
+cheetah init --endpoint hf Qwen/Qwen2.5-0.5B-Instruct /tmp/qwen-0.5b-prepared
+```
+
+`--endpoint` picks where to download from: `hf` (the default Hub),
+`hf-mirror` (the mirror for networks that cannot reach huggingface.co
+directly), or any URL. Range-resume + sha256 verification included; the
+env forms (`HF_ENDPOINT`, `HF_TOKEN`) still work and lose to the flag.)
 
 The Vulkan backend can also read raw Hugging Face directories directly (set `CHEETAH_DEVICE=vulkan`), but the native backend — which is the default and the fastest CPU path — requires the prepared layout with `.cheetah/weights/` shards and `cheetah_manifest.json`.
 

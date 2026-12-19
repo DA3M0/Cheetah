@@ -122,12 +122,49 @@ fn run(args: Vec<String>) -> Result<(), RunError> {
 ///    atomic unit to one of the three tiers (VRAM → RAM → disk) and
 ///    immediately `page_in`-ing it into the target tier.
 fn run_init_command(args: &[String]) -> Result<(), RunError> {
-    // init takes exactly two positional arguments (source and destination
-    // directories); Ant is configured automatically (see below).
-    let positional: Vec<&String> = args.iter().filter(|a| !a.is_empty()).collect();
-    if positional.len() != 2 || args.iter().any(|a| a.starts_with('-')) {
+    // init takes two positional arguments (source and destination) plus the
+    // optional --endpoint selection; Ant is configured automatically (see
+    // below).
+    // The optional endpoint/mirror selection (issue #12): a preset name
+    // (hf, hf-mirror) or an URL. The CLI flag overrides the HF_ENDPOINT env.
+    #[cfg_attr(not(feature = "hub"), allow(unused_mut, unused_variables))]
+    let mut endpoint_override: Option<String> = None;
+    let mut positional: Vec<&String> = Vec::new();
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--endpoint" {
+            #[cfg(feature = "hub")]
+            match args.get(index + 1) {
+                Some(value) if !value.starts_with('-') => {
+                    endpoint_override = Some(value.to_string());
+                    index += 2;
+                }
+                _ => {
+                    return Err(RunError::usage(
+                        "--endpoint requires a value (hf, hf-mirror, or an https URL).",
+                    ));
+                }
+            }
+            #[cfg(not(feature = "hub"))]
+            {
+                let _ = index;
+                return Err(RunError::usage(
+                    "--endpoint requires the hub feature (rebuild with --features hub).",
+                ));
+            }
+        } else if arg.starts_with('-') {
+            return Err(RunError::usage(
+                "Usage: cheetah init [--endpoint <hf|hf-mirror|url>] <source> <destination>",
+            ));
+        } else {
+            positional.push(&args[index]);
+            index += 1;
+        }
+    }
+    if positional.len() != 2 {
         return Err(RunError::usage(
-            "Usage: cheetah init <source-dir> <destination-dir>",
+            "Usage: cheetah init [--endpoint <hf|hf-mirror|url>] <source> <destination>",
         ));
     }
     #[allow(unused_mut)]
@@ -138,7 +175,8 @@ fn run_init_command(args: &[String]) -> Result<(), RunError> {
         if candidate.contains('/') {
             // Not a local directory but shaped like a Hugging Face repo id —
             // download into the cache, then run the local flow on it.
-            let cache = runtime(crate::hub::download_repo(&candidate))?;
+            let cache =
+                runtime(crate::hub::download_repo(&candidate, endpoint_override.as_deref()))?;
             source = cache;
         }
     }
