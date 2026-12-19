@@ -22,6 +22,7 @@ jobs:
     env:
       CHEETAH_TEST_LLAVA: "1"
       CHEETAH_LLAVA_MODEL: /home/runner/models/llava-ov-0.5b-prepared
+      CHEETAH_LLAVA_RAW_MODEL: /home/runner/models/llava-ov-0.5b/model.safetensors
       CHEETAH_LLAVA_FIXTURE: /tmp/llava_full
       CHEETAH_IMAGE_FIXTURE: /tmp/llava_tower_fixture.bin
     steps:

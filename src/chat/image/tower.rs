@@ -59,8 +59,9 @@ mod parity {
         assert_eq!(pixels.len(), 3 * 384 * 384);
 
         // Load the checkpoint through the same bytes the engine will see.
-        let file = std::fs::read("/home/benny/models/llava-ov-0.5b/model.safetensors")
-            .expect("read model.safetensors");
+        let model_path = std::env::var("CHEETAH_LLAVA_RAW_MODEL")
+            .unwrap_or_else(|_| "/home/benny/models/llava-ov-0.5b/model.safetensors".into());
+        let file = std::fs::read(&model_path).expect("read model.safetensors");
         let st = safetensors::SafeTensors::deserialize(&file).expect("deserialize");
         let lookup = |name: &str| -> Option<(&'static str, Vec<u8>)> {
             st.tensor(name).ok().map(|view| {
