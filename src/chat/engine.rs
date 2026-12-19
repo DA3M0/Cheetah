@@ -599,6 +599,10 @@ pub struct Engine {
     /// Backend model and its selected device, guarded because decoding
     /// mutates the KV cache.
     model: Mutex<LoadedModel>,
+    /// The decoded token-text table for the grammar masking (L5): built
+    /// lazily on the first JSON-constrained request, cached for the
+    /// process lifetime. `None` until needed.
+    token_texts: std::sync::Mutex<Option<std::sync::Arc<Vec<String>>>>,
     /// Hugging Face tokenizer used for both prompt encoding and output
     /// decoding.
     tokenizer: Tokenizer,
@@ -1143,6 +1147,7 @@ impl Engine {
             .unwrap_or(usize::MAX);
         Ok(Self {
             model: Mutex::new(LoadedModel { model, device }),
+            token_texts: std::sync::Mutex::new(None),
             tokenizer,
             model_id: path
                 .file_name()
@@ -1802,6 +1807,34 @@ impl Engine {
         self.generate_inner(prompt, options, extra_stop, sink, resident_overrides, None)
     }
 
+    /// The decoded token-text table for the grammar masking, built once
+    /// per process (the decode of every vocab id — the one-time cost the
+    /// constrained decoding pays on its first request).
+    fn decoded_token_texts(&self) -> Result<std::sync::Arc<Vec<String>>, String> {
+        let mut cached = self
+            .token_texts
+            .lock()
+            .map_err(|_| "The token-text table mutex was poisoned.".to_string())?;
+        if let Some(table) = cached.as_ref() {
+            return Ok(std::sync::Arc::clone(table));
+        }
+        let size = self.tokenizer.get_vocab_size(true);
+        let mut table = Vec::with_capacity(size);
+        for id in 0..size {
+            // The special tokens decode to their marker text, so the grammar
+            // rejects them mid-document and the Done state admits them as
+            // the stop.
+            table.push(
+                self.tokenizer
+                    .decode(&[id as u32], true)
+                    .unwrap_or_default(),
+            );
+        }
+        let arc = std::sync::Arc::new(table);
+        *cached = Some(std::sync::Arc::clone(&arc));
+        Ok(arc)
+    }
+
     /// The embedding entry (the /v1/embeddings surface): the model's
     /// forward returns the sentence vector for the embedding-model
     /// registrations (the mean-pooled final hidden states). A chat-model
@@ -1980,6 +2013,19 @@ impl Engine {
                 .forward(&prompt[reused_positions..], reused_positions)
                 .map_err(|error| format!("Model inference failed: {error}"))?
         };
+        // JSON-constrained decoding (L5): the grammar mask over the token
+        // texts, advanced by every accepted token. The state is local to
+        // this generation; the table is cached on the engine.
+        let mut grammar = if options.response_format_json {
+            Some(crate::chat::grammar::JsonGrammar::new())
+        } else {
+            None
+        };
+        let token_texts = if grammar.is_some() {
+            Some(self.decoded_token_texts()?)
+        } else {
+            None
+        };
         let prefill_duration = started.elapsed();
         // Cache the post-prefill KV state (before the decode loop appends
         // generated tokens) so future prompts sharing this history skip its
@@ -2012,7 +2058,16 @@ impl Engine {
                 finish_reason = FinishReason::Stop;
                 break;
             }
+            if let (Some(grammar), Some(table)) = (grammar.as_mut(), token_texts.as_deref()) {
+                grammar.mask_logits(&mut logits_values, table, &self.eos_token_ids);
+            }
             let token = sample_token(&logits_values, &history, options, &mut rng)?;
+            if let (Some(grammar), Some(table)) = (grammar.as_mut(), token_texts.as_deref()) {
+                let text = table.get(token as usize).map(String::as_str).unwrap_or("");
+                if !grammar.feed(text) {
+                    return Err("The JSON constraint was violated by the sampled token.".to_string());
+                }
+            }
             if self.eos_token_ids.contains(&token) {
                 finish_reason = FinishReason::Stop;
                 break;

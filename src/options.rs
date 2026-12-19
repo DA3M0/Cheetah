@@ -61,6 +61,11 @@ pub struct ChatOptions {
     pub seed: Option<u64>,
     /// System prompt, injected on the first turn only.
     pub system: Option<String>,
+    /// JSON-constrained decoding (L5): the output must be a valid JSON
+    /// document — tokens that would break the grammar are masked before
+    /// sampling. Driven by the serve response_format's json_object.
+    #[serde(default)]
+    pub response_format_json: bool,
 }
 
 impl Default for ChatOptions {
@@ -86,4 +91,5 @@ pub const DEFAULT_CHAT_OPTIONS: ChatOptions = ChatOptions {
     repeat_penalty: DEFAULT_REPEAT_PENALTY,
     seed: None,
     system: None,
+    response_format_json: false,
 };

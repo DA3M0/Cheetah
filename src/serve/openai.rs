@@ -51,6 +51,14 @@ pub(crate) struct ImageUrl {
     url: String,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct ResponseFormat {
+    /// `json_object` enables the constrained decoding (L5); `text` is the
+    /// default; `json_schema` rides a later version.
+    #[serde(rename = "type")]
+    pub(crate) kind: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct EmbeddingsRequest {
     /// The text(s) to embed — a string or a list of strings (OpenAI shape).
@@ -92,6 +100,8 @@ pub(crate) struct ChatCompletionRequest {
     pub(crate) tool_choice: Option<ToolChoice>,
     #[serde(default)]
     pub(crate) resident_units: Option<Vec<String>>,
+    #[serde(default)]
+    pub(crate) response_format: Option<ResponseFormat>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -516,6 +526,7 @@ pub(crate) fn resolve_chat_options(
         max_tokens,
         request.seed,
     )?;
+    options.response_format_json = response_format_json(request)?;
     if request.n.is_some_and(|n| n > 1) {
         return Err(ApiError::bad_request("Cheetah supports only n=1."));
     }
@@ -552,6 +563,25 @@ pub(crate) fn stop_strings(stop: &Option<StopValue>) -> Vec<String> {
 }
 
 /// 请求中携带了与已加载模型不一致的名称时返回 404。
+/// The response_format → the constrained-decoding flag: `json_object`
+/// enables the L5 grammar mask; `text` is the default; `json_schema` rides
+/// a later version.
+pub(crate) fn response_format_json(
+    request: &ChatCompletionRequest,
+) -> Result<bool, ApiError> {
+    match request
+        .response_format
+        .as_ref()
+        .map(|format| format.kind.as_str())
+    {
+        None | Some("text") => Ok(false),
+        Some("json_object") => Ok(true),
+        Some(other) => Err(ApiError::bad_request(format!(
+            "response_format type '{other}' is not supported (json_object is; json_schema rides a later version)."
+        ))),
+    }
+}
+
 pub(crate) fn ensure_model_matches(requested: &str, loaded: &str) -> Result<(), ApiError> {
     if !requested.is_empty() && requested != loaded {
         return Err(ApiError {
