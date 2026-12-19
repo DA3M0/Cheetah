@@ -17,8 +17,6 @@ pub(crate) mod vulkan;
 // `<family>_registration` modules below (children of this module) reach them
 // through `super::` — and so the registry's pub(crate) lookups can carry
 // these types at the same visibility.
-#[cfg(feature = "image")]
-use registry::ImagePlacement;
 use registry::{
     AntTierControl, BackendLoader, ChatTemplate, KvSnapshot, Modality, ModelFamily, ModelForward,
     ModelRegistration,

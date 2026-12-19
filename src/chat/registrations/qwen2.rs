@@ -282,7 +282,7 @@ impl Qwen2Native {
     /// Same KV/lm-head contract as [`Self::forward_with_chunk`]; positions
     /// stay sequential (image tokens take their stream positions).
     #[cfg(any(feature = "image", test))]
-    pub(crate) fn forward_embedded(
+    pub(crate) fn forward_embedded_impl(
         &mut self,
         embeddings: &[f32],
         offset: usize,
@@ -709,6 +709,30 @@ impl ModelForward for Qwen2Native {
 /// native backend owns mmap-backed weights, so its tiers act on real pages.
     fn as_ant_tier_control(&mut self) -> Option<&mut dyn AntTierControl> {
         Some(self)
+    }
+}
+
+#[cfg(feature = "image")]
+impl crate::chat::image::runtime::EmbeddingSpliceBackbone for Qwen2Native {
+    fn hidden_size(&self) -> usize {
+        self.cfg.hidden_size
+    }
+
+    fn forward_embedded(
+        &mut self,
+        embeddings: &[f32],
+        offset: usize,
+        chunk_rows: usize,
+    ) -> Result<Vec<f32>, String> {
+        self.forward_embedded_impl(embeddings, offset, chunk_rows)
+    }
+
+    fn embedding_row_into(&mut self, token: usize, out: &mut [f32]) -> Result<(), String> {
+        let mut owned = out.to_vec();
+        self.ctx
+            .embedding_row_into_unit(self.embed_unit, token, &mut owned)?;
+        out.copy_from_slice(&owned);
+        Ok(())
     }
 }
 

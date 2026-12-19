@@ -2432,7 +2432,9 @@ mod forward_tests {
                 .unwrap();
             embeddings.extend_from_slice(&row);
         }
-        let embedded = runtime.forward_embedded(&embeddings, 0, 2).unwrap();
+        let embedded = runtime
+            .forward_embedded_impl(&embeddings, 0, 2)
+            .unwrap();
         assert_eq!(direct, embedded, "the spliced stream must be bit-exact");
     }
 

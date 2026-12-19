@@ -4,4 +4,5 @@
 //! dependency graph, or run its tests.
 
 pub(crate) mod preprocess;
+pub(crate) mod runtime;
 pub(crate) mod tower;
