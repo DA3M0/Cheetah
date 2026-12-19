@@ -9,7 +9,6 @@
 //! get a clean "backend not compiled in" — never a silent fallback.
 
 use super::qwen2_registration::qwen2_family;
-#[cfg(feature = "image")]
 use super::qwen2_registration::Qwen2Native;
 
 /// The architecture names this registration serves (the generated
@@ -17,16 +16,14 @@ use super::qwen2_registration::Qwen2Native;
 pub(crate) const ARCHITECTURES: &[&str] = REGISTRATION.architectures;
 use super::templates::qwen;
 use super::{BackendLoader, ChatTemplate, ModelRegistration, Modality};
+use super::ModelForward;
 #[cfg(feature = "image")]
-use super::{AntTierControl, ImagePlacement, ModelForward};
+use super::{AntTierControl, ImagePlacement};
 use crate::chat::registry::{ImageTextSpec, ModelFamily};
 #[cfg(feature = "image")]
 use crate::chat::registry::KvSnapshot;
-#[cfg(feature = "image")]
 use serde_json::Value;
-#[cfg(feature = "image")]
 use std::collections::BTreeMap;
-#[cfg(feature = "image")]
 use std::path::Path;
 
 /// The qwen2 family with the fused-checkpoint unit namespace: the language
@@ -74,8 +71,33 @@ const fn llava_backends() -> &'static [(&'static str, BackendLoader)] {
     }
     #[cfg(not(feature = "image"))]
     {
-        &[]
+        // The feature OFF = the ENGINE is blind, not the model broken: the
+        // declared model still loads as its TEXT self (the flattened
+        // backbone config + the qwen2 runtime; the vision weights ride the
+        // store unmapped-cost-free) and image requests get the clean
+        // "capability not compiled in" error.
+        &[("native", BackendLoader::Native(llava_text_loader))]
     }
+}
+
+/// The text-only loader for the declared model without the `image`
+/// feature — the same flattened backbone config, no tower.
+#[cfg(not(feature = "image"))]
+fn llava_text_loader(
+    model_dir: &Path,
+    _config_bytes: &[u8],
+    raw_config: &Value,
+    plan: &BTreeMap<String, String>,
+    family: ModelFamily,
+) -> Result<Box<dyn ModelForward>, String> {
+    let flattened = flatten_text_config(raw_config);
+    let ctx = crate::chat::native::ops::OpsToolbox::open(
+        model_dir,
+        &flattened,
+        plan,
+        family,
+    )?;
+    Ok(Box::new(Qwen2Native::new(ctx, family.unit_prefix)))
 }
 
 /// The image-text runtime: the qwen2 decoder runtime (owning KV + Ant) plus
@@ -188,7 +210,6 @@ impl ModelForward for LlavaNative {
 /// Flattens the fused llava config: `text_config` (the Qwen2 backbone's own
 /// values) takes precedence over the wrapper's top-level defaults; the
 /// wrapper-only keys (vision config, image token metadata) stay untouched.
-#[cfg(feature = "image")]
 fn flatten_text_config(raw: &Value) -> Value {
     let mut flat = raw.clone();
     if let (Some(top), Some(text)) = (flat.as_object_mut(), raw.get("text_config").and_then(|v| v.as_object())) {
@@ -349,8 +370,6 @@ mod full_model_parity {
 /// the product pipeline.
 #[cfg(all(test, feature = "image"))]
 mod image_chat_e2e {
-    use super::*;
-
     #[test]
     fn image_chat_end_to_end() {
         if std::env::var("CHEETAH_TEST_LLAVA").is_err() {
@@ -409,5 +428,22 @@ mod image_chat_e2e {
             sink.0
         );
         println!("generated: {:?}", sink.0);
+    }
+}
+
+#[cfg(not(feature = "image"))]
+mod text_degradation {
+    use super::{Modality, REGISTRATION};
+
+    /// "不开就是纯文本": without the `image` feature the declared model
+    /// still carries a native backend — it loads as its text self and image
+    /// requests get the clean not-compiled-in error.
+    #[test]
+    fn feature_off_still_serves_text() {
+        assert!(REGISTRATION.loader_for("native").is_some());
+        assert!(matches!(
+            REGISTRATION.modality,
+            Modality::ImageText(_)
+        ));
     }
 }

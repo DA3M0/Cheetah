@@ -26,6 +26,12 @@ extension architecture rather than a collection of flags:
    only under the feature). Capability code activates only when the
    feature is compiled AND the loaded model declares the domain; requests
    beyond the declaration get clean errors, never silent fallback.
+   Corollary (the modality belongs to the MODEL, the feature to the
+   ENGINE): a declared model without the feature still loads as its TEXT
+   self — the vision weights ride the store unmapped-cost-free and image
+   requests get the clean not-compiled-in error. The feature enables
+   exercising what the model already carries; it does not gate whether
+   the model can load.
 
 `vulkan` is a *backend* feature (where the math runs); capability features
 are *what the math is for*. The two compose orthogonally: `--features
