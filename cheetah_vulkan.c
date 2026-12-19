@@ -414,10 +414,24 @@ static int select_physical_device(VkDeviceSize pool_size) {
         if (!has_required_memory_type(devices[i], pool_size)) {
             continue;
         }
-        if (wanted != NULL) {
+        {
             VkPhysicalDeviceProperties properties;
             vkGetPhysicalDeviceProperties(devices[i], &properties);
-            if (strstr(properties.deviceName, wanted) == NULL) {
+            /* Known driver incompatibility (issue #6): legacy NVIDIA
+             * drivers (the 470 Keplar line) crash INSIDE
+             * vkCreateComputePipelines for the quantized GEMV variants —
+             * Q8 + Vulkan segfaults at the resident lm_head. Warn loudly;
+             * the non-quantized path is unaffected. */
+            if (properties.vendorID == 0x10DEU &&
+                getenv("CHEETAH_QUANT_Q8") != NULL) {
+                fprintf(stderr,
+                        "cheetah-vulkan: WARNING - legacy NVIDIA drivers "
+                        "(470 Keplar class) crash on Q8 + Vulkan GEMV "
+                        "pipeline creation (issue #6); set "
+                        "CHEETAH_QUANT_Q8=0 on this driver.\n");
+            }
+            if (wanted != NULL &&
+                strstr(properties.deviceName, wanted) == NULL) {
                 continue;
             }
         }
@@ -3671,6 +3685,16 @@ static int vk_matmul_quant_transposed_resident_checked(uint64_t weight_handle,
     weight_buffer = weight->buffer;
     if (m <= 0 || k <= 0 || n <= 0 || weight->row_bytes == 0U) {
         report_error("invalid resident quantized matmul dimensions");
+        return -1;
+    }
+    /* The M=1 decode GEMV binds the format's GEMV pipeline slot — ensure it
+     * exactly like the streaming path does. The resident path originally
+     * skipped this ensure, so a slot that was never created (a driver whose
+     * GEMV pipeline creation failed, or a format whose first use went
+     * straight to the resident path) bound a NULL pipeline handle and
+     * segfaulted the host (issue #6, the GT 730M/470 leg). */
+    if (m == 1 &&
+        ensure_matmul_gemv_quant_pipeline(format) != 0) {
         return -1;
     }
     bytes_a = (VkDeviceSize)m * (VkDeviceSize)k * sizeof(float);
