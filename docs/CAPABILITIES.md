@@ -84,6 +84,24 @@ Bring-up order: declaration + serve gating → non-causal attention op →
 native vision tower + HF embeds parity → splice + decoder parity → API
 end-to-end → Vulkan vision tower.
 
+**The component library and the declarative assembly.** The feature's
+payload is a library of vision components — tower implementations
+(SigLIP first), the connectors (the embedding-stream scatter), the
+projector shapes, and the catalog operators they need (`attn.dense`) —
+plus the engine surface that exercises them (preprocessing, image
+content parts). A multimodal model's registration file DECLARES its
+assembly from that library: which tower with which parameters, which
+connector, which projector shape, which backbone — the engine assembles
+the runtime from shared components, and same-shape models register as
+pure data. The capability enables exercising vision; it can also stay
+disabled, in which case a declared model loads as its text self (§1's
+corollary — the vision weights ride the store unmapped-cost-free). In
+v1.5.1 the assembly lives as code in the first registration (one
+pairing, correctness first); when the second pairing arrives (image
+v2), the assembly extracts into a generic runtime and the registration
+shrinks to pure data. Towers stay code — architecture differences are
+real implementation differences the declaration selects, not generates.
+
 ## 5. Future domains — the same shape
 
 `audio` and `video` follow identically: one feature per domain, a
