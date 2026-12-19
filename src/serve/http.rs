@@ -120,6 +120,7 @@ pub(crate) async fn handle_any(state: Arc<ServerState>, request: Request) -> Res
             let ticket = generation_ticket.expect("generation request receives a queue ticket");
             handle_completions(state, request, ticket).await
         }
+        Ok(RouteEnum::Embeddings) => handle_embeddings(state, request).await,
         Ok(RouteEnum::Mcp) => {
             let ticket = generation_ticket.expect("generation request receives a queue ticket");
             handle_mcp(state, request, ticket).await
@@ -144,6 +145,7 @@ enum RouteEnum {
     GetModel(String),
     ChatCompletions,
     Completions,
+    Embeddings,
     Mcp,
 }
 
@@ -169,6 +171,9 @@ fn route(method: &Method, path: &str) -> Result<RouteEnum, StatusCode> {
     if method == Method::POST && path == "/v1/completions" {
         return Ok(RouteEnum::Completions);
     }
+    if method == Method::POST && path == "/v1/embeddings" {
+        return Ok(RouteEnum::Embeddings);
+    }
     if method == Method::POST && path == "/mcp" {
         return Ok(RouteEnum::Mcp);
     }
@@ -178,6 +183,7 @@ fn route(method: &Method, path: &str) -> Result<RouteEnum, StatusCode> {
         || path.starts_with("/v1/models/")
         || path == "/v1/chat/completions"
         || path == "/v1/completions"
+        || path == "/v1/embeddings"
         || path == "/mcp";
     if known {
         Err(StatusCode::METHOD_NOT_ALLOWED)
@@ -758,6 +764,73 @@ fn generate_tool_chat(
 /// The legacy `/v1/completions` endpoint (non-streaming only; `echo` is
 /// unsupported): prompt → single user message → generate → text completion
 /// response.
+/// The /v1/embeddings handler: OpenAI-shaped embedding requests over the
+/// loaded model — an embedding registration returns the mean-pooled
+/// sentence vectors; a chat-model runtime would return logits-sized
+/// garbage, so the route is only meaningful for embedding registrations
+/// (the model list surfaces what is loaded).
+async fn handle_embeddings(state: Arc<ServerState>, request: Request) -> Response {
+    let body = match axum::body::to_bytes(request.into_body(), BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(error) => {
+            return error_response(400, &format!("Failed to read request body: {error}"));
+        }
+    };
+    let api_request: EmbeddingsRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(error) => {
+            return error_response(400, &format!("Request body is not valid JSON: {error}"));
+        }
+    };
+    if let Err(error) =
+        ensure_model_matches(api_request.model.as_deref().unwrap_or(""), &state.model_id)
+    {
+        return error_response(error.status, &error.message);
+    }
+    let inputs = match api_request.input {
+        InputText::Single(text) => vec![text],
+        InputText::Many(texts) => texts,
+    };
+    if inputs.is_empty() {
+        return error_response(400, "The input must carry at least one text.");
+    }
+    let engine = Arc::clone(&state.engine);
+    let vectors = tokio::task::spawn_blocking(move || {
+        inputs
+            .iter()
+            .map(|text| engine.embed(text))
+            .collect::<Result<Vec<(Vec<f32>, usize)>, String>>()
+    })
+    .await
+    .expect("embeddings task panicked");
+    let vectors = match vectors {
+        Ok(vectors) => vectors,
+        Err(error) => return error_response(prompt_error_status(&error), &error),
+    };
+    let prompt_tokens: usize = vectors.iter().map(|(_, count)| *count).sum();
+    let data: Vec<serde_json::Value> = vectors
+        .iter()
+        .enumerate()
+        .map(|(index, (vector, _))| {
+            serde_json::json!({
+                "object": "embedding",
+                "index": index,
+                "embedding": vector,
+            })
+        })
+        .collect();
+    let body = serde_json::json!({
+        "object": "list",
+        "data": data,
+        "model": state.model_id,
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "total_tokens": prompt_tokens,
+        },
+    });
+    json_response(StatusCode::OK, body.to_string())
+}
+
 async fn handle_completions(
     state: Arc<ServerState>,
     request: Request,

@@ -281,6 +281,54 @@ impl Qwen2Native {
     /// projected vision features scattered into the image-token spans.
     /// Same KV/lm-head contract as [`Self::forward_with_chunk`]; positions
     /// stay sequential (image tokens take their stream positions).
+    /// The embedding-model forward: the layers + the final norm over EVERY
+    /// position, then the sequence mean via the `reduce.mean` catalog
+    /// operator — the sentence vector (no lm head, no logits).
+    pub(crate) fn forward_mean_pooled(
+        &mut self,
+        tokens: &[u32],
+        offset: usize,
+    ) -> Result<Vec<f32>, String> {
+        self.ctx.validate_tokens(tokens)?;
+        self.ctx.reserve_kv(offset + tokens.len());
+        let rows = tokens.len();
+        let hidden = self.cfg.hidden_size;
+        self.chunk.resize_for(&self.cfg, rows);
+        self.chunk.hidden.clear();
+        let mut row = std::mem::take(&mut self.scratch.hidden);
+        for &token in tokens {
+            self.ctx
+                .embedding_row_into_unit(self.embed_unit, token as usize, &mut row)?;
+            self.chunk.hidden.extend_from_slice(&row);
+        }
+        self.scratch.hidden = row;
+        for layer in 0..self.cfg.num_layers {
+            self.forward_layer_chunk(layer, offset, rows)?;
+            self.ctx.drop_disk_units_of_layer(layer as i32);
+        }
+        // The final norm over EVERY position (the lm head is not consulted;
+        // the embedding replaces the logits entirely).
+        for row_index in 0..rows {
+            let base = row_index * hidden;
+            let normed = &mut self.chunk.hidden[base..base + hidden];
+            self.ctx.rmsnorm(self.norm_unit, normed)?;
+        }
+        // The sequence mean: axis 1 of the [rows, hidden] buffer — the
+        // `reduce.mean` catalog operator (op 18, parity-tested).
+        let mut pooled = vec![0f32; hidden];
+        match crate::chat::ops::native_op_for("reduce.mean") {
+            Some(crate::chat::ops::NativeOp::Reduce(reduce_mean)) => {
+                reduce_mean(&self.chunk.hidden, rows as u32, hidden as u32, 1, &mut pooled);
+            }
+            other => {
+                return Err(format!(
+                    "reduce.mean should be a Reduce operator, got {other:?}"
+                ))
+            }
+        }
+        Ok(pooled)
+    }
+
     #[cfg(any(feature = "image", test))]
     pub(crate) fn forward_embedded_impl(
         &mut self,

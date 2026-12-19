@@ -52,6 +52,21 @@ pub(crate) struct ImageUrl {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub(crate) struct EmbeddingsRequest {
+    /// The text(s) to embed — a string or a list of strings (OpenAI shape).
+    pub(crate) input: InputText,
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum InputText {
+    Single(String),
+    Many(Vec<String>),
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum StopValue {
     Single(String),

@@ -1802,6 +1802,30 @@ impl Engine {
         self.generate_inner(prompt, options, extra_stop, sink, resident_overrides, None)
     }
 
+    /// The embedding entry (the /v1/embeddings surface): the model's
+    /// forward returns the sentence vector for the embedding-model
+    /// registrations (the mean-pooled final hidden states). A chat-model
+    /// runtime returns its logits here — the caller (the embeddings route)
+    /// is only served for embedding models.
+    pub fn embed(&self, text: &str) -> Result<(Vec<f32>, usize), String> {
+        let encoding = self
+            .tokenizer
+            .encode(text, false)
+            .map_err(|error| format!("Failed to tokenize the input: {error}"))?;
+        let tokens = encoding.get_ids().to_vec();
+        if tokens.is_empty() {
+            return Err("The input is empty after tokenization.".to_string());
+        }
+        let count = tokens.len();
+        let loaded = self
+            .model
+            .lock()
+            .map_err(|_| "Model mutex was poisoned.".to_string())?;
+        let mut model = loaded.model.clone();
+        drop(loaded);
+        Ok((model.forward(&tokens, 0)?, count))
+    }
+
     /// The image-text chat entry (Part E1.2, the serve image-part path):
     /// the prompt tokens carry the single `<image>` token; the encoded image
     /// is preprocessed per the model's declaration, expanded into the

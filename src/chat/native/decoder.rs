@@ -2408,6 +2408,32 @@ mod forward_tests {
         );
     }
 
+    /// The embedding-model pooling contract (L4 scope 2): finite,
+    /// deterministic, the declared hidden width, and ORDER-SENSITIVE —
+    /// the attention makes the sequence order matter (a bag-of-words mean
+    /// would not).
+    #[test]
+    fn mean_pooling_is_deterministic_and_order_sensitive() {
+        let fixture = Fixture::new("mean_pool", FeedForward::Dense, true);
+        let mut runtime = crate::chat::qwen2_registration::Qwen2Native::with_store(
+            dense_config(0),
+            Arc::clone(&fixture.store),
+        );
+        let hidden = runtime.cfg.hidden_size;
+        let first = runtime.forward_mean_pooled(&[3, 7, 11], 0).unwrap();
+        assert_eq!(first.len(), hidden);
+        assert!(first.iter().all(|value| value.is_finite()));
+        runtime.clear_cache();
+        let second = runtime.forward_mean_pooled(&[3, 7, 11], 0).unwrap();
+        assert_eq!(first, second, "deterministic");
+        runtime.clear_cache();
+        let reordered = runtime.forward_mean_pooled(&[11, 7, 3], 0).unwrap();
+        assert_ne!(
+            first, reordered,
+            "the sequence order must matter (attention, not a bag of words)"
+        );
+    }
+
     /// The image-text splice contract (Part E1.2): running the decoder over
     /// the embedding rows of `tokens` must match the token forward
     /// BIT-EXACTLY — the spliced stream is the same math over the same
