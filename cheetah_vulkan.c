@@ -3687,16 +3687,6 @@ static int vk_matmul_quant_transposed_resident_checked(uint64_t weight_handle,
         report_error("invalid resident quantized matmul dimensions");
         return -1;
     }
-    /* The M=1 decode GEMV binds the format's GEMV pipeline slot — ensure it
-     * exactly like the streaming path does. The resident path originally
-     * skipped this ensure, so a slot that was never created (a driver whose
-     * GEMV pipeline creation failed, or a format whose first use went
-     * straight to the resident path) bound a NULL pipeline handle and
-     * segfaulted the host (issue #6, the GT 730M/470 leg). */
-    if (m == 1 &&
-        ensure_matmul_gemv_quant_pipeline(format) != 0) {
-        return -1;
-    }
     bytes_a = (VkDeviceSize)m * (VkDeviceSize)k * sizeof(float);
     bytes_c = (VkDeviceSize)m * (VkDeviceSize)n * sizeof(float);
     if (bytes_a > g_vulkan.properties.limits.maxStorageBufferRange ||
@@ -3721,6 +3711,17 @@ static int vk_matmul_quant_transposed_resident_checked(uint64_t weight_handle,
     if (pipeline_slot == NULL ||
         (*pipeline_slot == VK_NULL_HANDLE &&
          ensure_matmul_quant_pipeline(format) != 0)) {
+        matmul_unlock();
+        return -1;
+    }
+    /* The M=1 decode GEMV binds the format's GEMV pipeline slot - ensure it
+     * exactly like the streaming path does. The resident path originally
+     * skipped this ensure, so a slot that was never created (a driver whose
+     * GEMV pipeline creation failed, or a format whose first use went
+     * straight to the resident path) bound a NULL pipeline handle and
+     * segfaulted the host (issue #6). */
+    if (m == 1 &&
+        ensure_matmul_gemv_quant_pipeline(format) != 0) {
         matmul_unlock();
         return -1;
     }
