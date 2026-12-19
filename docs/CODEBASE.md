@@ -17,7 +17,8 @@ Line numbers are approximate (they drift); function names are the anchors.
 ```
 cheetah/
 ├── cheetah_platform.h          ★ the C substrate's platform layer: every OS difference lives here (mmap/fsync/clock wrappers; Win32 + POSIX branches) — call sites carry no #ifdefs
-├── Cargo.toml                  features: default={} | vulkan (GPU strategy) | avx2/avx512/avx512-vnni (CPU tiers) | image (v1.5 planned)
+├── Cargo.toml                  features: default={} | vulkan (GPU strategy) | avx2/avx512/avx512-vnni (CPU
+│   │                           tiers) | image (v1.5.1: vision) | hub (v1.5.2: HF downloads)
 ├── build.rs                    shader discovery + generated model/precision/ops registries
 ├── cheetah_init.c/.h           native model preparation (init) + manifest/units writers
 ├── cheetah_memory.c/.h         Ant C manager: units index, tier bookkeeping (metadata)
@@ -25,6 +26,8 @@ cheetah/
 ├── matmul*.comp, shared_ops.comp   shared Vulkan compute shaders
 ├── src/
 │   ├── main.rs                 CLI dispatch (init/chat/serve/inspect/context) + Ant settings resolution
+│   ├── hub.rs                  `hub` feature: HF repo downloads (models API, Range-resume, sha256,
+│   │                           HF_TOKEN, HF_ENDPOINT mirror presets) — the init <hf-repo> path
 │   ├── cli.rs                  argument parsing for every subcommand
 │   ├── ant.rs                  AntSettings/AntUnit/Ant manager, residency planner, FFI wrappers
 │   ├── chat/
@@ -37,6 +40,8 @@ cheetah/
 │   │   ├── templates.rs        chat template renderers
 │   │   ├── registrations/      ★ one file per family: declarative capability (build.rs → generated REGISTRY)
 │   │   │                       ★ AND the family's ModelForward assembly (layer stacking) + its loaders
+│   │   ├── grammar.rs          L5 JSON-constrained decoding: the partial-JSON state machine +
+│   │   │                       the sampling-time logits mask (response_format json_object)
 │   │   ├── image/              `image` capability (feature-gated): SigLIP tower (parity-tested
 │   │   │                       vs transformers), preprocessing, the generic multimodal runtime
 │   │   │                       (MultimodalRuntime over the EmbeddingSpliceBackbone trait)
@@ -300,6 +305,8 @@ run_init_command      src/main.rs:90
 | `CHEETAH_VK_DEVICE_KV` | vulkan/context.rs (GpuKvCache) | `1`/`0` (default `1`) | `0` keeps the legacy host-mirror KV cache (per-token whole-cache upload) |
 | `CHEETAH_VK_PROFILE` | cheetah_vulkan.c | `1` | print per-op dispatch/submit/byte-traffic/fence-wait statistics at Vulkan shutdown |
 | `CHEETAH_VK_DEVICE` | cheetah_vulkan.c | name substring | pin the physical device on multi-GPU hosts (substring match on the device name) |
+| `HF_ENDPOINT` | hub.rs (`hub` feature) | URL (default: https://huggingface.co) | the Hub download base for `cheetash init <hf-repo>` — set to https://hf-mirror.com on networks that cannot reach huggingface.co directly; the `--endpoint` CLI flag overrides it |
+| `HF_TOKEN` | hub.rs (`hub` feature) | bearer token | the gated-repo downloads |
 | `CHEETAH_MATMUL_SPV` | cheetah_vulkan.c | .spv path | overrides the f32 matmul shader |
 | `CHEETAH_MATMUL_BF16_SPV` | cheetah_vulkan.c | .spv path | overrides the bf16 matmul shader |
 | `CHEETAH_MATMUL_Q8_SPV` | cheetah_vulkan.c | .spv path | overrides the q8 matmul shader |
@@ -422,6 +429,8 @@ self-contained and runs anywhere.
 |--------------|---------------|--------------|------------------------------------------------|
 | llama        | native+vulkan | Dense        | GQA, untied `lm_head`                          |
 | qwen2        | native+vulkan | Dense        | attention bias, tied embeddings                |
+| qwen2_embedding | native     | Dense        | the same decoder, MEAN-POOLED output (no lm head) — the /v1/embeddings text embedder (set the checkpoint's architectures to `Qwen2TextEmbedding`) |
+| llava        | native        | Dense        | image-text: the SigLIP tower + projector spliced into the qwen2 decoder (the `image` feature; the declaration carries the vision wiring) |
 | qwen3        | native+vulkan | Dense        | per-head q/k norm, GQA, tied embeddings        |
 | mixtral      | native+vulkan | MoE (num_experts_per_tok) | router + route-weighted expert mix, per-expert tiers |
 | mistral      | native+vulkan | Dense        | decoding-time sliding-window attention         |
