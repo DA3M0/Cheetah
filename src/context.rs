@@ -565,56 +565,44 @@ fn validate_name(name: &str) -> Result<(), String> {
 /// `XDG_DATA_HOME` and otherwise use `$HOME/.local/share`. All variants place
 /// archives under a `cheetah/contexts` subdirectory. The directory is not
 /// created here; `ContextStore::save` does that with the correct permissions.
-fn default_context_directory() -> Result<PathBuf, String> {
+/// The platform data directory (the parent of the `cheetah/` subtree):
+/// Windows `%LOCALAPPDATA%` (fallback `%APPDATA%`), macOS
+/// `$HOME/Library/Application Support`, other Unix `$XDG_DATA_HOME`
+/// (absolute values only) else `$HOME/.local/share`.
+pub(crate) fn default_data_directory() -> Result<PathBuf, String> {
     #[cfg(target_os = "windows")]
     {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("APPDATA"))
-            .ok_or_else(|| {
-                "Unable to determine the user data directory; specify one with --context-dir."
-                    .to_string()
-            })?;
-        return Ok(PathBuf::from(base).join("cheetah").join("contexts"));
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+            return Ok(PathBuf::from(dir));
+        }
+        if let Some(dir) = std::env::var_os("APPDATA") {
+            return Ok(PathBuf::from(dir));
+        }
     }
-
     #[cfg(target_os = "macos")]
     {
-        let home = std::env::var_os("HOME").ok_or_else(|| {
-            "Unable to determine the user data directory; specify one with --context-dir."
-                .to_string()
-        })?;
-        return Ok(PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join("cheetah")
-            .join("contexts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            return Ok(PathBuf::from(home).join("Library/Application Support"));
+        }
     }
-
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        // The XDG specification says relative values must be ignored, so only
-        // an absolute `XDG_DATA_HOME` is honored.
-        if let Some(base) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
-            && base.is_absolute()
-        {
-            return Ok(base.join("cheetah").join("contexts"));
+        if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
+            let path = PathBuf::from(dir);
+            if path.is_absolute() {
+                return Ok(path);
+            }
         }
-        let home = std::env::var_os("HOME").ok_or_else(|| {
-            "Unable to determine the user data directory; specify one with --context-dir."
-                .to_string()
-        })?;
-        return Ok(PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("cheetah")
-            .join("contexts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            return Ok(PathBuf::from(home).join(".local/share"));
+        }
     }
+    Err("Unable to determine the data directory (set XDG_DATA_HOME or HOME)."
+        .to_string())
+}
 
-    // Compilation targets not covered above have no known data-directory
-    // convention. The attribute keeps the fallback reachable in the compiler's
-    // view on supported platforms without introducing warnings.
-    #[allow(unreachable_code)]
-    Err("Unable to determine the user data directory on this platform; specify one with --context-dir.".into())
+fn default_context_directory() -> Result<PathBuf, String> {
+    Ok(default_data_directory()?.join("cheetah").join("contexts"))
 }
 
 /// Return the current time as whole seconds since the Unix epoch.

@@ -32,6 +32,8 @@ indicatif = "0.18"
 # feature, keeping default builds' dependency graph clean (L0).
 image = { version = "0.25", optional = true }
 base64 = { version = "0.22", optional = true }
+ureq = { version = "2", optional = true, default-features = false, features = ["tls"] }
+sha2 = { version = "0.10", optional = true }
 
 [build-dependencies]
 cc = "1.2"
@@ -43,6 +45,10 @@ vulkan = []
 # image preprocessing + serve image content parts. Default builds stay
 # text-only in behavior AND dependency graph.
 image = ["dep:image", "dep:base64"]
+# The `hub` feature: `cheetah init <hf-repo>` downloads straight from the
+# Hugging Face Hub (Range-resume, sha256 verify, HF_TOKEN, HF_ENDPOINT
+# mirror support). CLI-only; the default graph stays lean.
+hub = ["dep:ureq", "dep:sha2"]
 # Compile-time CPU feature gates: the whole crate compiles with the target
 # features enabled (compiler auto-vectorization + the runtime detection
 # short-circuits to true). OPT-IN — the resulting binary requires a CPU with

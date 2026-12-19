@@ -17,6 +17,8 @@ mod chat;
 mod cli;
 mod color;
 mod context;
+#[cfg(feature = "hub")]
+mod hub;
 mod inspect;
 mod mcp;
 mod options;
@@ -128,7 +130,18 @@ fn run_init_command(args: &[String]) -> Result<(), RunError> {
             "Usage: cheetah init <source-dir> <destination-dir>",
         ));
     }
-    let source = PathBuf::from(&positional[0]);
+    #[allow(unused_mut)]
+    let mut source = PathBuf::from(&positional[0]);
+    #[cfg(feature = "hub")]
+    if !source.is_dir() {
+        let candidate = source.to_string_lossy().to_string();
+        if candidate.contains('/') {
+            // Not a local directory but shaped like a Hugging Face repo id —
+            // download into the cache, then run the local flow on it.
+            let cache = runtime(crate::hub::download_repo(&candidate))?;
+            source = cache;
+        }
+    }
     // Parse the architecture metadata on the Rust side first, then let the
     // C side do the actual shard/manifest writing.
     let metadata = runtime(chat::model_metadata_for_init(&source))?;
