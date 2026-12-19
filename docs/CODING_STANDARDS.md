@@ -540,6 +540,9 @@ Each file has the same skeleton; only the family-specific pieces differ.
 | `MixtralNative::forward_dense_mlp(prefix)` | Dense fallback for a mixtral-shaped manifest without routed experts. |
 | `LlamaNative::debug_attention_out(tokens)` (cfg(test)) | Test hook: captures layer-0 attention scores + pre-projection mix at the last position for the sliding-window test. |
 | `<Family>Native::forward` (ModelForward impl, all 7) | Trait entry delegating to `run_forward`. |
+| `<Family>Native::forward_embedded_impl(embeddings, offset, chunk_rows)` | The image-splice target: the chunked prefill over a precomputed embedding stream (text rows + scattered vision features) — the qwen2 runtime carries it, `#[cfg(any(feature = "image", test))]`; the bit-exact contract test pins it against the token forward. |
+| `EmbeddingSpliceBackbone` (image/runtime.rs, feature-gated) | The backbone contract behind a declared image-text model: hidden width, `forward_embedded`, embedding rows. `MultimodalRuntime<B>` assembles ANY such backbone with a tower + spec — the declarative-assembly boundary; `Qwen2Native` implements it. |
+| `ModelForward::forward_with_images / image_spec` (default impls) | The capability trait methods: the splice entry (clean error by default) and the declared-vision read-back the engine's image entry needs. Llava's generic runtime implements both. |
 | `<Family>Native::clear_cache` (all 7) | Clears the toolbox KV caches. |
 | `<Family>Native::device_name` (all 7) | Reports `"native-cpu"`. |
 | `<Family>Native::as_ant_tier_control` (all 7) | Exposes the family runtime for real Ant page-level tier transitions. |

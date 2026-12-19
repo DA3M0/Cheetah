@@ -95,11 +95,12 @@ connector, which projector shape, which backbone — the engine assembles
 the runtime from shared components, and same-shape models register as
 pure data. The capability enables exercising vision; it can also stay
 disabled, in which case a declared model loads as its text self (§1's
-corollary — the vision weights ride the store unmapped-cost-free). In
-v1.5.1 the assembly lives as code in the first registration (one
-pairing, correctness first); when the second pairing arrives (image
-v2), the assembly extracts into a generic runtime and the registration
-shrinks to pure data. Towers stay code — architecture differences are
+corollary — the vision weights ride the store unmapped-cost-free). The
+assembly is EXTRACTED: the generic runtime (`image/runtime.rs`,
+`MultimodalRuntime<B>` over the `EmbeddingSpliceBackbone` trait — the
+splice contract the bit-exact test pins) assembles any declared model
+from the components; a registration shrinks to the declaration, the
+family, and a loader that names the components. Towers stay code — architecture differences are
 real implementation differences the declaration selects, not generates.
 
 ## 5. Future domains — the same shape

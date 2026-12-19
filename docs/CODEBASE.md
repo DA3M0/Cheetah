@@ -37,6 +37,9 @@ cheetah/
 │   │   ├── templates.rs        chat template renderers
 │   │   ├── registrations/      ★ one file per family: declarative capability (build.rs → generated REGISTRY)
 │   │   │                       ★ AND the family's ModelForward assembly (layer stacking) + its loaders
+│   │   ├── image/              `image` capability (feature-gated): SigLIP tower (parity-tested
+│   │   │                       vs transformers), preprocessing, the generic multimodal runtime
+│   │   │                       (MultimodalRuntime over the EmbeddingSpliceBackbone trait)
 │   │   ├── native/             ★ the native mmap backend's shared infra (family-free)
 │   │   │   ├── ops.rs          ★ OpsToolbox: math kernels (gemv/rmsnorm/rope/...) + store/KV-cache/
 │   │   │   │                   quant/expert-residency/Ant plumbing — no family branches

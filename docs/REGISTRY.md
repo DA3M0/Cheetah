@@ -110,7 +110,8 @@ pub(crate) const REGISTRATION: ModelRegistration = ModelRegistration {
   central `model_type` dispatch left — each registration owns its executor
   entry.
 - **`family`** — `Option<ModelFamily>`: fallback inference constants
-  (`unit_prefix` — `"model"` or `"model.language_model"` for VL wrappers,
+  (`unit_prefix` — `"model"` or `"language_model.model"` for fused VL
+  checkpoints like llava,
   `rope_theta`, `rms_norm_eps`, `rope_scaling`, `tie_word_embeddings`, size
   `profiles: (hidden, vocab, q_heads, kv_heads, head_dim)`,
   `extra_config_json`, `max_position_embeddings`, the sparse-MoE
