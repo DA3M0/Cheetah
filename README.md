@@ -27,6 +27,7 @@
 
 - 👤 *I just want to run a model*: follow the [beginner tutorial](#beginner-tutorial) — five steps, ~10 minutes.
 - 🧑‍💻 *I want to contribute*: [CONTRIBUTING.md](CONTRIBUTING.md) → [docs/CODEBASE.md](docs/CODEBASE.md) (repository map) → pick a task in §3.
+- 📜 *What changed per version*: [CHANGELOG.md](CHANGELOG.md).
 - 🔬 *I want to understand the memory system*: [docs/ANT_MEMORY.md](docs/ANT_MEMORY.md).
 
 **Table of contents** — [Beginner tutorial](#beginner-tutorial) · [Build](#build) · [Chat](#chat) · [Model initialization](#model-initialization) · [Ant memory optimization](#ant-memory-optimization) · [Model inspection](#model-inspection) · [API server](#openai-compatible-api-server) · [Supported models](#supported-models-and-limitations) · [Contributing](#contributing)
@@ -129,6 +130,14 @@ Key variables (full list in [docs/CODEBASE.md](docs/CODEBASE.md) §4):
 | `CHEETAH_VK_DEVICE_KV` | `1` / `0` | `1` (Vulkan device-resident KV cache: rows append on-device and attention binds the persistent buffers; `0` = legacy host-mirror cache) |
 | `CHEETAH_VK_PROFILE` | `1` / `0` | off (print per-op dispatch/submit/byte-traffic/fence-wait statistics at Vulkan shutdown) |
 | `CHEETAH_VK_DEVICE` | name substring | unset (first eligible device) — pin a device on multi-GPU hosts: `Intel`, `NVIDIA`, `Radeon`… |
+
+### Structured output (JSON mode)
+
+With `response_format: {"type": "json_object"}` on
+`/v1/chat/completions`, the model's output is guaranteed to be a valid
+JSON document — tokens that would break the grammar are masked before
+sampling (backend-agnostic: one implementation covers the CPU and Vulkan
+backends). `text` is the default; `json_schema` rides a later version.
 
 ### Multimodal (image-text) quickstart
 

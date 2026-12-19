@@ -1,0 +1,68 @@
+# Changelog
+
+The user-facing version history. The deep design notes live in
+`docs/PLAN_REDUCTIONS.md`; the per-release pages live on the GitHub
+releases.
+
+## v1.5.3 — structured output v1 (2026-12-19)
+
+- `response_format: {"type": "json_object"}` on `/v1/chat/completions`:
+  the model's output is guaranteed to be a valid JSON document — tokens
+  that would break the grammar are masked before sampling.
+- The strict JSON rules: objects, arrays, strings with escapes, the RFC
+  8259 numbers, booleans, null, whitespace between tokens.
+- The generation ends naturally when the JSON document completes.
+- Backend-agnostic: one implementation covers the native CPU and Vulkan
+  backends.
+- `json_schema` rides a later version (a clean 400 with the note).
+
+## v1.5.2 — the Hub download path + the embedding family (2026-12-19)
+
+- `cheetah init <hf-repo> <dest>`: download straight from the Hugging
+  Face Hub — the models API list, Range-resume downloads, the LFS sha256
+  gate, `HF_TOKEN`, and `HF_ENDPOINT` mirror support (the verified
+  working path for networks that cannot reach huggingface.co directly).
+- The embedding family: an ordinary qwen2 checkpoint serves as a text
+  embedder (`Qwen2TextEmbedding` architectures) — the layers + the final
+  norm over every position + the sequence mean.
+- `POST /v1/embeddings`: the OpenAI-shaped embedding route.
+- The Q8+Vulkan segfault resolved (the resident lm_head path's missing
+  GEMV pipeline ensure — validation-layer proven, validated on the
+  Intel HasVK iGPU and the NVIDIA GT 730M/470; legacy NVIDIA drivers
+  gate with a startup warning).
+- The feature-off text-self degradation: a declared multimodal model
+  without the `image` feature still loads as its text self.
+
+## v1.5.1 — the image capability feature (2026-12-18)
+
+- Image-text understanding end to end: `POST /v1/chat/completions` with
+  `image_url` content parts (data URLs) — first model:
+  LLaVA-OneVision-0.5B (SigLIP-SO400M + Qwen2-0.5B).
+- Full-model parity vs transformers fp32: max|Δ| = 0.0017 with f32 KV
+  (greedy continuation identical); the Q8-KV deviation (2.75, argmax
+  unchanged) is the documented 4× memory trade.
+- The capability declaration layer: `Modality::TextOnly | ImageText` —
+  the model declares its vision wiring; text-only stays the default
+  posture.
+- The feature-off text-self degradation for declared multimodal models.
+- The multimodal parity CI lane (workflow_dispatch): the checkpoint
+  download → init → fixtures → the gated tests, in the cloud.
+
+## v1.5.0 — the shared quant cache (2026-12-18)
+
+- **Q8 prefill fixed: 23 s → 1.05 s (22×) at 1.5B** (0.5B: 15×). The
+  per-generation runtime clone re-quantized every linear unit inside the
+  prefill clock — the quantized-buffer table is now shared process-wide.
+- Q8 is the best native configuration end to end (fastest prefill AND
+  decode); Q8 decode wins 1.5B vs llama.cpp.
+- `docs/BENCHMARKS.md`: the honest year-end baseline vs llama.cpp.
+- The capability-feature architecture (the growth model for domains and
+  backends).
+- The Windows native line (v1.4.3) and the full 1.4.x feature set:
+  device-resident Q8 KV, resident lm_head + GEMV, `cheetah ppl`, tool
+  calls, MCP, AVX-512/VNNI kernels.
+
+## Earlier
+
+The 1.3.x/1.4.x history lives in the git tags and
+`docs/PLAN_REDUCTIONS.md` (the decision ledger).
