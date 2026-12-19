@@ -7,6 +7,33 @@ and [docs/REGISTRY.md](docs/REGISTRY.md) (model resolution layer).
 
 ---
 
+
+## The issue-driven workflow (bugs and plans are public)
+
+Bugs and feature plans are tracked as GitHub issues — we file them for
+ourselves too, so the roadmap and the known problems are visible to
+everyone. Plans live in two tiers: the deep design notes are local, the
+issue carries the full self-contained scope (an outsider needs nothing
+else).
+
+## The contribution ladder
+
+The contribution difficulty is tiered by design — pick the rung that
+matches what you want to touch:
+
+- **accessible**: usage bug reports (with repro steps), hardware reports
+  (your device + the env-gated test results — invaluable), docs;
+- **moderate**: a model-family registration (the declarative pattern is
+  documented; the invariant tests and the four-combination CI guard it);
+- **the hard core**: SIMD kernels, the Vulkan C substrate, the Ant page
+  tiering, the precision matrix — these carry bit-exact contracts and a
+  zero-warning standard across four feature combinations; a PR here
+  needs the contracts understood, and the contracts will verify it
+  either way.
+
+When in doubt, open an issue first — the triage will point at the right
+rung.
+
 ## 1. Quick start
 
 ```sh
