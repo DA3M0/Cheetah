@@ -395,9 +395,9 @@ mod image_chat_e2e {
             .expect("load the prepared llava engine");
 
         // A synthetic image through the real encoding path.
-        let buffer = image::Rgb32FImage::from_pixel(64, 64, image::Rgb([0.9, 0.3, 0.1]));
+        let buffer = image::RgbImage::from_pixel(64, 64, image::Rgb([230u8, 77, 26]));
         let mut png = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb32F(buffer)
+        image::DynamicImage::ImageRgb8(buffer)
             .write_to(&mut png, image::ImageFormat::Png)
             .unwrap();
 
