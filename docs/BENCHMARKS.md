@@ -33,7 +33,7 @@ benchmarks predicted.
 |--------|-------|-----------|--------|
 | llama.cpp | — | — | **n/a**: the device lacks 16-bit storage; no GGUF loads |
 | cheetah | 0.5B | BF16 | tg 0.43 t/s, prefill 14631 ms (slower than native CPU — expected on 2013 silicon) |
-| cheetah | 0.5B | Q8 | **SEGFAULT** (release-only; core dumped) — bug, see below |
+| cheetah | 0.5B | Q8 | tg 0.41 t/s, prefill 9921 ms — **fixed 2026-12-19** (was SEGFAULT; see finding 3) |
 
 ## Findings
 
@@ -58,11 +58,16 @@ benchmarks predicted.
    quantization happens once per process and every clone reuses it.
    1.5B Q8 prefill: 23120 ms → **1051 ms** (22×); the fixed table above is
    the acceptance evidence.
-3. **⚠ Open bug — Q8 + Vulkan release segfault**: release build, Q8
-   quantization, Vulkan device → core dump after the lm_head page-in
-   (debug builds pass the same path). Optimization-sensitive — suspect
-   undefined behavior in the Vulkan Q8 prefill/resident path. Blocker for
-   Q8-on-Vulkan until root-caused. (Unrelated to the CPU-path fix above.)
+3. **✅ RESOLVED — the Q8 + Vulkan segfault (fixed 2026-12-19)**: the
+   resident quantized matmul bound a never-ensured GEMV pipeline slot —
+   \`vkCmdBindPipeline(VK_NULL_HANDLE)\` (validation-layer proven:
+   VUID-vkCmdBindPipeline-pipeline-parameter). The resident path now
+   mirrors the streaming path's double guard. Validated on BOTH drivers:
+   the Intel HasVK iGPU (this table's device) and the NVIDIA GT 730M/470 —
+   both run Q8 + Vulkan end to end. The 470's earlier 'driver crashes at
+   pipeline creation' verdict was withdrawn (a misplaced-ensure NULL deref,
+   fixed). Q8 + Vulkan — the 8 GB-class laptop configuration — is
+   available on all verified devices.
 4. **llama.cpp Vulkan is impossible on this iGPU** (no 16-bit storage —
    every GGUF loads through 16-bit intermediates), so the Vulkan column
    is cheetah-only by hardware limitation, not by choice.
