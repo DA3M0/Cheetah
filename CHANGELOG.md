@@ -5,6 +5,11 @@ releases.
 
 ## Unreleased
 
+- F16 checkpoints join the batched prefill: the blocked GEMM path that
+  Bf16/Q8 ride now serves F16 too (each weight row's half lanes decode
+  once per token group instead of once per token) — **1.75× faster f16
+  prefill** measured on the Qwen FFN shape, bit-exact with the per-token
+  path (the contract test locks it).
 - `install.sh`: the zero-prerequisite installer — `curl -fsSL
   https://raw.githubusercontent.com/DA3M0/Cheetah/main/install.sh | sh`
   provisions the minimal Rust toolchain itself (the rustc/cargo/rust-std
