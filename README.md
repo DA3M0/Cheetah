@@ -47,9 +47,35 @@ This section walks a new user from a clean machine to the first generated respon
 | +30 min | Serve an OpenAI-compatible endpoint and hit it with curl or the Python client | [API server](#openai-compatible-api-server) |
 | First PR | Add a native model family or a kernel tweak | [CONTRIBUTING.md](CONTRIBUTING.md) → [docs/CODEBASE.md](docs/CODEBASE.md) |
 
-### 1. Install prerequisites
+### 1. Install Cheetah
 
-You need a Rust toolchain (2024 edition or newer), a C compiler and linker, and Git. On Ubuntu or Debian:
+**The one-command path (recommended)** — the installer provisions a minimal
+Rust toolchain itself (the rustc + cargo + rust-std component tarballs from
+the official dist, no rustup), detects your CPU tier, builds the
+machine-optimal binary and installs it to `~/.local/bin`. The only
+prerequisites: a C compiler and curl or wget.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/DA3M0/Cheetah/main/install.sh | sh
+```
+
+Or from a clone — the same installer, building the checkout:
+
+```sh
+git clone https://github.com/DA3M0/cheetah.git
+cd cheetah
+sh install.sh
+```
+
+The knobs (all optional): `CHEETAH_VULKAN=1` builds the Vulkan backend in
+(the installer checks for a GLSL compiler + the Vulkan headers and tells
+you exactly what to install), `CHEETAH_VERSION` pins the source tag for the
+`curl | sh` path (`main` tracks the branch), `CHEETAH_FEATURES="avx512 hub"`
+overrides the feature set wholesale, `CHEETAH_RUST_MIRROR` points the
+toolchain download at a mirror.
+
+**The manual path** — you need a Rust toolchain (2024 edition or newer), a
+C compiler and linker, and Git. On Ubuntu or Debian:
 
 ```sh
 sudo apt update
@@ -59,6 +85,8 @@ sudo apt install -y build-essential git
 Install Rust via [rustup](https://rustup.rs/) and verify with `rustc --version` and `cargo --version`.
 
 ### 2. Build Cheetah
+
+Used the installer? Skip ahead to [3. Get a model](#3-get-a-model).
 
 ```sh
 git clone https://github.com/DA3M0/cheetah.git

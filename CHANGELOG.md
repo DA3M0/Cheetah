@@ -4,6 +4,18 @@ The user-facing version history. The deep design notes live in
 `docs/PLAN_REDUCTIONS.md`; the per-release pages live on the GitHub
 releases.
 
+## Unreleased
+
+- `install.sh`: the zero-prerequisite installer — `curl -fsSL
+  https://raw.githubusercontent.com/DA3M0/Cheetah/main/install.sh | sh`
+  provisions the minimal Rust toolchain itself (the rustc/cargo/rust-std
+  component tarballs from the official dist, no rustup), detects the CPU
+  tier, builds the machine-optimal release and installs it to
+  `~/.local/bin`. `CHEETAH_VULKAN=1` opts into the GPU backend (the
+  prerequisites are checked, with per-distro install hints); the CI gained
+  the end-to-end installer job covering both the in-checkout and the
+  curl|sh paths.
+
 ## v1.5.3 — structured output v1 (2026-12-19)
 
 - `response_format: {"type": "json_object"}` on `/v1/chat/completions`:

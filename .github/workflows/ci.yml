@@ -74,3 +74,19 @@ jobs:
             echo "runner CPU lacks AVX-512/VNNI; compile gates only"
           fi
 
+
+  linux-installer:
+    name: Linux — install.sh end-to-end
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The in-checkout path — the provisioned toolchain + the detected tier + the release build
+        run: |
+          sh install.sh
+          "$HOME/.local/bin/cheetah" --version
+      - name: The curl|sh path — no checkout, the pinned source tarball (main)
+        run: |
+          cp install.sh /tmp/cheetah-install.sh
+          cd /tmp
+          CHEETAH_VERSION=main sh /tmp/cheetah-install.sh
+          "$HOME/.local/bin/cheetah" --version
