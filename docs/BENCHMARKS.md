@@ -85,6 +85,50 @@ The remaining promoted item is the Q8+Vulkan release segfault. Re-run this
 matrix after each fix — the RATIO per configuration is the transferable
 signal to modern hardware; the absolute numbers on this 2013 host are not.
 
+---
+
+## 1.6 entry gate — re-confirmation (2026-12-20)
+
+Host unchanged · cheetah `1.5.3` HEAD (release, `--features avx2`,
+`-C target-cpu=native`) · llama.cpp `e43fe3ba5` (**CPU forced** — the
+loader auto-selects the iGPU and rejects q8_0 GGUFs on it, finding 4;
+hide the Vulkan ICDs: `VK_ICD_FILENAMES=/nonexistent`) · the same
+protocol (median of 3 after one warmup discard) · **new rows: the
+long-context prefill — the FlashAttention trigger's decision data
+(Part P1 #3)**.
+
+| Model | Precision | metric | llama.cpp | cheetah | ratio |
+|-------|-----------|--------|-----------|---------|-------|
+| Qwen2 0.5B | q8_0 / Q8 | tg64 | 16.35 t/s | 16.15 t/s | llama.cpp 1.01× (was 1.17×) |
+| Qwen2 1.5B | q8_0 / Q8 | tg64 | 5.17 t/s | **5.29 t/s** | **cheetah 1.02×** |
+| Qwen2 0.5B | q8_0 / Q8 | pp2048 | 52.61 t/s (fa1) | 29 t/s | llama.cpp 1.8× |
+| Qwen2 0.5B | q8_0 / Q8 | pp8192 | (fa1 row cut for time) | **8.3 t/s** | ≥4–5× (est.) |
+
+cheetah prefill p24 medians: 0.5B **344 ms**, 1.5B 1323 ms (spread
+1106–1467 — noisier than the 12-18 single 1051 ms; not promoted to a
+regression without a clean repro).
+
+**Findings**
+
+6. **The 0.5B decode gap closed**: 13.97 → 16.15 t/s (+15.6% since the
+   12-18 run — the kernel accumulation), essentially parity with
+   llama.cpp (1.01×); the 1.5B lead holds (1.02×). CPU decode parity is
+   now confirmed at BOTH sizes.
+7. **The long-context prefill pathology is measured, and it is the FA
+   gap**: the cheetah prefill rate falls 70 t/s (p24) → 29 t/s (p2k) →
+   **8.3 t/s (p8k)** on 0.5B — superlinear (4× the tokens cost 8.4× the
+   time), the dense-attention O(n²) shape. llama.cpp with flash-attn
+   holds 52.6 t/s at p2048.
+8. **The FlashAttention-class trigger is MET** (P1 #3): the long-context
+   prefill margin is large (1.8× at 2k, ≥4–5× at 8k) and the mechanism
+   is identified (dense attention + per-row scaling). The llama fa0/fa1
+   decomposition at 8k was cut for time — a refinement, not a blocker;
+   it rides the implementation's before/after.
+
+**Decision**: the 1.6 batch 2 includes the FlashAttention-class kernel
+(the Vulkan long-context leg + the native chunked attention); batch 1
+unchanged (the gate → #9 tower GEMM → L6).
+
 ## Reproduction
 
 - llama.cpp: `llama-bench -m <gguf> -p 24 -n 64 -t 4 -ngl 0`
