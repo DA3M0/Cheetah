@@ -40,8 +40,37 @@ cc = "1.2"
 
 [features]
 default = []
+
+# ── The GPU backend ─────────────────────────────────────────────────────
+# The sole GPU strategy (docs Part N4): one backend done deeply.
 vulkan = []
-# The `image` capability feature (Part E / CAPABILITIES.md): vision tower +
+
+# ── The x86 performance tiers (opt-in "build for MY machine") ──────────
+# The whole crate compiles with the target extension enabled (the
+# compiler auto-vectorization + the runtime detection short-circuits to
+# true). The resulting binary REQUIRES the extension (illegal
+# instruction otherwise). The hierarchy: the higher tier implies the
+# lower (an AVX-512 machine has AVX2).
+avx2 = []
+avx512 = ["avx2"]
+avx512-vnni = ["avx512"]
+avx-vnni = ["avx2"]
+
+# ── The ARM performance tiers (2.0 — Part Q) ───────────────────────────
+# The heterogeneous-target tiers, mirroring the x86 hierarchy exactly:
+# NEON is the avx2 equivalent (baseline on aarch64), dotprod is the
+# VNNI equivalent (the SDOT/UDOT int8 dot products). The default
+# aarch64 build = the scalar fallback; the features unlock the kernels.
+# arm = []          (the aarch64 dispatch structure — lands with the 1.6 ARM port)
+# neon = ["arm"]    (the NEON intrinsics tier)
+# dotprod = ["neon"] (the SDOT/UDOT int8 tier)
+
+# ── The platform (2.0 — Part Q) ────────────────────────────────────────
+# mac = []          (the macOS substrate: the platform-header branch + the
+#                    unified-memory Ant; the GPU rides MoltenVK under `vulkan`)
+
+# ── The capability features (L0: optional, dependency-carrying) ────────
+# The `image` capability (Part E / CAPABILITIES.md): vision tower +
 # image preprocessing + serve image content parts. Default builds stay
 # text-only in behavior AND dependency graph.
 image = ["dep:image", "dep:base64"]
@@ -49,18 +78,10 @@ image = ["dep:image", "dep:base64"]
 # Hugging Face Hub (Range-resume, sha256 verify, HF_TOKEN, HF_ENDPOINT
 # mirror support). CLI-only; the default graph stays lean.
 hub = ["dep:ureq", "dep:sha2"]
-# Compile-time CPU feature gates: the whole crate compiles with the target
-# features enabled (compiler auto-vectorization + the runtime detection
-# short-circuits to true). OPT-IN — the resulting binary requires a CPU with
-# the feature (illegal instruction otherwise). Hierarchy: `avx512` implies
-# `avx2`; `avx512-vnni` implies `avx512` (adds the 512-bit VNNI int8-dot
-# instructions). `avx-vnni` is the 128-bit VNNI tier for CPUs with VNNI but
-# without AVX-512 (Alder Lake E-cores, Zen 5): it implies `avx2` and adds
-# the XMM vpdpbusd int8-dot instructions.
-avx2 = []
-avx512 = ["avx2"]
-avx-vnni = ["avx2"]
-avx512-vnni = ["avx512"]
+# The future domains (the same L0 shape, one feature per domain):
+# audio = []        (the audio domain — Part L4 deferred)
+# video = []        (the video domain)
+# npu = []          (the 2.0 NPU backend — Part N2, OpenVINO/QNN)
 
 [profile.dev]
 debug = "line-tables-only"
