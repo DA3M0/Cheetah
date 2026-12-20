@@ -108,7 +108,7 @@ esac
 
 RUST_DIR="$WORK/rust"
 mkdir -p "$RUST_DIR"
-for component in rustc cargo "rust-std-${TRIPLE}"; do
+for component in rustc cargo rust-std; do
     TARBALL="${component}-${RUST_VERSION}-${TRIPLE}.tar.gz"
     log "downloading ${TARBALL}..."
     fetch "$WORK/$TARBALL" "${DIST_BASE}/${TARBALL}" \
