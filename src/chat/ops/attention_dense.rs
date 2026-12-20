@@ -1,7 +1,7 @@
 //! Non-causal dense attention (`attn.dense`) over full q/k/v tensors — the
 //! vision-tower operator (SigLIP: no causal mask, no rope, no KV cache).
 //! Native CPU here; the Vulkan arm rides op code 19 with the tower's Vulkan
-//! leg (PLAN_REDUCTIONS.md Part O, the last bring-up step).
+//! leg (the last bring-up step).
 
 use super::{NativeOp, OpBackend, OpEntry, OpRegistration};
 use crate::chat::native::ops as native_ops;

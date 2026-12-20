@@ -1,7 +1,6 @@
 # Changelog
 
-The user-facing version history. The deep design notes live in
-`docs/PLAN_REDUCTIONS.md`; the per-release pages live on the GitHub
+The user-facing version history. The per-release pages live on the GitHub
 releases.
 
 ## Unreleased
@@ -76,5 +75,5 @@ releases.
 
 ## Earlier
 
-The 1.3.x/1.4.x history lives in the git tags and
-`docs/PLAN_REDUCTIONS.md` (the decision ledger).
+The 1.3.x/1.4.x history lives in the git tags and their GitHub release
+pages.

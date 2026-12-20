@@ -408,7 +408,7 @@ mod invariants {
     }
 
     /// Ops registered native-only while their Vulkan arm rides a later
-    /// tower leg (PLAN_REDUCTIONS.md Part O bring-up order). The exception
+    /// tower leg (the bring-up order: the tower leg is the last step). The exception
     /// list is itself invariant-tested: the Vulkan-tower work must EMPTY it.
     #[cfg(feature = "vulkan")]
     const NATIVE_ONLY_PENDING: &[&str] = &["attn.dense"];

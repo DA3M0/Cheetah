@@ -114,8 +114,8 @@ parameters carry the difference.
 Backends join through the same additive act: `vulkan` proved the shape,
 and the 2.0 series adds the `npu` backend feature (Intel OpenVINO /
 Qualcomm QNN behind the same boundary; the first-vendor pick happens at
-2.0 kick-off, on whichever device is on the bench — see
-PLAN_REDUCTIONS.md Part N2). Like `vulkan`, it is feature-gated and the
+2.0 kick-off, on whichever device is on the bench). Like `vulkan`, it is
+feature-gated and the
 default suites stay byte-identical without the hardware; unlike the
 capability domains it changes where math runs, not what the math is for.
 
