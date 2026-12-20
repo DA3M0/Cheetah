@@ -3,20 +3,22 @@
 //! This module is the single Rust-side boundary for the project's native
 //! translation units. It exposes three groups of wrappers:
 //!
-//! * Model preparation, implemented in `cheetah_init.c` / `cheetah_init.h`.
+//! * Model preparation, implemented in `substrate/cheetah_init.c` /
+//!   `substrate/cheetah_init.h`.
 //!   `init_model` and `init_model_with_metadata` convert a source directory
 //!   of safetensors files into the prepared layout consumed by the runtime,
 //!   while a C-to-Rust progress callback drives `indicatif` bars. After a
 //!   successful native run the manifest can be patched with chat metadata
 //!   known only to the Rust model registry.
-//! * The "Ant" memory manager, implemented in `cheetah_memory.c` /
-//!   `cheetah_memory.h`. These wrappers cover its lifecycle, tuning
+//! * The "Ant" memory manager, implemented in `substrate/cheetah_memory.c` /
+//!   `substrate/cheetah_memory.h`. These wrappers cover its lifecycle, tuning
 //!   settings, model loading, residency queries, pinning, eviction, and
 //!   page-in operations. `AntFfiSettings` mirrors the C `CheetahAntSettings`
 //!   struct field for field.
 //! * The optional Vulkan compute backend (feature `vulkan`), implemented in
-//!   `cheetah_vulkan.c` / `cheetah_vulkan.h` together with the SPIR-V
-//!   compute shaders (`matmul*.comp`, `shared_ops.comp`). The nested
+//!   `substrate/cheetah_vulkan.c` / `substrate/cheetah_vulkan.h` together
+//!   with the SPIR-V compute shaders (`substrate/shaders/matmul*.comp`,
+//!   `substrate/shaders/shared_ops.comp`). The nested
 //!   `vulkan` module wraps device setup, matrix multiplication in several
 //!   storage formats, resident weight uploads, and the Qwen2 building-block
 //!   operators.

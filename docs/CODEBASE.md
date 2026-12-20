@@ -16,16 +16,18 @@ Line numbers are approximate (they drift); function names are the anchors.
 
 ```
 cheetah/
-├── cheetah_platform.h          ★ the C substrate's platform layer: every OS difference lives here (mmap/fsync/clock wrappers; Win32 + POSIX branches) — call sites carry no #ifdefs
 ├── Cargo.toml                  features (the four-role system, docs Part Q6):
 │   │                           the GPU backend: vulkan | the x86 tiers: avx2/avx512/avx512-vnni/avx-vnni |
 │   │                           the capabilities: image, hub | the 2.0 planned: arm/neon/dotprod (the
 │   │                           ARM tiers), mac (the platform), npu, audio, video
 ├── build.rs                    shader discovery + generated model/precision/ops registries
-├── cheetah_init.c/.h           native model preparation (init) + manifest/units writers
-├── cheetah_memory.c/.h         Ant C manager: units index, tier bookkeeping (metadata)
-├── cheetah_vulkan.c/.h         Vulkan substrate: device init, VRAM pool, matmul/rope/attention
-├── matmul*.comp, shared_ops.comp   shared Vulkan compute shaders
+├── substrate/                  ★ the C substrate — one home for all of it:
+│   ├── cheetah_platform.h      the platform layer: every OS difference lives here (mmap/fsync/clock wrappers; Win32 + POSIX branches) — call sites carry no #ifdefs
+│   ├── platform/               the Win32 dirent shim
+│   ├── cheetah_init.c/.h       native model preparation (init) + manifest/units writers
+│   ├── cheetah_memory.c/.h     Ant C manager: units index, tier bookkeeping (metadata)
+│   ├── cheetah_vulkan.c/.h     Vulkan substrate: device init, VRAM pool, matmul/rope/attention
+│   └── shaders/                shared Vulkan compute shaders (matmul*, shared_ops)
 ├── src/
 │   ├── main.rs                 CLI dispatch (init/chat/serve/inspect/context) + Ant settings resolution
 │   ├── hub.rs                  `hub` feature: HF repo downloads (models API, Range-resume, sha256,

@@ -7,7 +7,7 @@ original license header in the source file.
 
 Vendored from [tronkko/dirent](https://github.com/tronkko/dirent)
 (`include/dirent.h`), used by the C substrate's Windows build
-(`platform/dirent.h`). Distributed under the MIT license:
+(`substrate/platform/dirent.h`). Distributed under the MIT license:
 
 The MIT License (MIT)
 

@@ -61,22 +61,24 @@ const OPS_REGISTRY: RegistrySpec = RegistrySpec {
 };
 
 fn main() {
-    println!("cargo:rerun-if-changed=cheetah_init.c");
-    println!("cargo:rerun-if-changed=cheetah_init.h");
-    println!("cargo:rerun-if-changed=cheetah_color.h");
-    println!("cargo:rerun-if-changed=cheetah_vulkan.c");
-    println!("cargo:rerun-if-changed=cheetah_vulkan.h");
-    println!("cargo:rerun-if-changed=cheetah_memory.c");
-    println!("cargo:rerun-if-changed=cheetah_memory.h");
-    println!("cargo:rerun-if-changed=matmul.comp");
-    println!("cargo:rerun-if-changed=matmul_bf16.comp");
-    println!("cargo:rerun-if-changed=matmul_gemv_f32.comp");
-    println!("cargo:rerun-if-changed=matmul_gemv_bf16.comp");
-    println!("cargo:rerun-if-changed=matmul_gemv_q8.comp");
-    println!("cargo:rerun-if-changed=matmul_gemv_q4.comp");
-    println!("cargo:rerun-if-changed=matmul_q8.comp");
-    println!("cargo:rerun-if-changed=matmul_q4.comp");
-    println!("cargo:rerun-if-changed=shared_ops.comp");
+    println!("cargo:rerun-if-changed=substrate/cheetah_init.c");
+    println!("cargo:rerun-if-changed=substrate/cheetah_init.h");
+    println!("cargo:rerun-if-changed=substrate/cheetah_color.h");
+    println!("cargo:rerun-if-changed=substrate/cheetah_vulkan.c");
+    println!("cargo:rerun-if-changed=substrate/cheetah_vulkan.h");
+    println!("cargo:rerun-if-changed=substrate/cheetah_memory.c");
+    println!("cargo:rerun-if-changed=substrate/cheetah_memory.h");
+    println!("cargo:rerun-if-changed=substrate/cheetah_platform.h");
+    println!("cargo:rerun-if-changed=substrate/platform");
+    println!("cargo:rerun-if-changed=substrate/shaders/matmul.comp");
+    println!("cargo:rerun-if-changed=substrate/shaders/matmul_bf16.comp");
+    println!("cargo:rerun-if-changed=substrate/shaders/matmul_gemv_f32.comp");
+    println!("cargo:rerun-if-changed=substrate/shaders/matmul_gemv_bf16.comp");
+    println!("cargo:rerun-if-changed=substrate/shaders/matmul_gemv_q8.comp");
+    println!("cargo:rerun-if-changed=substrate/shaders/matmul_gemv_q4.comp");
+    println!("cargo:rerun-if-changed=substrate/shaders/matmul_q8.comp");
+    println!("cargo:rerun-if-changed=substrate/shaders/matmul_q4.comp");
+    println!("cargo:rerun-if-changed=substrate/shaders/shared_ops.comp");
     println!("cargo:rerun-if-changed=src/chat");
     println!("cargo:rerun-if-changed=src/chat/registrations");
     println!("cargo:rerun-if-changed=src/chat/precision");
@@ -84,9 +86,9 @@ fn main() {
     println!("cargo:rerun-if-changed=src/chat/ops/shaders");
 
     cc::Build::new()
-        .file("cheetah_init.c")
-        .file("cheetah_memory.c")
-        .include(".")
+        .file("substrate/cheetah_init.c")
+        .file("substrate/cheetah_memory.c")
+        .include("substrate")
         .warnings(true)
         .extra_warnings(true)
         .compile("cheetah_init");
@@ -221,55 +223,55 @@ fn discover_shaders(directories: &[&Path]) -> Vec<ShaderSource> {
     let mut sources = vec![
         ShaderSource {
             name: "matmul".into(),
-            source: PathBuf::from("matmul.comp"),
+            source: PathBuf::from("substrate/shaders/matmul.comp"),
             output: "matmul.spv".into(),
             c_define: Some("CHEETAH_DEFAULT_MATMUL_SPV"),
         },
         ShaderSource {
             name: "matmul_q8".into(),
-            source: PathBuf::from("matmul_q8.comp"),
+            source: PathBuf::from("substrate/shaders/matmul_q8.comp"),
             output: "matmul_q8.spv".into(),
             c_define: Some("CHEETAH_DEFAULT_MATMUL_Q8_SPV"),
         },
         ShaderSource {
             name: "matmul_q4".into(),
-            source: PathBuf::from("matmul_q4.comp"),
+            source: PathBuf::from("substrate/shaders/matmul_q4.comp"),
             output: "matmul_q4.spv".into(),
             c_define: Some("CHEETAH_DEFAULT_MATMUL_Q4_SPV"),
         },
         ShaderSource {
             name: "matmul_bf16".into(),
-            source: PathBuf::from("matmul_bf16.comp"),
+            source: PathBuf::from("substrate/shaders/matmul_bf16.comp"),
             output: "matmul_bf16.spv".into(),
             c_define: Some("CHEETAH_DEFAULT_MATMUL_BF16_SPV"),
         },
         ShaderSource {
             name: "matmul_gemv_f32".into(),
-            source: PathBuf::from("matmul_gemv_f32.comp"),
+            source: PathBuf::from("substrate/shaders/matmul_gemv_f32.comp"),
             output: "matmul_gemv_f32.spv".into(),
             c_define: Some("CHEETAH_DEFAULT_MATMUL_GEMV_F32_SPV"),
         },
         ShaderSource {
             name: "matmul_gemv_bf16".into(),
-            source: PathBuf::from("matmul_gemv_bf16.comp"),
+            source: PathBuf::from("substrate/shaders/matmul_gemv_bf16.comp"),
             output: "matmul_gemv_bf16.spv".into(),
             c_define: Some("CHEETAH_DEFAULT_MATMUL_GEMV_BF16_SPV"),
         },
         ShaderSource {
             name: "matmul_gemv_q8".into(),
-            source: PathBuf::from("matmul_gemv_q8.comp"),
+            source: PathBuf::from("substrate/shaders/matmul_gemv_q8.comp"),
             output: "matmul_gemv_q8.spv".into(),
             c_define: Some("CHEETAH_DEFAULT_MATMUL_GEMV_Q8_SPV"),
         },
         ShaderSource {
             name: "matmul_gemv_q4".into(),
-            source: PathBuf::from("matmul_gemv_q4.comp"),
+            source: PathBuf::from("substrate/shaders/matmul_gemv_q4.comp"),
             output: "matmul_gemv_q4.spv".into(),
             c_define: Some("CHEETAH_DEFAULT_MATMUL_GEMV_Q4_SPV"),
         },
         ShaderSource {
             name: "shared_ops".into(),
-            source: PathBuf::from("shared_ops.comp"),
+            source: PathBuf::from("substrate/shaders/shared_ops.comp"),
             output: "shared_ops.spv".into(),
             c_define: Some("CHEETAH_DEFAULT_SHARED_OPS_SPV"),
         },
@@ -369,8 +371,8 @@ fn compile_vulkan(shaders: &[ShaderSource]) {
         .define("_CRT_SECURE_NO_WARNINGS", "1");
     let mut definitions = Vec::new();
     build
-        .file("cheetah_vulkan.c")
-        .include(".")
+        .file("substrate/cheetah_vulkan.c")
+        .include("substrate")
         .warnings(true)
         .extra_warnings(true);
 

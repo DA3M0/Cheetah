@@ -7,11 +7,11 @@
 //!
 //! This crate is primarily a binary; the only library module exposed here
 //! is `native`, which wraps the FFI surface of the three `cheetah_*.c`
-//! translation units:
+//! translation units (all under `substrate/`):
 //!
-//! - `cheetah_init.c`   — model preparation (safetensors → aligned
+//! - `substrate/cheetah_init.c`   — model preparation (safetensors → aligned
 //!   shards / manifest / units)
-//! - `cheetah_memory.c` — Ant C manager (units index and tier bookkeeping)
-//! - `cheetah_vulkan.c` — Vulkan substrate (device init, VRAM pool, operators)
+//! - `substrate/cheetah_memory.c` — Ant C manager (units index and tier bookkeeping)
+//! - `substrate/cheetah_vulkan.c` — Vulkan substrate (device init, VRAM pool, operators)
 
 pub mod native;
