@@ -9,7 +9,9 @@
 //! reports `CHEETAH_MATMUL_BF16_SPV` as its shader override and format
 //! code 2 (the shared_ops encoding; bf16 uses 3). On the native side the
 //! gemv decodes IEEE half per row into f32 scratch and accumulates in f32 —
-//! the standard mixed-precision dot, not a storage conversion.
+//! the standard mixed-precision dot, not a storage conversion; chunked
+//! prefill rides the batched blocked path (`native/ops::gemm`), which
+//! decodes each row once per token group and is bit-exact with the gemv.
 
 #[cfg(feature = "vulkan")]
 use super::u16_view;

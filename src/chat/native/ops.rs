@@ -374,16 +374,19 @@ const ATTENTION_PARALLEL_MIN_CACHE: usize = 384;
 /// Row-parallel matrix-matrix `Y = X · Wᵀ` over stored-precision weight bytes:
 /// `x` is `[n, cols]` row-major and `y` is `[n, rows]` row-major.
 ///
-/// BF16 (the prepared-model dtype) is where chunked prefill gets its win: the
-/// weight bytes stream from RAM once per batch instead of once per token.
-/// Blocking is two-level — rayon owns `[GEMM_BLOCK_ROWS, n]` row-block
-/// slices of a transposed scratch, and inside each block the tokens are
-/// walked in `GEMM_TOKEN_GROUP`-sized groups through a multi-token AVX2
-/// kernel, so the weight block lives in L2 while each 4-token x group lives
-/// in L1 (at Qwen widths the full stacked x is far bigger than a mobile
-/// L2 — a naive row-major loop re-reads it from L3 once per weight row and
-/// gives every cache win back). Every other dtype (and `n == 1`) runs the
-/// existing per-token [`gemv`] unchanged, so non-bf16 paths lose nothing.
+/// BF16 (the prepared-model dtype) and F16 (the original-precision
+/// checkpoints) are where chunked prefill gets its win: the weight bytes
+/// stream from RAM once per batch instead of once per token. Blocking is
+/// two-level — rayon owns `[GEMM_BLOCK_ROWS, n]` row-block slices of a
+/// transposed scratch, and inside each block the tokens are walked in
+/// `GEMM_TOKEN_GROUP`-sized groups, so the weight block lives in L2 while
+/// each 4-token x group lives in L1 (at Qwen widths the full stacked x is
+/// far bigger than a mobile L2 — a naive row-major loop re-reads it from L3
+/// once per weight row and gives every cache win back). BF16 runs the
+/// multi-token AVX2 fused kernel; F16 decodes each row once per token group
+/// into the block's f32 scratch and dots with [`dot_f32`]. Every other
+/// dtype (and `n == 1`) runs the existing per-token [`gemv`] unchanged, so
+/// non-batched paths lose nothing.
 ///
 /// Bit-exactness with the per-token path: every output element is a dot of
 /// the same weight row against the same input row with the same accumulation
@@ -400,7 +403,7 @@ pub fn gemm(
 ) {
     assert_eq!(x.len(), n * cols, "gemm input width mismatch");
     assert_eq!(y.len(), n * rows, "gemm output width mismatch");
-    if n == 1 || !matches!(dtype, WeightDType::Bf16) {
+    if n == 1 || !matches!(dtype, WeightDType::Bf16 | WeightDType::F16) {
         for index in 0..n {
             gemv(
                 weight,
@@ -420,14 +423,14 @@ pub fn gemm(
     let mut y_t = vec![0f32; rows * n];
     let block_rows = GEMM_BLOCK_ROWS.min(rows);
     if rows <= block_rows {
-        gemm_row_block(weight, cols, x, n, 0, rows, &mut y_t);
+        gemm_row_block(weight, dtype, cols, x, n, 0, rows, &mut y_t);
     } else {
         y_t.par_chunks_mut(block_rows * n)
             .enumerate()
             .for_each(|(chunk, out)| {
                 let row_start = chunk * block_rows;
                 let rows_in_block = out.len() / n;
-                gemm_row_block(weight, cols, x, n, row_start, rows_in_block, out);
+                gemm_row_block(weight, dtype, cols, x, n, row_start, rows_in_block, out);
             });
     }
     // Transpose the scratch `[rows][n]` into the caller's `[n][rows]` layout.
@@ -445,6 +448,7 @@ pub fn gemm(
 /// across all token groups.
 fn gemm_row_block(
     weight: &[u8],
+    dtype: WeightDType,
     cols: usize,
     x: &[f32],
     n: usize,
@@ -452,6 +456,10 @@ fn gemm_row_block(
     block_rows: usize,
     out: &mut [f32],
 ) {
+    if matches!(dtype, WeightDType::F16) {
+        return gemm_row_block_f16(weight, cols, x, n, row_start, block_rows, out);
+    }
+    debug_assert!(matches!(dtype, WeightDType::Bf16));
     let row_stride = cols * WeightDType::Bf16.element_size();
     for token_start in (0..n).step_by(GEMM_TOKEN_GROUP) {
         let token_count = GEMM_TOKEN_GROUP.min(n - token_start);
@@ -466,6 +474,39 @@ fn gemm_row_block(
                 token_count,
                 &mut out_row[token_start..token_start + token_count],
             );
+        }
+    }
+}
+
+/// One F16 row-block against all `n` tokens: each weight row's half lanes
+/// are decoded once per token group into the block's f32 scratch (the
+/// per-token loop decoded the same row once per token — the decode was the
+/// slow path's dominant term), then dotted against the group's inputs with
+/// the same [`dot_f32`] the per-token path runs. The batching changes only
+/// the loop order, never the math: bit-exact with the per-row [`gemv`] by
+/// construction, the same contract the bf16 block holds.
+fn gemm_row_block_f16(
+    weight: &[u8],
+    cols: usize,
+    x: &[f32],
+    n: usize,
+    row_start: usize,
+    block_rows: usize,
+    out: &mut [f32],
+) {
+    let row_stride = cols * WeightDType::F16.element_size();
+    let mut scratch = vec![0f32; cols];
+    for token_start in (0..n).step_by(GEMM_TOKEN_GROUP) {
+        let token_count = GEMM_TOKEN_GROUP.min(n - token_start);
+        for index_in_block in 0..block_rows {
+            let row = row_start + index_in_block;
+            let row_bytes = &weight[row * row_stride..(row + 1) * row_stride];
+            dequant_row(row_bytes, WeightDType::F16, &mut scratch);
+            let out_row = &mut out[index_in_block * n..(index_in_block + 1) * n];
+            for token in 0..token_count {
+                let x_row = &x[(token_start + token) * cols..(token_start + token + 1) * cols];
+                out_row[token_start + token] = dot_f32(&scratch, x_row);
+            }
         }
     }
 }
@@ -3071,7 +3112,7 @@ impl OpsToolbox {
                 precision::format_label(format_id)
             )
         })?;
-        if matches!(dtype, WeightDType::Bf16) {
+        if matches!(dtype, WeightDType::Bf16 | WeightDType::F16) {
             gemm(bytes, dtype, rows, cols, x, n, y);
         } else {
             for index in 0..n {
@@ -3947,6 +3988,55 @@ mod tests {
                 &mut y_gemv,
             );
             assert_eq!(&y_f32[token * rows..(token + 1) * rows], &y_gemv[..]);
+        }
+    }
+
+    /// The F16 blocked path: bit-exact with the per-row gemv (the same
+    /// dequant + `dot_f32` per element, only the loop order differs), and it
+    /// exercises the parallel row-block path (`rows` > `GEMM_BLOCK_ROWS`)
+    /// plus a ragged token-group tail (`n` % `GEMM_TOKEN_GROUP` ≠ 0).
+    #[test]
+    fn gemm_f16_matches_per_row_gemv_bit_exact() {
+        let rows = GEMM_BLOCK_ROWS * 2 + 3;
+        let cols = 8usize;
+        let n = 7usize;
+        let weight: Vec<f32> = (0..rows * cols)
+            .map(|index| ((index * 37 % 23) as f32 - 11.0) / 8.0)
+            .collect();
+        let mut weight_f16 = Vec::with_capacity(rows * cols * 2);
+        for value in &weight {
+            let bits = half::f16::from_f32(*value).to_bits();
+            weight_f16.extend_from_slice(&bits.to_le_bytes());
+        }
+        let x: Vec<f32> = (0..n * cols)
+            .map(|index| ((index * 11 % 17) as f32 - 8.0) / 4.0)
+            .collect();
+
+        let mut y_gemm = vec![0f32; n * rows];
+        gemm(
+            &weight_f16,
+            WeightDType::F16,
+            rows,
+            cols,
+            &x,
+            n,
+            &mut y_gemm,
+        );
+        for token in 0..n {
+            let mut y_gemv = vec![0f32; rows];
+            gemv(
+                &weight_f16,
+                WeightDType::F16,
+                rows,
+                cols,
+                &x[token * cols..(token + 1) * cols],
+                &mut y_gemv,
+            );
+            assert_eq!(
+                &y_gemm[token * rows..(token + 1) * rows],
+                &y_gemv[..],
+                "token {token}: the f16 gemm must equal the per-token gemv bit for bit"
+            );
         }
     }
 

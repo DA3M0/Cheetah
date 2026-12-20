@@ -2305,6 +2305,51 @@ mod forward_tests {
             (rows * cols * n) as f64 / gemv_s / 1e9
         );
 
+        // F16 对照：同一矩阵转成 IEEE half，计时阻塞路径 vs 逐 token
+        // gemv —— F16 prefill 慢路径的算子级验收基准（每 token 组解码
+        // 一次替代每 token 解码一次）。
+        let mut weight_f16 = Vec::with_capacity(rows * cols * 2);
+        for pair in weight.chunks_exact(2) {
+            let value = f32::from_bits((u16::from_le_bytes([pair[0], pair[1]]) as u32) << 16);
+            weight_f16.extend_from_slice(&half::f16::from_f32(value).to_bits().to_le_bytes());
+        }
+        let started = std::time::Instant::now();
+        for _ in 0..rounds {
+            ops::gemm(
+                &weight_f16,
+                crate::chat::native::store::WeightDType::F16,
+                rows,
+                cols,
+                &x,
+                n,
+                &mut y,
+            );
+        }
+        let f16_gemm_s = started.elapsed().as_secs_f64() / rounds as f64;
+        println!(
+            "f16 gemm {rows}x{cols} n={n}: {f16_gemm_s:.4}s per call = {:.1} GMACs/s effective",
+            (rows * cols * n) as f64 / f16_gemm_s / 1e9
+        );
+        let started = std::time::Instant::now();
+        for _ in 0..rounds {
+            for token in 0..n {
+                ops::gemv(
+                    &weight_f16,
+                    crate::chat::native::store::WeightDType::F16,
+                    rows,
+                    cols,
+                    &x[token * cols..(token + 1) * cols],
+                    &mut y[token * rows..(token + 1) * rows],
+                );
+            }
+        }
+        let f16_gemv_s = started.elapsed().as_secs_f64() / rounds as f64;
+        println!(
+            "f16 gemv 256x({rows}x{cols}): {f16_gemv_s:.4}s per batch = {:.1} GMACs/s effective (the batched path is {:.2}x faster)",
+            (rows * cols * n) as f64 / f16_gemv_s / 1e9,
+            f16_gemv_s / f16_gemm_s
+        );
+
         // Q8 对照：同一矩阵量化成注册缓冲布局（rows 项 f32 scale 头 +
         // 行主 int8 码，补齐到 4 字节），与 bf16 gemm 同形状计时 ——
         // L2 "Q8 prefill 病态" 的算子级验收基准（BENCHMARKS.md 发现 2）。
