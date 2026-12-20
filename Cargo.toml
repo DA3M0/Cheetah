@@ -55,6 +55,15 @@ avx2 = []
 avx512 = ["avx2"]
 avx512-vnni = ["avx512"]
 avx-vnni = ["avx2"]
+# The Sapphire Rapids+/Zen 5 extensions (the symmetric audit added them —
+# the ARM side's fp16/bf16/i8mm counterparts):
+# avx512-fp16 = ["avx512"]  (the FP16 arithmetic — the F16 checkpoint compute)
+# avx512-bf16 = ["avx512"]  (the BF16 conversion + dot product)
+# amx-int8 = []             (the TILE matrix multiply — a DIFFERENT kernel class
+#                            than SIMD: the LDTILECFG + tile load/store/matmul;
+#                            Xeon Sapphire Rapids+, the client partial — the
+#                            server quantized-GEMM accelerator, the i8mm
+#                            counterpart)
 
 # ── The ARM performance tiers (2.0 — Part Q) ───────────────────────────
 # The full aarch64 extension map for our workload — SIX tiers (the x86
