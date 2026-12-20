@@ -79,6 +79,13 @@ huggingface-cli download Qwen/Qwen2.5-0.5B-Instruct --local-dir /tmp/qwen-0.5b
 # Prepare it for the native backend
 cheetah init /tmp/qwen-0.5b /tmp/qwen-0.5b-prepared
 
+# ── Peak-performance build (recommended for known hardware) ──────────
+# The tier features + the native targeting: the whole crate compiles for
+# YOUR CPU (the auto-vectorization + the guaranteed instructions). The
+# resulting binary requires that CPU. Without the tier features the
+# build stays runtime-dispatched (runs everywhere, ~85-95% of peak).
+RUSTFLAGS="-C target-cpu=native" cargo build --release --features avx2
+
 # Chat with the prepared model
 cheetah /tmp/qwen-0.5b-prepared
 ```
@@ -130,6 +137,18 @@ Key variables (full list in [docs/CODEBASE.md](docs/CODEBASE.md) §4):
 | `CHEETAH_VK_DEVICE_KV` | `1` / `0` | `1` (Vulkan device-resident KV cache: rows append on-device and attention binds the persistent buffers; `0` = legacy host-mirror cache) |
 | `CHEETAH_VK_PROFILE` | `1` / `0` | off (print per-op dispatch/submit/byte-traffic/fence-wait statistics at Vulkan shutdown) |
 | `CHEETAH_VK_DEVICE` | name substring | unset (first eligible device) — pin a device on multi-GPU hosts: `Intel`, `NVIDIA`, `Radeon`… |
+
+### The distribution philosophy
+
+**Source-first**: the self-compiled build (the tier features +
+`-C target-cpu=native`) is the PEAK-performance path — the
+machine-targeted compilation beats the generic binaries by ~5-15% (the
+kernels are per-function optimized either way; the generic code's
+auto-vectorization is the difference). `cargo install` (crates.io,
+planned) gives the Rust users the self-compiled performance with the
+version-discovery convenience. The pre-built binaries are the deferred
+convenience option (the shader-embedding prerequisite noted in the
+release-engineering issue).
 
 ### Structured output (JSON mode)
 
