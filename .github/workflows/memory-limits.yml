@@ -29,7 +29,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        repo: [Qwen/Qwen2.5-0.5B-Instruct, Qwen/Qwen2.5-1.5B-Instruct, Qwen/Qwen3-4B, Qwen/Qwen2.5-7B-Instruct, Qwen/Qwen3-8B]
+        # The comparison set (0.5B/1.5B/4B — every row has a llama.cpp
+        # counterpart). The 7B/8B LOAD rows were measured and recorded in
+        # BENCHMARKS.md (c66ed86); re-add Qwen/Qwen2.5-7B-Instruct +
+        # Qwen/Qwen3-8B to re-verify them (each re-downloads ~15-16 GB).
+        repo: [Qwen/Qwen2.5-0.5B-Instruct, Qwen/Qwen2.5-1.5B-Instruct, Qwen/Qwen3-4B]
         precision: [bf16, q8, q4]
     env:
       CAP_GB: ${{ inputs.cap_gb || 8 }}
@@ -102,3 +106,83 @@ jobs:
       - name: The verdict row
         run: |
           echo "| ${{ matrix.repo }} | ${{ matrix.precision }} | ${CAP_GB}G | ${PEAK_GB} GB | $SPEED | $VERDICT |" >> "$GITHUB_STEP_SUMMARY"
+
+  # The structural comparison: llama.cpp's runtime format IS its disk
+  # format (the GGUF mmap), so its load peak should sit at the GGUF size;
+  # cheetah's runtime quantization peaks at the bf16 size. The same byte
+  # width, the same cgroup, the same meter — the 2x question, answered.
+  llama-memory:
+    name: llama.cpp ${{ matrix.repo }} @ ${{ matrix.guf }} under ${{ inputs.cap_gb || 8 }}G
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { repo: Qwen/Qwen2.5-0.5B-Instruct-GGUF, guf: f16,   pattern: '*f16*' }
+          - { repo: Qwen/Qwen2.5-0.5B-Instruct-GGUF, guf: q8_0,  pattern: '*q8_0*' }
+          - { repo: Qwen/Qwen2.5-1.5B-Instruct-GGUF, guf: f16,   pattern: '*f16*' }
+          - repo: Qwen/Qwen2.5-1.5B-Instruct-GGUF
+            guf: q8_0
+            pattern: '*q8_0*'
+          - { repo: Qwen/Qwen3-4B-GGUF, guf: q8_0, pattern: '*Q8_0*' }
+    env:
+      CAP_GB: ${{ inputs.cap_gb || 8 }}
+    steps:
+      - name: Reclaim disk
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost || true
+
+      - name: Build llama.cpp (pinned to the BENCHMARKS commit, CPU only)
+        run: |
+          git clone https://github.com/ggml-org/llama.cpp /tmp/llama.cpp
+          git -C /tmp/llama.cpp checkout e43fe3ba5
+          cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build \
+            -DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF
+          cmake --build /tmp/llama.cpp/build --config Release -j4 --target llama-cli
+
+      - name: Download the official prebuilt GGUF
+        run: |
+          pip install -q huggingface_hub
+          mkdir -p ~/llama-gguf
+          huggingface-cli download '${{ matrix.repo }}' --include '${{ matrix.pattern }}' --local-dir ~/llama-gguf
+          GUF=$(find ~/llama-gguf -name '*.gguf' | head -1)
+          [ -n "$GUF" ] || { echo "no gguf matched the pattern"; exit 1; }
+          echo "GUF=$GUF" >> "$GITHUB_ENV"
+          du -h "$GUF"
+
+      - name: Install GNU time
+        run: sudo apt-get update && sudo apt-get install -y time
+
+      - name: The capped run
+        run: |
+          set +e
+          echo 'Hello' | sudo systemd-run --scope -p "MemoryMax=${CAP_GB}G" -p MemorySwapMax=0 \
+            /usr/bin/time -v \
+            /tmp/llama.cpp/build/bin/llama-cli -m "$GUF" -p 'Hello' -n 64 --temp 0 -t 4 -ngl 0 \
+            > /tmp/run.log 2> /tmp/time.log
+          STATUS=$?
+          set -e
+          echo "--- run log (tail) ---"; tail -3 /tmp/run.log || true
+          echo "--- time log (grep) ---"; grep -E 'Maximum resident|Command (exited|being)' /tmp/time.log || true
+
+          PEAK=$(grep 'Maximum resident' /tmp/time.log | grep -oE '[0-9]+' | tail -1 || echo 0)
+          PEAK_GB=$(awk -v kb="$PEAK" 'BEGIN { printf "%.2f", kb / 1024 / 1024 }')
+          SPEED=$(grep -oE '[0-9.]+ tokens per sec' /tmp/run.log | head -1 || echo 'n/a')
+          if [ "$STATUS" -eq 0 ] && grep -q 'generation timing\|tokens per sec\|eval time' /tmp/run.log; then
+            VERDICT="✅ generated under the cap"
+          elif [ "$STATUS" -eq 0 ]; then
+            VERDICT="⚠️ exited WITHOUT generating"
+          elif grep -qiE 'out of memory|cannot allocate|failed to allocate' /tmp/run.log /tmp/time.log; then
+            VERDICT="❌ allocation failure under the cap"
+          elif [ "$STATUS" -ge 128 ]; then
+            VERDICT="❌ killed under the cap (OOM)"
+          else
+            VERDICT="❌ failed (exit $STATUS)"
+          fi
+          echo "VERDICT=$VERDICT" >> "$GITHUB_ENV"
+          echo "PEAK_GB=$PEAK_GB" >> "$GITHUB_ENV"
+          echo "SPEED=$SPEED" >> "$GITHUB_ENV"
+
+      - name: The verdict row
+        run: |
+          echo "| ${{ matrix.repo }} (llama.cpp) | ${{ matrix.guf }} | ${CAP_GB}G | ${PEAK_GB} GB | $SPEED | $VERDICT |" >> "$GITHUB_STEP_SUMMARY"
