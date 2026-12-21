@@ -66,6 +66,11 @@ pub struct ChatOptions {
     /// sampling. Driven by the serve response_format's json_object.
     #[serde(default)]
     pub response_format_json: bool,
+    /// The speculative draft model (L6, `--draft`): a smaller same-tokenizer
+    /// checkpoint (the same family's reduced size). Greedy decoding only;
+    /// the plain loop runs for sampled requests.
+    #[serde(default)]
+    pub draft: Option<String>,
 }
 
 impl Default for ChatOptions {
@@ -92,4 +97,5 @@ pub const DEFAULT_CHAT_OPTIONS: ChatOptions = ChatOptions {
     seed: None,
     system: None,
     response_format_json: false,
+    draft: None,
 };

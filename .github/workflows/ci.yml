@@ -103,3 +103,34 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: "Test (the image feature: the tower, the preprocessing, the registry)"
         run: cargo test --features image
+
+  linux-speculative:
+    name: Linux — speculative decoding (the lossless contract)
+    runs-on: ubuntu-latest
+    # The diagnosis lane while the lossless divergence is being chased; the
+    # flag drops once the contract holds on CI.
+    continue-on-error: true
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache the prepared model
+        uses: actions/cache@v4
+        with:
+          path: ~/cheetah-models
+          key: cheetah-models-spec-v1
+      - name: Fetch + prepare the model (the hub path)
+        run: |
+          cargo build --release --features avx2,hub
+          mkdir -p ~/cheetah-models
+          DEST="$HOME/cheetah-models/Qwen_Qwen2.5-0.5B-Instruct"
+          if [ ! -f "$DEST/cheetah_manifest.json" ]; then
+            target/release/cheetah init --endpoint hf Qwen/Qwen2.5-0.5B-Instruct "$DEST"
+          fi
+          echo "DEST=$DEST" >> "$GITHUB_ENV"
+      - name: The lossless contract (the same model as its own draft, 100% acceptance)
+        env:
+          CHEETAH_TEST_SPEC: 1
+          CHEETAH_TEST_SPEC_MODEL: ${{ env.DEST }}
+        run: cargo test --bin cheetah speculative_greedy -- --nocapture

@@ -1968,6 +1968,68 @@ mod forward_tests {
         );
     }
 
+    /// 截断回滚 parity（投机解码 L6 的契约）：prefill [1..8] 后 `kv_truncate`
+    /// 到 5，再以 offset=5 续算 [6,7,8]，最终 logits 必须与全量 prefill 逐比特
+    /// 一致——验证轮追加整个草稿跨度、截断到已接受前缀之后，续算不得携带
+    /// 任何被拒绝位置的历史。
+    #[test]
+    fn kv_truncate_continuation_matches_full_prefill_bit_exact() {
+        let fixture = Fixture::new("kv_truncate", FeedForward::Dense, true);
+        let cfg = dense_config(0);
+
+        let mut truncated = LlamaNative::with_store(cfg.clone(), Arc::clone(&fixture.store));
+        truncated.forward(&[1, 2, 3, 4, 5, 6, 7, 8], 0).unwrap();
+        assert_eq!(truncated.ctx.kv_len(0), 8);
+        truncated.ctx.kv_truncate(5);
+        assert_eq!(truncated.ctx.kv_len(0), 5, "截断应丢弃 5 之后的位置");
+        let logits_continued = truncated.forward(&[6, 7, 8], 5).unwrap();
+
+        let mut fresh = LlamaNative::with_store(cfg, Arc::clone(&fixture.store));
+        let logits_full = fresh.forward(&[1, 2, 3, 4, 5, 6, 7, 8], 0).unwrap();
+
+        assert_eq!(
+            logits_continued, logits_full,
+            "截断 + 续算必须与全量 prefill 比特一致"
+        );
+    }
+
+    /// 验证前向 parity（投机解码 L6）：`forward_verify` 的每一行必须与
+    /// 逐位置前向的 logits 逐比特一致——批量验证的数学契约（分块路径与
+    /// 逐位置路径已文档化为比特一致，逐行 norm + lm_head 亦同）。
+    #[test]
+    fn forward_verify_rows_match_per_position_forwards_bit_exact() {
+        let fixture = Fixture::new("forward_verify", FeedForward::Dense, true);
+        let cfg = dense_config(0);
+
+        let mut spec = LlamaNative::with_store(cfg.clone(), Arc::clone(&fixture.store));
+        spec.forward(&[1, 2, 3, 4], 0).unwrap();
+        let flat = spec.forward_verify(&[5, 6, 7], 4).unwrap();
+        let vocab = flat.len() / 3;
+        assert_eq!(flat.len(), 3 * vocab, "verify 应返回 [n, vocab] 的平铺 logits");
+
+        // 逐位置对照：同一上下文，逐 token 前向。
+        let mut per = LlamaNative::with_store(cfg, Arc::clone(&fixture.store));
+        per.forward(&[1, 2, 3, 4], 0).unwrap();
+        let l5 = per.forward(&[5], 4).unwrap();
+        let l6 = per.forward(&[6], 5).unwrap();
+        let l7 = per.forward(&[7], 6).unwrap();
+        assert_eq!(
+            &flat[0..vocab],
+            &l5[..],
+            "verify 行 0 必须与逐位置前向比特一致"
+        );
+        assert_eq!(
+            &flat[vocab..2 * vocab],
+            &l6[..],
+            "verify 行 1 必须与逐位置前向比特一致"
+        );
+        assert_eq!(
+            &flat[2 * vocab..],
+            &l7[..],
+            "verify 行 2 必须与逐位置前向比特一致"
+        );
+    }
+
     /// Builds a llama fixture decoder whose KV cache runs in Q8 mode,
     /// bypassing the process-wide `CHEETAH_KV_Q8` selector so f32 and Q8
     /// decoders can coexist in one test run.

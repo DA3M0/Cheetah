@@ -422,6 +422,10 @@ pub fn parse_serve_args(
                 index += 1;
                 options.system = Some(parse_text_option(args, index, "--system")?);
             }
+            "--draft" => {
+                index += 1;
+                options.draft = Some(parse_text_option(args, index, "--draft")?);
+            }
             "--mcp-server" => {
                 index += 1;
                 mcp.add_server(parse_text_option(args, index, "--mcp-server")?.as_str());

@@ -2503,6 +2503,25 @@ impl KvCache {
         self.len = 0;
     }
 
+    /// Drops cached rows beyond `positions` (the speculative-decoding
+    /// rollback: the verify round appended the whole drafted span; only the
+    /// accepted prefix survives). Capacity is kept — the cache never shrinks
+    /// — and appending after a truncate is bit-equivalent to never having
+    /// appended the dropped rows (the caches are pure appends).
+    fn truncate(&mut self, positions: usize) {
+        if positions >= self.len {
+            return;
+        }
+        match &mut self.storage {
+            KvStorage::F32(values) => values.truncate(positions * self.kv_dim),
+            KvStorage::Q8 { codes, scales } => {
+                codes.truncate(positions * self.kv_dim);
+                scales.truncate(positions * self.kv_heads);
+            }
+        }
+        self.len = positions;
+    }
+
     /// Reserve capacity for `positions` total cached rows (never shrinks).
     fn reserve(&mut self, positions: usize) {
         match &mut self.storage {
@@ -3613,6 +3632,15 @@ impl OpsToolbox {
     pub(crate) fn clear_kv(&mut self) {
         for cache in self.kv_k.iter_mut().chain(self.kv_v.iter_mut()) {
             cache.clear();
+        }
+    }
+
+    /// Drops every layer's KV rows beyond `positions` (the
+    /// speculative-decoding rollback). Capacity is kept; the next append
+    /// reuses the dropped span and is bit-equivalent to a fresh append.
+    pub(crate) fn kv_truncate(&mut self, positions: usize) {
+        for cache in self.kv_k.iter_mut().chain(self.kv_v.iter_mut()) {
+            cache.truncate(positions);
         }
     }
 

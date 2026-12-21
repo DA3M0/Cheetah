@@ -148,6 +148,25 @@ pub(crate) trait ModelForward: ModelForwardClone + Send {
         let _ = (snapshot, positions);
         false
     }
+    /// Drops this runtime's KV rows beyond `positions` (the
+    /// speculative-decoding rollback: the verify round appended the whole
+    /// drafted span; only the accepted prefix survives). `false` when the
+    /// backend cannot truncate — the speculative path is unavailable and
+    /// the engine stays on the plain decode loop.
+    fn kv_truncate(&mut self, positions: usize) -> bool {
+        let _ = positions;
+        false
+    }
+    /// The speculative-verification forward (L6): run `tokens` (the drafted
+    /// span) at `offset` and return the FLATTENED per-position logits
+    /// `[tokens.len(), vocab]` — row j is the distribution for the position
+    /// AFTER input j, which is what verifies drafted token j+1. The span's
+    /// KV rows all append (the caller truncates to the accepted prefix).
+    /// Default: a clean error — the speculative path gates on this.
+    fn forward_verify(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
+        let _ = (tokens, offset);
+        Err("this backend does not support the speculative verification forward".to_string())
+    }
     /// Ant: real tier transitions on backends that own mmap-backed weights
     /// (the native CPU backend); host-resident backends report None.
     fn as_ant_tier_control(&mut self) -> Option<&mut dyn AntTierControl> {

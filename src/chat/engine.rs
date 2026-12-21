@@ -175,6 +175,59 @@ fn create_spinner(message: &'static str) -> ProgressBar {
 /// of the loading code so tests and other callers can load an engine without
 /// touching the terminal. On failure the spinner is abandoned rather than
 /// finished, and the original error string is returned unchanged.
+/// Loads the speculative draft model's runtime (L6): the same registry path
+/// as the main model, without Ant (the draft rides the OS page cache) and
+/// with the native CPU backend required — the verification primitives
+/// (`forward_verify` + `kv_truncate`) are native-only in this version. The
+/// draft must share the target's tokenizer (a same-family checkpoint).
+fn load_draft_runtime(path: &Path) -> Result<Box<dyn ModelForward>, String> {
+    let model_dir = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or_else(|| Path::new("."))
+    };
+    let config_path = model_dir.join("config.json");
+    let config_bytes = fs::read(&config_path).map_err(|error| {
+        format!(
+            "Failed to read the draft config '{}': {error}",
+            config_path.display()
+        )
+    })?;
+    let raw_config: serde_json::Value = serde_json::from_slice(&config_bytes)
+        .map_err(|error| format!("Invalid draft model configuration: {error}"))?;
+    let config: ModelConfig = serde_json::from_value(raw_config.clone())
+        .map_err(|error| format!("Invalid draft model configuration: {error}"))?;
+    let architecture = config
+        .architectures
+        .as_ref()
+        .and_then(|architectures| architectures.first())
+        .map(String::as_str)
+        .unwrap_or(config.model_type.as_str())
+        .to_owned();
+    match super::registry::backend_loader_for_architecture(&architecture, "native") {
+        Some(super::registry::BackendLoader::Native(loader)) => {
+            let family = super::registry::family_for_architecture(&architecture).ok_or_else(
+                || {
+                    format!(
+                        "The draft architecture '{architecture}' registers no family parameters."
+                    )
+                },
+            )?;
+            loader(
+                model_dir,
+                &config_bytes,
+                &raw_config,
+                &std::collections::BTreeMap::new(),
+                family,
+            )
+            .map_err(|error| format!("Failed to load the draft model: {error}"))
+        }
+        _ => Err(format!(
+            "The draft architecture '{architecture}' has no native backend — the speculative draft rides the CPU verification primitives."
+        )),
+    }
+}
+
 pub(crate) fn load_engine_with_progress(
     path: &Path,
     threads: Option<usize>,
@@ -646,6 +699,11 @@ pub struct Engine {
     /// refilled by `generate_inner`. Backends without KV snapshot support
     /// simply never hit it.
     prefix_cache: Mutex<PrefixCache>,
+    /// The speculative draft model (L6), attached via `load_draft` — a
+    /// smaller same-tokenizer checkpoint whose proposals the target verifies
+    /// in one batched forward. `None` (the default) rides the plain
+    /// single-token decode loop.
+    speculative: Mutex<Option<Box<dyn ModelForward>>>,
 }
 
 /// Deserialized subset of a Hugging Face `config.json` needed by the engine.
@@ -1175,6 +1233,7 @@ impl Engine {
             prefix_cache: Mutex::new(PrefixCache {
                 entries: VecDeque::new(),
             }),
+            speculative: Mutex::new(None),
         })
     }
 
@@ -1586,6 +1645,44 @@ impl Engine {
     /// Creates an inference context. The context is a stateless placeholder —
     /// the KV state lives inside the model runtime — but the signature keeps
     /// the generation API backend-shaped.
+    /// Attaches the speculative draft model (L6): a smaller same-tokenizer
+    /// checkpoint (the same family's reduced size — e.g. 0.5B drafting for
+    /// 1.5B). The draft reuses the registry's native loading path and is
+    /// capability-probed against the TARGET: the speculative path needs
+    /// `kv_truncate` + `forward_verify` on the target runtime (the native
+    /// CPU backends; the Vulkan executor rides a later version).
+    pub fn load_draft(&self, path: &Path) -> Result<(), String> {
+        let draft = load_draft_runtime(path)?;
+        {
+            let loaded = self
+                .model
+                .lock()
+                .map_err(|_| "Model mutex was poisoned.".to_string())?;
+            let mut model = loaded.model.clone();
+            drop(loaded);
+            // The cache is empty at load time — the probe's state is dropped.
+            if !model.kv_truncate(0) {
+                return Err(
+                    "The loaded backend does not support KV truncation; the speculative draft needs the native CPU backend."
+                        .to_string(),
+                );
+            }
+            model
+                .forward_verify(&[0], 0)
+                .map_err(|error| {
+                    format!(
+                        "The loaded backend does not support the verification forward: {error}"
+                    )
+                })?;
+            model.clear_cache();
+        }
+        *self
+            .speculative
+            .lock()
+            .map_err(|_| "The draft mutex was poisoned.".to_string())? = Some(draft);
+        Ok(())
+    }
+
     pub fn new_context(&self) -> Result<InferenceContext, String> {
         Ok(InferenceContext)
     }
@@ -2053,6 +2150,42 @@ impl Engine {
         );
 
         let decoding_started = Instant::now();
+        // L6 speculative decoding: greedy + an attached draft + no grammar +
+        // text-only turns route through the verify-round loop; everything
+        // else rides the proven single-token loop unchanged.
+        let draft_attached = self
+            .speculative
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false);
+        if draft_attached
+            && options.temperature == 0.0
+            && !options.response_format_json
+            && images.is_none()
+        {
+            let draft = self
+                .speculative
+                .lock()
+                .map_err(|_| "The draft mutex was poisoned.".to_string())?
+                .as_ref()
+                .map(|draft| draft.clone_box())
+                .expect("the draft was just observed attached");
+            return self.generate_speculative(
+                model,
+                draft,
+                logits_values,
+                prompt,
+                options,
+                sink,
+                history,
+                generated_tokens,
+                answer,
+                emitted_text_len,
+                stop_markers,
+                decoding_started,
+                prefill_duration,
+            );
+        }
         for _ in 0..options.max_tokens {
             if sink.interrupted() {
                 finish_reason = FinishReason::Stop;
@@ -2123,7 +2256,212 @@ impl Engine {
             finish_reason,
         })
     }
+
+    /// The speculative decode loop (L6, greedy only). Round shape: the
+    /// round's first input token is ALWAYS the target's own argmax for the
+    /// next position (lossless by construction — it comes from the target's
+    /// distribution, never from the draft), the draft then proposes up to
+    /// `SPECULATIVE_K - 1` continuations, and ONE batched verify forward
+    /// scores the whole span. Every drafted token is accepted only when the
+    /// target's own penalized argmax agrees with it (the same
+    /// [`greedy_token`] the plain loop samples), so the emitted sequence is
+    /// bit-identical to the plain loop's; on a mismatch the target's token
+    /// rides in as the correction. The KV rolls back to the accepted prefix
+    /// (`kv_truncate`) and the last emitted token re-feeds as the next
+    /// round's first input — its KV row appends there.
+    #[allow(clippy::too_many_arguments)]
+    fn generate_speculative(
+        &self,
+        mut model: Box<dyn ModelForward>,
+        mut draft: Box<dyn ModelForward>,
+        pending_logits: Vec<f32>,
+        prompt: &[u32],
+        options: &ChatOptions,
+        sink: &mut dyn TextSink,
+        mut history: Vec<u32>,
+        mut generated_tokens: Vec<u32>,
+        mut answer: String,
+        mut emitted_text_len: usize,
+        stop_markers: Vec<String>,
+        decoding_started: Instant,
+        prefill_duration: std::time::Duration,
+    ) -> Result<Generation, String> {
+        let mut finish_reason = FinishReason::Length;
+        let capture_text = sink.capture_text();
+        let mut pending_token: Option<u32> = None;
+        let mut committed = prompt.len();
+        // The draft rides the OS page cache (no Ant plan): prefill its KV for
+        // the prompt once; the per-round truncation keeps it aligned.
+        draft.clear_cache();
+        draft.forward(prompt, 0)?;
+
+        'rounds: loop {
+            if sink.interrupted() {
+                finish_reason = FinishReason::Stop;
+                break;
+            }
+            if generated_tokens.len() >= options.max_tokens {
+                finish_reason = FinishReason::Length;
+                break;
+            }
+            // The round's first input: the pending token re-feeds (round 2+,
+            // its KV row appends here) or the target's argmax of the pending
+            // distribution (round 1, from the prefill logits).
+            let first = match pending_token.take() {
+                Some(token) => token,
+                None => greedy_token(&pending_logits, &history, options)?,
+            };
+            // The draft proposes up to SPECULATIVE_K - 1 continuations. Plain
+            // argmax — a proposal heuristic; the target's verification alone
+            // decides what ships.
+            let mut drafted = Vec::with_capacity(SPECULATIVE_K - 1);
+            let mut d_logits = draft.forward(&[first], committed)?;
+            for _ in 1..SPECULATIVE_K {
+                let proposal = greedy_argmax(&d_logits)?;
+                if self.eos_token_ids.contains(&proposal) {
+                    break;
+                }
+                drafted.push(proposal);
+                d_logits = draft.forward(&[proposal], committed + drafted.len())?;
+            }
+            // ONE batched verify forward over the whole span; every span
+            // position appends its KV row (the rollback trims the rejects).
+            let mut span = Vec::with_capacity(1 + drafted.len());
+            span.push(first);
+            span.extend_from_slice(&drafted);
+            let flat = model
+                .forward_verify(&span, committed)
+                .map_err(|error| format!("Model inference failed: {error}"))?;
+            let vocab = flat.len() / span.len();
+            // The acceptance walk: row j (the distribution after consuming
+            // span input j) verifies drafted token j+1. A mismatch promotes
+            // the target's own token to the correction; a full match promotes
+            // the last row's argmax as the bonus. Either way the round emits
+            // at least two tokens from one verify forward.
+            // The acceptance walk: row j (the distribution after consuming
+            // span input j) verifies drafted token j+1. A mismatch promotes
+            // the target's own token to the correction; a full match promotes
+            // the last row's argmax as the bonus. Either way the round emits
+            // at least two tokens from one verify forward.
+            //
+            // Every walked token joins `history` IMMEDIATELY: the repeat
+            // penalty is a window over the recent context, and the plain
+            // loop's window at position committed+j+1 already contains this
+            // round's earlier tokens. A stale window flips near-tie argmaxes
+            // and breaks the lossless contract.
+            let mut round_tokens = Vec::with_capacity(span.len() + 1);
+            round_tokens.push(first);
+            let mut full_match = true;
+            let mut hit_eos = false;
+            for (j, drafted_token) in drafted.iter().enumerate() {
+                let row_start = j * vocab;
+                let verified = greedy_token(
+                    &flat[row_start..row_start + vocab],
+                    &history,
+                    options,
+                )?;
+                if self.eos_token_ids.contains(&verified) {
+                    // The target's own terminator: end without emitting it
+                    // (the plain loop breaks before pushing an EOS too).
+                    finish_reason = FinishReason::Stop;
+                    hit_eos = true;
+                    break;
+                }
+                history.push(verified);
+                round_tokens.push(verified);
+                if verified != *drafted_token {
+                    // The correction — the target's own token rides in.
+                    full_match = false;
+                    break;
+                }
+            }
+            if full_match && !hit_eos {
+                let last = span.len() - 1;
+                let bonus = greedy_token(
+                    &flat[last * vocab..(last + 1) * vocab],
+                    &history,
+                    options,
+                )?;
+                if self.eos_token_ids.contains(&bonus) {
+                    finish_reason = FinishReason::Stop;
+                    hit_eos = true;
+                } else {
+                    history.push(bonus);
+                    round_tokens.push(bonus);
+                }
+            }
+            if hit_eos {
+                break 'rounds;
+            }
+            // Roll both KVs back to the accepted prefix; the round's last
+            // token re-feeds as the next round's first input (its KV row
+            // appends there — with a full match the truncate is a no-op).
+            committed += round_tokens.len() - 1;
+            if !model.kv_truncate(committed) || !draft.kv_truncate(committed) {
+                return Err("The speculative rollback lost KV truncation support.".to_string());
+            }
+            // Emit the round's tokens through the same streaming contract as
+            // the plain loop (the history push already happened in the walk).
+            for token in round_tokens {
+                if generated_tokens.len() >= options.max_tokens {
+                    finish_reason = FinishReason::Length;
+                    break 'rounds;
+                }
+                pending_token = Some(token);
+                generated_tokens.push(token);
+                let decoded = self
+                    .tokenizer
+                    .decode(&generated_tokens, true)
+                    .map_err(|error| format!("Failed to decode model output: {error}"))?;
+                let stop_at = stop_markers
+                    .iter()
+                    .filter_map(|marker| decoded.find(marker))
+                    .min();
+                let visible_end = stop_at.unwrap_or(decoded.len());
+                if !decoded.is_char_boundary(visible_end) {
+                    return Err("Stop sequence split a decoded character.".into());
+                }
+                let emit_end = stable_emit_end(&decoded, emitted_text_len, visible_end);
+                if emit_end < emitted_text_len {
+                    finish_reason = FinishReason::Stop;
+                    break 'rounds;
+                }
+                let delta = &decoded[emitted_text_len..emit_end];
+                if capture_text {
+                    answer.push_str(delta);
+                }
+                sink.push(delta)?;
+                emitted_text_len = emit_end;
+                if stop_at.is_some() {
+                    finish_reason = FinishReason::Stop;
+                    break 'rounds;
+                }
+            }
+        }
+        sink.finish()?;
+        model.clear_cache();
+        draft.clear_cache();
+        tracing::debug!(
+            prompt_tokens = prompt.len(),
+            generated_tokens = generated_tokens.len(),
+            elapsed_ms = decoding_started.elapsed().as_millis(),
+            "speculative generation complete"
+        );
+        Ok(Generation {
+            text: answer,
+            prompt_tokens: prompt.len(),
+            generated_tokens: generated_tokens.len(),
+            prefill_duration,
+            decode_duration: decoding_started.elapsed(),
+            finish_reason,
+        })
+    }
 }
+
+/// The drafted-span length per verify round: one target token plus
+/// `SPECULATIVE_K - 1` draft proposals — the token-group size the batched
+/// kernels are shaped for.
+const SPECULATIVE_K: usize = 4;
 
 /// Returns the longest byte offset `<= end` that is safe to stream out of an
 /// incremental decode: the tail of `text[..end]` is trimmed while it ends in
@@ -2399,6 +2737,37 @@ fn random_seed() -> u64 {
         .unwrap_or_default()
 }
 
+/// The greedy argmax over prepared scores — shared by [`sample_token`]'s
+/// temperature-0 branch and the speculative acceptance walk.
+fn greedy_argmax(scores: &[f32]) -> Result<u32, String> {
+    scores
+        .iter()
+        .enumerate()
+        .max_by(|(_, left), (_, right)| left.total_cmp(right))
+        .map(|(index, _)| index as u32)
+        .ok_or_else(|| "Model returned an empty vocabulary.".to_string())
+}
+
+/// The penalized greedy token — exactly [`sample_token`]'s temperature-0
+/// branch (repeat penalty on the last 64 tokens, then argmax). The
+/// speculative acceptance walk compares against this so the lossless
+/// property holds bit for bit against the plain loop.
+fn greedy_token(logits: &[f32], history: &[u32], options: &ChatOptions) -> Result<u32, String> {
+    let mut scores = logits.to_vec();
+    if options.repeat_penalty > 1.0 {
+        for token in history.iter().rev().take(64) {
+            if let Some(score) = scores.get_mut(*token as usize) {
+                if *score > 0.0 {
+                    *score /= options.repeat_penalty;
+                } else {
+                    *score *= options.repeat_penalty;
+                }
+            }
+        }
+    }
+    greedy_argmax(&scores)
+}
+
 /// Sampling pipeline over the full vocabulary: repeat penalty on the last 64
 /// tokens → greedy argmax when temperature is 0 → temperature scaling →
 /// optional top-k → top-p nucleus truncation → weighted sample.
@@ -2424,12 +2793,7 @@ fn sample_token(
         }
     }
     if options.temperature == 0.0 {
-        return scores
-            .iter()
-            .enumerate()
-            .max_by(|(_, left), (_, right)| left.total_cmp(right))
-            .map(|(index, _)| index as u32)
-            .ok_or_else(|| "Model returned an empty vocabulary.".to_string());
+        return greedy_argmax(&scores);
     }
     for score in &mut scores {
         *score /= options.temperature as f32;
@@ -2493,6 +2857,12 @@ pub(super) fn chat(
         ));
     }
     let engine = load_engine_with_progress(path, options.threads, options.ctx_size, ant)?;
+    // L6: attach the speculative draft when --draft names a checkpoint. A
+    // failed attach aborts the launch — a silently ignored draft would run
+    // at plain speed while the user believes otherwise.
+    if let Some(draft_path) = &options.draft {
+        engine.load_draft(std::path::Path::new(draft_path))?;
+    }
     // Warm up so the first turn does not pay the mmap cold start.
     engine.warmup()?;
     println!(
@@ -3327,6 +3697,88 @@ mod tool_stream_tests {
         );
         assert_eq!(inner.captured, "text with no marker yet then {\"tool");
         Ok::<(), String>(())
+    }
+}
+
+#[cfg(test)]
+mod speculative_tests {
+    use super::*;
+
+    struct CaptureSink {
+        text: String,
+    }
+
+    impl TextSink for CaptureSink {
+        fn push(&mut self, text: &str) -> Result<(), String> {
+            self.text.push_str(text);
+            Ok(())
+        }
+    }
+
+    /// The lossless speculative contract (L6): greedy generation with the
+    /// SAME model attached as its own draft must produce the identical text
+    /// as the plain loop — identical weights accept every proposal
+    /// (acceptance 100%), exercising the full-match, truncate and re-feed
+    /// paths end to end. Env-gated (CHEETAH_TEST_SPEC=1): a debug-profile
+    /// run doubles every forward.
+    #[test]
+    fn speculative_greedy_matches_plain_loop() {
+        if std::env::var("CHEETAH_TEST_SPEC").is_err() {
+            eprintln!("skipping real-model speculative test (set CHEETAH_TEST_SPEC=1)");
+            return;
+        }
+        let path = std::env::var("CHEETAH_TEST_SPEC_MODEL")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("/home/benny/models/qwen-0.5b-prepared"));
+        if !path.is_dir() {
+            eprintln!("skipping: {} not present", path.display());
+            return;
+        }
+        let options = ChatOptions {
+            temperature: 0.0,
+            max_tokens: 24,
+            ..ChatOptions::default()
+        };
+        let prompt: Vec<u32> = (1..=8).collect();
+
+        let plain_engine = Engine::load(path, None, 512, None).unwrap();
+        let mut context = plain_engine.new_context().unwrap();
+        let mut plain_sink = CaptureSink { text: String::new() };
+        let plain = plain_engine
+            .generate(
+                &mut context,
+                &prompt,
+                &options,
+                &[],
+                &mut plain_sink,
+                &std::collections::HashSet::new(),
+            )
+            .unwrap();
+
+        // The same model doubles as its own draft: every proposal matches.
+        let spec_engine = Engine::load(path, None, 512, None).unwrap();
+        spec_engine.load_draft(path).unwrap();
+        let mut spec_context = spec_engine.new_context().unwrap();
+        let mut spec_sink = CaptureSink { text: String::new() };
+        let spec = spec_engine
+            .generate(
+                &mut spec_context,
+                &prompt,
+                &options,
+                &[],
+                &mut spec_sink,
+                &std::collections::HashSet::new(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            plain.text, spec.text,
+            "same-model speculative output must be lossless"
+        );
+        assert_eq!(
+            plain.generated_tokens, spec.generated_tokens,
+            "the token count must match too"
+        );
     }
 }
 

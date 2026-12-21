@@ -748,6 +748,54 @@ impl ModelForward for Qwen2Native {
         true
     }
 
+    /// The speculative-decoding rollback (the toolbox truncates in place;
+    /// capacity is kept, and re-appending the dropped span is bit-equivalent
+    /// to a fresh append).
+    fn kv_truncate(&mut self, positions: usize) -> bool {
+        self.ctx.kv_truncate(positions);
+        true
+    }
+
+    /// The speculative-verification forward (L6): the drafted span runs
+    /// through the chunked path exactly as a prefill does (documented
+    /// bit-exact with the per-position path), then EVERY position's
+    /// post-norm logits come back, flattened `[n, vocab]`. The per-row cost
+    /// is one rmsnorm + one lm_head sweep; the span's KV rows all append
+    /// (the caller truncates to the accepted prefix). The span is always a
+    /// draft length (≤ the speculative k, single digits) — one chunk, so
+    /// `chunk.hidden` holds every row.
+    fn forward_verify(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
+        if tokens.len() == 1 {
+            return self.forward(tokens, offset);
+        }
+        self.ctx.validate_tokens(tokens)?;
+        self.ctx.reserve_kv(offset + tokens.len());
+        self.forward_chunked(tokens, offset, crate::chat::native::ops::prefill_chunk_size())?;
+        let hidden = self.cfg.hidden_size;
+        let head_unit = if self.cfg.tie_word_embeddings {
+            self.embed_unit
+        } else {
+            "lm_head.weight"
+        };
+        let mut all = Vec::with_capacity(tokens.len() * self.cfg.vocab_size);
+        let mut logits = std::mem::take(&mut self.scratch.logits);
+        for row in 0..tokens.len() {
+            self.scratch.hidden.clear();
+            self.scratch
+                .hidden
+                .extend_from_slice(&self.chunk.hidden[row * hidden..(row + 1) * hidden]);
+            self.ctx.rmsnorm(self.norm_unit, &mut self.scratch.hidden)?;
+            logits.clear();
+            logits.resize(self.cfg.vocab_size, 0.0);
+            self.ctx
+                .lm_head_into(head_unit, &self.scratch.hidden, &mut logits)?;
+            all.extend_from_slice(&logits);
+        }
+        self.scratch.logits = logits;
+        self.ctx.drop_disk_units_of_layer(0);
+        Ok(all)
+    }
+
 /// Reports the constant backend label `"native-cpu"`.
     fn device_name(&self) -> &'static str {
         "native-cpu"
