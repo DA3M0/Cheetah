@@ -143,7 +143,12 @@ jobs:
           git -C /tmp/llama.cpp checkout e43fe3ba5
           cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build \
             -DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF
-          cmake --build /tmp/llama.cpp/build --config Release -j4 --target llama-cli
+          # The Dec-2025 tree folded the CLI into the llama-app target.
+          (cmake --build /tmp/llama.cpp/build --config Release -j4 --target llama-cli 2>/dev/null \
+             || cmake --build /tmp/llama.cpp/build --config Release -j4 --target llama-app)
+          LLAMA_CLI=$(find /tmp/llama.cpp/build/bin -type f -name 'llama-cli*' | head -1)
+          [ -n "$LLAMA_CLI" ] || { echo "llama-cli binary not found"; ls /tmp/llama.cpp/build/bin; exit 1; }
+          echo "LLAMA_CLI=$LLAMA_CLI" >> "$GITHUB_ENV"
 
       - name: Download the official prebuilt GGUF
         run: |
@@ -163,7 +168,7 @@ jobs:
           set +e
           echo 'Hello' | sudo systemd-run --scope -p "MemoryMax=${CAP_GB}G" -p MemorySwapMax=0 \
             /usr/bin/time -v \
-            /tmp/llama.cpp/build/bin/llama-cli -m "$GUF" -p 'Hello' -n 64 --temp 0 -t 4 -ngl 0 \
+            "$LLAMA_CLI" -m "$GUF" -p 'Hello' -n 64 --temp 0 -t 4 -ngl 0 \
             > /tmp/run.log 2> /tmp/time.log
           STATUS=$?
           set -e
