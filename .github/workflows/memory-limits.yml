@@ -70,7 +70,7 @@ jobs:
             q4) export CHEETAH_QUANT_Q4=1 ;;
           esac
           set +e
-          sudo systemd-run --scope -p "MemoryMax=${CAP_GB}G" -p MemorySwapMax=0 \
+          echo 'Hello' | sudo systemd-run --scope -p "MemoryMax=${CAP_GB}G" -p MemorySwapMax=0 \
             /usr/bin/time -v \
             target/release/cheetah "$DEST" --max-tokens 64 --temperature 0 \
             > /tmp/run.log 2> /tmp/time.log
@@ -81,8 +81,13 @@ jobs:
 
           PEAK=$(grep 'Maximum resident' /tmp/time.log | grep -oE '[0-9]+' | tail -1 || echo 0)
           PEAK_GB=$(awk -v kb="$PEAK" 'BEGIN { printf "%.2f", kb / 1024 / 1024 }')
-          if [ "$STATUS" -eq 0 ]; then
-            VERDICT="✅ completed"
+          SPEED=$(grep -oE '[0-9.]+ tokens/s' /tmp/run.log | head -1 || echo 'n/a')
+          # A verdict requires a REAL generation — a loaded-then-idled exit
+          # (the empty-stdin REPL bug class) is not a pass.
+          if [ "$STATUS" -eq 0 ] && grep -q 'Generated' /tmp/run.log; then
+            VERDICT="✅ generated under the cap"
+          elif [ "$STATUS" -eq 0 ]; then
+            VERDICT="⚠️ exited WITHOUT generating (harness or input bug)"
           elif grep -qiE 'out of memory|cannot allocate|allocation.*fail|memory allocation' /tmp/run.log /tmp/time.log; then
             VERDICT="❌ allocation failure under the cap (the limit holds)"
           elif [ "$STATUS" -ge 128 ]; then
@@ -92,7 +97,8 @@ jobs:
           fi
           echo "VERDICT=$VERDICT" >> "$GITHUB_ENV"
           echo "PEAK_GB=$PEAK_GB" >> "$GITHUB_ENV"
+          echo "SPEED=$SPEED" >> "$GITHUB_ENV"
 
       - name: The verdict row
         run: |
-          echo "| ${{ matrix.repo }} | ${{ matrix.precision }} | ${CAP_GB}G | ${PEAK_GB} GB | $VERDICT |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| ${{ matrix.repo }} | ${{ matrix.precision }} | ${CAP_GB}G | ${PEAK_GB} GB | $SPEED | $VERDICT |" >> "$GITHUB_STEP_SUMMARY"
