@@ -29,11 +29,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The comparison set (0.5B/1.5B/4B — every row has a llama.cpp
-        # counterpart). The 7B/8B LOAD rows were measured and recorded in
-        # BENCHMARKS.md (c66ed86); re-add Qwen/Qwen2.5-7B-Instruct +
-        # Qwen/Qwen3-8B to re-verify them (each re-downloads ~15-16 GB).
-        repo: [Qwen/Qwen2.5-0.5B-Instruct, Qwen/Qwen2.5-1.5B-Instruct, Qwen/Qwen3-4B]
+        # The full limit-comparison set — every row has a llama.cpp
+        # counterpart running the same cgroup/meter/prompt pipeline.
+        repo: [Qwen/Qwen2.5-0.5B-Instruct, Qwen/Qwen2.5-1.5B-Instruct, Qwen/Qwen3-4B, Qwen/Qwen2.5-7B-Instruct, Qwen/Qwen3-8B]
         precision: [bf16, q8, q4]
     env:
       CAP_GB: ${{ inputs.cap_gb || 8 }}
@@ -122,10 +120,17 @@ jobs:
           - { repo: Qwen/Qwen2.5-0.5B-Instruct-GGUF, guf: f16,   pattern: '*f16*' }
           - { repo: Qwen/Qwen2.5-0.5B-Instruct-GGUF, guf: q8_0,  pattern: '*q8_0*' }
           - { repo: Qwen/Qwen2.5-1.5B-Instruct-GGUF, guf: f16,   pattern: '*f16*' }
-          - repo: Qwen/Qwen2.5-1.5B-Instruct-GGUF
-            guf: q8_0
-            pattern: '*q8_0*'
-          - { repo: Qwen/Qwen3-4B-GGUF, guf: q8_0, pattern: '*Q8_0*' }
+          - { repo: Qwen/Qwen2.5-1.5B-Instruct-GGUF, guf: q8_0,  pattern: '*q8_0*' }
+          - { repo: Qwen/Qwen3-4B-GGUF, guf: q8_0,  pattern: '*Q8_0*' }
+          # The 16G boundary rows — llama reads the GGUF directly (no
+          # double storage), so even the 14B bf16 pair fits the runner
+          # disk; cheetah's 14B is disk-blocked (download + prepared).
+          - { repo: Qwen/Qwen2.5-7B-Instruct-GGUF, guf: f16,   pattern: '*f16*' }
+          - { repo: Qwen/Qwen2.5-7B-Instruct-GGUF, guf: q8_0,  pattern: '*q8_0*' }
+          - { repo: Qwen/Qwen3-8B-GGUF, guf: bf16,  pattern: '*BF16*' }
+          - { repo: Qwen/Qwen3-8B-GGUF, guf: q8_0,  pattern: '*Q8_0*' }
+          - { repo: Qwen/Qwen3-14B-GGUF, guf: q8_0, pattern: '*Q8_0*' }
+          - { repo: Qwen/Qwen3-14B-GGUF, guf: bf16, pattern: '*BF16*' }
     env:
       CAP_GB: ${{ inputs.cap_gb || 8 }}
     steps:
