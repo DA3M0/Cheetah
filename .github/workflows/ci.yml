@@ -98,5 +98,5 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test (the image feature: the tower, the preprocessing, the registry)
+      - name: "Test (the image feature: the tower, the preprocessing, the registry)"
         run: cargo test --features image
