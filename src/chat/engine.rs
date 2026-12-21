@@ -3780,6 +3780,76 @@ mod speculative_tests {
             "the token count must match too"
         );
     }
+
+    /// The bit-exactness probe at the real-model scale: `forward_verify`'s
+    /// rows vs per-position forwards on the prepared checkpoint. A failure
+    /// here IS the lossless divergence's root cause — the verify path's math
+    /// differs from the plain loop's decode path by ulps, and the babbling
+    /// regime's near-tie argmaxes flip. The per-row max_diff prints whether
+    /// the drift is 1-ulp noise or structural.
+    #[test]
+    fn forward_verify_rows_match_per_position_on_the_real_model() {
+        if std::env::var("CHEETAH_TEST_SPEC").is_err() {
+            eprintln!("skipping real-model verify probe (set CHEETAH_TEST_SPEC=1)");
+            return;
+        }
+        let path = std::env::var("CHEETAH_TEST_SPEC_MODEL")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("/home/benny/models/qwen-0.5b-prepared"));
+        if !path.is_dir() {
+            eprintln!("skipping: {} not present", path.display());
+            return;
+        }
+        let config_bytes = std::fs::read(path.join("config.json")).unwrap();
+        let raw_config: serde_json::Value = serde_json::from_slice(&config_bytes).unwrap();
+        let architecture = raw_config["architectures"][0]
+            .as_str()
+            .unwrap_or(raw_config["model_type"].as_str().unwrap_or("qwen2"))
+            .to_owned();
+        let (_, mut model) = crate::chat::registry::load_model(
+            &[path.clone()],
+            &config_bytes,
+            &raw_config,
+            &architecture,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        let vocab = model
+            .forward(&[1], 0)
+            .unwrap()
+            .len();
+
+        // The verify path: a 4-token span through the chunked machinery.
+        model.clear_cache();
+        model.forward(&[1, 2, 3, 4], 0).unwrap();
+        let flat = model.forward_verify(&[5, 6, 7, 8], 4).unwrap();
+
+        // The plain decode path: per-position forwards over the same span.
+        model.clear_cache();
+        model.forward(&[1, 2, 3, 4], 0).unwrap();
+        let rows: Vec<Vec<f32>> = (0..4)
+            .map(|j| model.forward(&[5 + j as u32], 4 + j).unwrap())
+            .collect();
+
+        for (j, reference) in rows.iter().enumerate() {
+            let row = &flat[j * vocab..(j + 1) * vocab];
+            let max_diff = row
+                .iter()
+                .zip(reference.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let flips = row
+                .iter()
+                .zip(reference.iter())
+                .filter(|(a, b)| a.total_cmp(b) != std::cmp::Ordering::Equal)
+                .count();
+            eprintln!("row {j}: max_diff={max_diff:.3e} argmax_flips_vs_reference={flips}");
+            assert_eq!(
+                row, reference,
+                "row {j} diverges from the per-position forward (max_diff={max_diff:.3e})"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
