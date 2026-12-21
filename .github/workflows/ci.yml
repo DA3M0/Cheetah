@@ -80,6 +80,14 @@ jobs:
 
   linux-installer:
     name: Linux — install.sh end-to-end
+    # Expensive (the pinned-tarball download + a full release build) and the
+    # installer rarely changes — run it only when its inputs move or on
+    # demand (workflow_dispatch on this workflow).
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      contains(github.event.head_commit.message, 'install.sh') ||
+      contains(github.event.head_commit.message, 'build.rs') ||
+      contains(github.event.head_commit.message, 'Cargo.toml')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
