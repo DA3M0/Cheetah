@@ -25,11 +25,11 @@ jobs:
   memory-limit:
     name: ${{ matrix.repo }} @ ${{ matrix.precision }} under ${{ inputs.cap_gb || 8 }}G
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        repo: [Qwen/Qwen2.5-0.5B-Instruct, Qwen/Qwen2.5-1.5B-Instruct, Qwen/Qwen3-4B]
+        repo: [Qwen/Qwen2.5-0.5B-Instruct, Qwen/Qwen2.5-1.5B-Instruct, Qwen/Qwen3-4B, Qwen/Qwen2.5-7B-Instruct, Qwen/Qwen3-8B]
         precision: [bf16, q8, q4]
     env:
       CAP_GB: ${{ inputs.cap_gb || 8 }}
@@ -37,6 +37,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+
+      # The 7B/8B rows need ~33 GB (the download + the prepared pair);
+      # reclaim the runner's preinstalled toolchains we do not use.
+      - name: Reclaim disk
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost || true
 
       - name: Build (release, avx2, the hub downloader)
         run: cargo build --release --features avx2,hub
