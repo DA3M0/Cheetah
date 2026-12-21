@@ -3807,9 +3807,9 @@ mod speculative_tests {
             .unwrap_or(raw_config["model_type"].as_str().unwrap_or("qwen2"))
             .to_owned();
         let (_, mut model) = crate::chat::registry::load_model(
-            &[path.clone()],
+            std::slice::from_ref(&path),
             &config_bytes,
-            &raw_config,
+            raw_config,
             &architecture,
             &std::collections::BTreeMap::new(),
         )
