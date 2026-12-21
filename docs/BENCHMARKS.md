@@ -146,20 +146,26 @@ GB-scale model, cached across runs).
 |-------|-----------|---------|---------|--------|---------|
 | Qwen2.5-0.5B-Instruct | **1.00 GB** | 1.00 GB | 1.00 GB | ✅ ×3 | ✅ ×3 |
 | Qwen2.5-1.5B-Instruct | **2.95 GB** | 2.95 GB | 2.95 GB | ✅ ×3 | ✅ ×3 |
+| Qwen3-4B | **7.59 GiB** | 7.59 GiB | 7.59 GiB | ✅ ×3 (230 MB spare) | ✅ ×3 |
 
 **Findings**
 
 1. **Peak RSS is precision-INDEPENDENT — it equals the full-precision
    model size** (the three precisions agree to <0.3 MB per model, and the
-   8G/16G runs agree to ±0.3 MB per point). The runtime-quantization path
-   touches every bf16 source page during the quantize phase — the peak
-   sits there, before `drop_pages` runs. Until the load peak is fixed,
-   q8/q4 do NOT lower the low-RAM entry bar.
-2. **This is the motivating data for P1 #7 (streaming quantization)**:
+   8G/16G runs agree to ±0.3 MB per point; confirmed a third time on the
+   4B row). The runtime-quantization path touches every bf16 source page
+   during the quantize phase — the peak sits there, before `drop_pages`
+   runs. Until the load peak is fixed, q8/q4 do NOT lower the low-RAM
+   entry bar.
+2. **The 8G entry line, measured: 4B, with 3% to spare.** The Qwen3-4B
+   peak (7.59 GiB against the 8192 MiB cap) is the boundary case — 5B and
+   up cannot fit until the peak is fixed. The 16G line: 4B comfortably,
+   7B expected to fit (~14.5 GiB peak, disk-blocked on the runner until
+   #7), 8B bf16 expected to fail.
+3. **This is the motivating data for P1 #7 (streaming quantization)**:
    post-fix, the q8/q4 peaks should collapse toward 1/4–1/8 of the bf16
-   size and the 8G entry line moves down accordingly. The 4B+ rows (where
-   the bf16 peak meets an 8G cap head-on) are the natural acceptance
-   baseline for #7.
+   size — the 8G line moves from 4B to 7B/8B q8, and the 7B/8B rows
+   become runnable on the runner.
 
 ## Reproduction
 
