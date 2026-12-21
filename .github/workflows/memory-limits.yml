@@ -1,0 +1,93 @@
+name: Memory limits
+
+# The 8G/16G low-RAM story, as a table: which model × precision configs
+# complete a real generation under a hard cgroup memory cap, and the peak
+# RSS each one reaches. Manual dispatch only — every point downloads a
+# GB-scale model and runs a real generation (the models are cached).
+#
+# The cap stands in for the low-RAM machine: cheetah is an mmap engine, so
+# "does X fit in 8G" is "does the whole run's memory (RSS + the touched
+# model pages, charged to the cgroup) stay under the cap" — hardware-
+# independent enough to gate on, honest enough to trust for regressions
+# (the drop_pages mechanism is exactly what this catches).
+#
+# Add bigger rows by extending the matrix (Qwen3-4B / 7B / 8B — the cache
+# grows by the model size; the prepare costs minutes on the 4-core runner).
+
+on:
+  workflow_dispatch:
+    inputs:
+      cap_gb:
+        description: 'the cgroup memory cap (GB)'
+        default: '8'
+
+jobs:
+  memory-limit:
+    name: ${{ matrix.repo }} @ ${{ matrix.precision }} under ${{ inputs.cap_gb || 8 }}G
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        repo: [Qwen/Qwen2.5-0.5B-Instruct, Qwen/Qwen2.5-1.5B-Instruct]
+        precision: [bf16, q8, q4]
+    env:
+      CAP_GB: ${{ inputs.cap_gb || 8 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build (release, avx2, the hub downloader)
+        run: cargo build --release --features avx2,hub
+
+      - name: Install GNU time (the peak-RSS meter)
+        run: sudo apt-get update && sudo apt-get install -y time
+
+      - name: Cache the prepared models
+        uses: actions/cache@v4
+        with:
+          path: ~/cheetah-models
+          key: cheetah-models-${{ matrix.repo }}-v1
+
+      - name: Fetch + prepare (the hub path, one prepared dir serves every precision)
+        run: |
+          DEST="$HOME/cheetah-models/$(echo '${{ matrix.repo }}' | tr '/' '_')"
+          echo "DEST=$DEST" >> "$GITHUB_ENV"
+          if [ ! -f "$DEST/cheetah_manifest.json" ]; then
+            target/release/cheetah init --endpoint hf '${{ matrix.repo }}' "$DEST"
+          fi
+
+      - name: The capped run (the whole run lives inside the cgroup)
+        run: |
+          case '${{ matrix.precision }}' in
+            q8) export CHEETAH_QUANT_Q8=1 ;;
+            q4) export CHEETAH_QUANT_Q4=1 ;;
+          esac
+          set +e
+          sudo systemd-run --scope -p "MemoryMax=${CAP_GB}G" -p MemorySwapMax=0 \
+            /usr/bin/time -v \
+            target/release/cheetah "$DEST" --max-tokens 64 --temperature 0 \
+            > /tmp/run.log 2> /tmp/time.log
+          STATUS=$?
+          set -e
+          echo "--- run log (tail) ---"; tail -3 /tmp/run.log || true
+          echo "--- time log (grep) ---"; grep -E 'Maximum resident|Command (exited|being)' /tmp/time.log || true
+
+          PEAK=$(grep 'Maximum resident' /tmp/time.log | grep -oE '[0-9]+' | tail -1 || echo 0)
+          PEAK_GB=$(awk -v kb="$PEAK" 'BEGIN { printf "%.2f", kb / 1024 / 1024 }')
+          if [ "$STATUS" -eq 0 ]; then
+            VERDICT="✅ completed"
+          elif grep -qiE 'out of memory|cannot allocate|allocation.*fail|memory allocation' /tmp/run.log /tmp/time.log; then
+            VERDICT="❌ allocation failure under the cap (the limit holds)"
+          elif [ "$STATUS" -ge 128 ]; then
+            VERDICT="❌ killed under the cap (OOM)"
+          else
+            VERDICT="❌ failed (exit $STATUS)"
+          fi
+          echo "VERDICT=$VERDICT" >> "$GITHUB_ENV"
+          echo "PEAK_GB=$PEAK_GB" >> "$GITHUB_ENV"
+
+      - name: The verdict row
+        run: |
+          echo "| ${{ matrix.repo }} | ${{ matrix.precision }} | ${CAP_GB}G | ${PEAK_GB} GB | $VERDICT |" >> "$GITHUB_STEP_SUMMARY"
