@@ -248,7 +248,7 @@ unsafe fn dot_row_bf16_avx2(row: &[u8], x: &[f32]) -> f32 {
 /// statically true (the build emitted the target features; running the binary
 /// on a CPU without them is the user's opt-in responsibility), otherwise the
 /// standard runtime detection applies.
-fn has_avx2() -> bool {
+pub(crate) fn has_avx2() -> bool {
     #[cfg(feature = "avx2")]
     {
         true
@@ -893,7 +893,7 @@ unsafe fn dot_row_bf16_avx2_multi(
 /// negligible next to the FMA loop).
 #[cfg(target_arch = "x86_64")]
 #[inline]
-unsafe fn horizontal_sum(value: std::arch::x86_64::__m256) -> f32 {
+pub(crate) unsafe fn horizontal_sum(value: std::arch::x86_64::__m256) -> f32 {
     use std::arch::x86_64::*;
     unsafe {
         // SIMD tree reduction (~4 µops) — the Q8 attention score loop calls

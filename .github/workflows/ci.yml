@@ -90,3 +90,13 @@ jobs:
           cd /tmp
           CHEETAH_VERSION=main sh /tmp/cheetah-install.sh
           "$HOME/.local/bin/cheetah" --version
+
+  linux-image:
+    name: Linux — image feature (the vision tower)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test (the image feature: the tower, the preprocessing, the registry)
+        run: cargo test --features image

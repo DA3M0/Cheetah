@@ -162,26 +162,177 @@ fn dequant(dtype: &str, data: &[u8]) -> Vec<f32> {
     }
 }
 
-/// Row-major f32 GEMM `out[t, r] = Σ_c weight[r, c] · x[t, c]`, parallel
-/// over tokens. Correctness-first for the tower bring-up; the torch parity
-/// compares fp32-to-fp32.
+/// Rows per tower GEMM row-block (~0.3 MB of f32 at SigLIP widths) — sized
+/// so a block shares the L2 with the active token group, mirroring
+/// `native/ops::gemm`.
+const GEMM_BLOCK_ROWS: usize = 64;
+/// Tokens per GEMM token-group: the group's x rows stay L1-resident while
+/// the row block streams past them.
+const GEMM_TOKEN_GROUP: usize = 4;
+
+/// Row-major f32 GEMM `out[t, r] = Σ_c weight[r, c] · x[t, c]` — the blocked,
+/// vectorized form (P1 #9): rayon owns `[GEMM_BLOCK_ROWS, n]` row-block
+/// slices of a transposed scratch, and inside a block the tokens walk in
+/// `GEMM_TOKEN_GROUP` groups so the group's x rows stay L1-hot while the
+/// weight block streams through L2. Replaces the bring-up scalar triple
+/// loop, which re-read the whole weight matrix once per token — the term
+/// behind the 12-minute full forward.
 fn gemm_f32(weight: &[f32], rows: usize, cols: usize, x: &[f32], n: usize) -> Vec<f32> {
     use rayon::prelude::*;
+    let mut out_t = vec![0f32; rows * n];
+    let block_rows = GEMM_BLOCK_ROWS.min(rows);
+    if rows <= block_rows {
+        gemm_f32_row_block(weight, cols, x, n, 0, rows, &mut out_t);
+    } else {
+        out_t.par_chunks_mut(block_rows * n)
+            .enumerate()
+            .for_each(|(chunk, out)| {
+                let row_start = chunk * block_rows;
+                let rows_in_block = out.len() / n;
+                gemm_f32_row_block(weight, cols, x, n, row_start, rows_in_block, out);
+            });
+    }
     let mut out = vec![0f32; n * rows];
-    out.par_chunks_mut(rows)
-        .enumerate()
-        .for_each(|(token, out_row)| {
-            let x_row = &x[token * cols..(token + 1) * cols];
-            for (r, slot) in out_row.iter_mut().enumerate() {
-                let w_row = &weight[r * cols..(r + 1) * cols];
-                let mut dot = 0f32;
-                for c in 0..cols {
-                    dot += w_row[c] * x_row[c];
-                }
-                *slot = dot;
-            }
-        });
+    for (row, out_row) in out_t.chunks_exact(n).enumerate() {
+        for (token, value) in out_row.iter().enumerate() {
+            out[token * rows + row] = *value;
+        }
+    }
     out
+}
+
+/// Dots weight rows `row_start..row_start + block_rows` against every input
+/// row, writing `out[row][token]` (token groups outer, weight rows inner —
+/// the group's x rows stay hot across the whole row block).
+fn gemm_f32_row_block(
+    weight: &[f32],
+    cols: usize,
+    x: &[f32],
+    n: usize,
+    row_start: usize,
+    block_rows: usize,
+    out: &mut [f32],
+) {
+    for token_start in (0..n).step_by(GEMM_TOKEN_GROUP) {
+        let token_count = GEMM_TOKEN_GROUP.min(n - token_start);
+        for index_in_block in 0..block_rows {
+            let row = row_start + index_in_block;
+            let row_f32 = &weight[row * cols..(row + 1) * cols];
+            let out_row = &mut out[index_in_block * n..(index_in_block + 1) * n];
+            dot_row_f32_multi(
+                row_f32,
+                x,
+                token_start,
+                token_count,
+                &mut out_row[token_start..token_start + token_count],
+            );
+        }
+    }
+}
+
+/// One f32 weight row against `token_count` (≤ 4) input rows: the f32 twin
+/// of the ops.rs bf16 multi-fused kernel — no widening step, the weight
+/// chunk loads straight as one `__m256`. The four token accumulators are
+/// explicitly unrolled ymm registers (a runtime-indexed accumulator array
+/// spills to the stack and serializes every FMA); inactive lanes reuse
+/// lane 0's x row, and their accumulators are never reduced into `out`.
+fn dot_row_f32_multi(
+    row: &[f32],
+    x: &[f32],
+    token_start: usize,
+    token_count: usize,
+    out: &mut [f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::chat::native::ops::has_avx2() {
+            // SAFETY: guarded by the runtime feature detection above.
+            unsafe {
+                return dot_row_f32_avx2_multi(row, x, token_start, token_count, out);
+            }
+        }
+    }
+    let cols = row.len();
+    for (index, slot) in out.iter_mut().enumerate() {
+        let token = token_start + index;
+        let x_row = &x[token * cols..(token + 1) * cols];
+        let mut dot = 0f32;
+        for c in 0..cols {
+            dot += row[c] * x_row[c];
+        }
+        *slot = dot;
+    }
+}
+
+/// # Safety
+/// Callers must guarantee AVX2 + FMA support (runtime detection).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_row_f32_avx2_multi(
+    row: &[f32],
+    x: &[f32],
+    token_start: usize,
+    token_count: usize,
+    out: &mut [f32],
+) {
+    unsafe {
+        use std::arch::x86_64::*;
+
+        let cols = row.len();
+        let (full, tail) = row.as_chunks::<8>(); // 8 f32 per chunk
+        let (mut a0, mut a1, mut a2, mut a3) = (
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+        );
+        let base0 = x.as_ptr().add(token_start * cols);
+        let base1 = if token_count > 1 {
+            x.as_ptr().add((token_start + 1) * cols)
+        } else {
+            base0
+        };
+        let base2 = if token_count > 2 {
+            x.as_ptr().add((token_start + 2) * cols)
+        } else {
+            base0
+        };
+        let base3 = if token_count > 3 {
+            x.as_ptr().add((token_start + 3) * cols)
+        } else {
+            base0
+        };
+        for (chunk_index, chunk) in full.iter().enumerate() {
+            let w = _mm256_loadu_ps(chunk.as_ptr());
+            let base = chunk_index * 8;
+            a0 = _mm256_fmadd_ps(w, _mm256_loadu_ps(base0.add(base)), a0);
+            a1 = _mm256_fmadd_ps(w, _mm256_loadu_ps(base1.add(base)), a1);
+            a2 = _mm256_fmadd_ps(w, _mm256_loadu_ps(base2.add(base)), a2);
+            a3 = _mm256_fmadd_ps(w, _mm256_loadu_ps(base3.add(base)), a3);
+        }
+        let full_count = full.len() * 8;
+        let mut results = [0f32; GEMM_TOKEN_GROUP];
+        let accs = [a0, a1, a2, a3];
+        // Only the active lanes reduce: inactive lanes' accumulators hold
+        // recomputed lane-0 values and their x rows may not exist.
+        for (token_in_group, slot) in results[..token_count].iter_mut().enumerate() {
+            let x_row = &x
+                [(token_start + token_in_group) * cols..(token_start + token_in_group + 1) * cols];
+            let mut tail_total = 0f32;
+            for (index, w) in tail.iter().enumerate() {
+                tail_total += w * x_row[full_count + index];
+            }
+            *slot = horizontal_sum(accs[token_in_group]) + tail_total;
+        }
+        out[..token_count].copy_from_slice(&results[..token_count]);
+    }
+}
+
+/// Sums the 8 f32 lanes of one accumulator (the ops.rs tree reduction).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn horizontal_sum(value: std::arch::x86_64::__m256) -> f32 {
+    crate::chat::native::ops::horizontal_sum(value)
 }
 
 fn layer_norm_rows(x: &mut [f32], rows: usize, width: usize, weight: &[f32], bias: &[f32]) {
@@ -384,5 +535,63 @@ impl SiglipTower {
         );
         native_ops::gelu(&mut hidden);
         gemm_add_bias(&self.linear_2, &self.linear_2_bias, 896, 896, &hidden, tokens)
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    /// One-shot perf decomposition (`cargo test --release --features image
+    /// bench_tower_gemm -- --ignored --nocapture`): the blocked + AVX2 GEMM
+    /// vs the bring-up scalar loop at the SigLIP projector shape. P1 #9
+    /// acceptance.
+    #[test]
+    #[ignore]
+    fn bench_tower_gemm() {
+        use rayon::prelude::*;
+        let rows = 1152usize; // the SigLIP-SO400M width
+        let cols = 1152usize;
+        let n = 729usize; // 384px / 14px patches, squared
+        let mut state = 0x12345678u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 16) as f32 / u16::MAX as f32 - 0.5) / 16.0
+        };
+        let weight: Vec<f32> = (0..rows * cols).map(|_| next()).collect();
+        let x: Vec<f32> = (0..n * cols).map(|_| next()).collect();
+
+        let rounds = 3;
+        let started = std::time::Instant::now();
+        for _ in 0..rounds {
+            let _ = gemm_f32(&weight, rows, cols, &x, n);
+        }
+        let blocked = started.elapsed().as_secs_f64() / rounds as f64;
+
+        // The bring-up scalar loop (per-token rayon, per-row, per-column).
+        let started = std::time::Instant::now();
+        for _ in 0..rounds {
+            let mut out = vec![0f32; n * rows];
+            out.par_chunks_mut(rows)
+                .enumerate()
+                .for_each(|(token, out_row)| {
+                    let x_row = &x[token * cols..(token + 1) * cols];
+                    for (r, slot) in out_row.iter_mut().enumerate() {
+                        let w_row = &weight[r * cols..(r + 1) * cols];
+                        let mut dot = 0f32;
+                        for c in 0..cols {
+                            dot += w_row[c] * x_row[c];
+                        }
+                        *slot = dot;
+                    }
+                });
+            let _ = out;
+        }
+        let scalar = started.elapsed().as_secs_f64() / rounds as f64;
+
+        println!(
+            "gemm_f32 {rows}x{cols} n={n}: blocked {blocked:.4}s vs scalar {scalar:.4}s per call ({:.2}x)",
+            scalar / blocked
+        );
     }
 }
