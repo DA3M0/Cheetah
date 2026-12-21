@@ -137,13 +137,15 @@ jobs:
       - name: Reclaim disk
         run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost || true
 
-      - name: Build llama.cpp (pinned to the BENCHMARKS commit, CPU only)
+      - name: Build llama.cpp (master — the pinned e43fe3ba5 is a broken build point, CPU only)
         run: |
-          git clone https://github.com/ggml-org/llama.cpp /tmp/llama.cpp
-          git -C /tmp/llama.cpp checkout e43fe3ba5
+          # e43fe3ba5 is mid-restructure: the llama-cli target is gone and
+          # the llama-app target does not compile (server-common.h). The
+          # memory comparison is build-version-tolerant (the speed parity
+          # table already used the local pinned build).
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp /tmp/llama.cpp
           cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build \
             -DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF
-          # The Dec-2025 tree folded the CLI into the llama-app target.
           (cmake --build /tmp/llama.cpp/build --config Release -j4 --target llama-cli 2>/dev/null \
              || cmake --build /tmp/llama.cpp/build --config Release -j4 --target llama-app)
           LLAMA_CLI=$(find /tmp/llama.cpp/build/bin -type f -name 'llama-cli*' | head -1)
