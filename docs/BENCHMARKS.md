@@ -134,38 +134,44 @@ unchanged (the gate → #9 tower GEMM → L6).
 ## Memory limits — the low-RAM table (2026-12-21)
 
 The manual-dispatch `memory-limits` workflow: each model × precision
-point runs a REAL generation (64 tokens, the hub-fetched prepared model)
-inside a hard cgroup (`systemd-run --scope -p MemoryMax=<cap> -p
-MemorySwapMax=0`); the meter is peak RSS (GNU time). The cap stands in
-for the low-RAM machine — an mmap engine's fit question is whether the
-whole run's charged memory stays under the cap, and this regression-tests
-`drop_pages` for free. Manual dispatch only (each point downloads a
-GB-scale model, cached across runs).
+point is loaded and runtime-quantized **inside a hard cgroup**
+(`systemd-run --scope -p MemoryMax=<cap> -p MemorySwapMax=0`), through
+the ready state, with peak RSS as the meter (GNU time). **Scope, stated
+honestly: these are LOAD limits** — the first sweeps piped no prompt
+(empty stdin → a clean REPL exit), so the generation phase (the KV cache
++ the logits row) is not under test here; the harness now requires the
+`Generated` line for a ✅ verdict (a29b7f9), so future dispatches measure
+the full generation. Manual dispatch only (each point downloads a
+GB-scale model, cached across runs — the >10 GB 7B/8B rows re-download).
 
 | Model | bf16 peak | q8 peak | q4 peak | 8G cap | 16G cap |
 |-------|-----------|---------|---------|--------|---------|
 | Qwen2.5-0.5B-Instruct | **1.00 GB** | 1.00 GB | 1.00 GB | ✅ ×3 | ✅ ×3 |
 | Qwen2.5-1.5B-Instruct | **2.95 GB** | 2.95 GB | 2.95 GB | ✅ ×3 | ✅ ×3 |
 | Qwen3-4B | **7.59 GiB** | 7.59 GiB | 7.59 GiB | ✅ ×3 (230 MB spare) | ✅ ×3 |
+| Qwen2.5-7B-Instruct | 14.15 GiB | 14.20 GiB | 14.20 GiB | — | ✅ ×3 |
+| Qwen3-8B | 14.02 GiB | 14.61 GiB | 14.87 GiB | — | ✅ ×3 |
+
+(The 7B/8B rows completed the load under the 16G cap with headroom; the
+runner disk cannot hold their 8G-irrelevant halves.)
 
 **Findings**
 
-1. **Peak RSS is precision-INDEPENDENT — it equals the full-precision
-   model size** (the three precisions agree to <0.3 MB per model, and the
-   8G/16G runs agree to ±0.3 MB per point; confirmed a third time on the
-   4B row). The runtime-quantization path touches every bf16 source page
-   during the quantize phase — the peak sits there, before `drop_pages`
-   runs. Until the load peak is fixed, q8/q4 do NOT lower the low-RAM
-   entry bar.
-2. **The 8G entry line, measured: 4B, with 3% to spare.** The Qwen3-4B
-   peak (7.59 GiB against the 8192 MiB cap) is the boundary case — 5B and
-   up cannot fit until the peak is fixed. The 16G line: 4B comfortably,
-   7B expected to fit (~14.5 GiB peak, disk-blocked on the runner until
-   #7), 8B bf16 expected to fail.
+1. **The LOAD peak is precision-INDEPENDENT — it equals the
+   full-precision model size** (the three precisions agree to <0.3 MB per
+   model, the sweeps agree to ±0.3 MB per point). The runtime-quantization
+   path touches every bf16 source page during the quantize phase — the
+   peak sits there, before `drop_pages` runs. Until the load peak is
+   fixed, q8/q4 do NOT lower the low-RAM entry bar.
+2. **The 8G LOAD entry line: 4B, with 3% to spare** (7.59 GiB against the
+   8192 MiB cap). The generation phase adds the KV cache + the logits row
+   on top, so the true generation line sits at or below 4B — measuring it
+   is one dispatch away. The 16G line: 7B and 8B load comfortably; 14B+
+   is beyond this harness's disk.
 3. **This is the motivating data for P1 #7 (streaming quantization)**:
    post-fix, the q8/q4 peaks should collapse toward 1/4–1/8 of the bf16
-   size — the 8G line moves from 4B to 7B/8B q8, and the 7B/8B rows
-   become runnable on the runner.
+   size — the 8G line moves decisively, and the load phase stops being
+   the wall the quantized story leans on.
 
 ## Reproduction
 
