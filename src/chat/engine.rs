@@ -3741,7 +3741,7 @@ mod speculative_tests {
         };
         let prompt: Vec<u32> = (1..=8).collect();
 
-        let plain_engine = Engine::load(path, None, 512, None).unwrap();
+        let plain_engine = Engine::load(&path, None, 512, None).unwrap();
         let mut context = plain_engine.new_context().unwrap();
         let mut plain_sink = CaptureSink { text: String::new() };
         let plain = plain_engine
@@ -3756,8 +3756,8 @@ mod speculative_tests {
             .unwrap();
 
         // The same model doubles as its own draft: every proposal matches.
-        let spec_engine = Engine::load(path, None, 512, None).unwrap();
-        spec_engine.load_draft(path).unwrap();
+        let spec_engine = Engine::load(&path, None, 512, None).unwrap();
+        spec_engine.load_draft(&path).unwrap();
         let mut spec_context = spec_engine.new_context().unwrap();
         let mut spec_sink = CaptureSink { text: String::new() };
         let spec = spec_engine
