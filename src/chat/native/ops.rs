@@ -228,13 +228,14 @@ unsafe fn dot_row_bf16_avx2(row: &[u8], x: &[f32]) -> f32 {
             acc0 = _mm256_fmadd_ps(f_lo, x0, acc0);
             acc1 = _mm256_fmadd_ps(f_hi, x1, acc1);
         }
-        // Horizontal reduction of the two accumulators (once per row — scalar
-        // store + sum is negligible next to the FMA loop).
-        let mut lanes = [0f32; 8];
-        _mm256_storeu_ps(lanes.as_mut_ptr(), acc0);
-        let mut lanes1 = [0f32; 8];
-        _mm256_storeu_ps(lanes1.as_mut_ptr(), acc1);
-        let total: f32 = lanes.iter().sum::<f32>() + lanes1.iter().sum::<f32>();
+        // Horizontal reduction of the two accumulators (once per row —
+        // negligible next to the FMA loop). The TREE reduction via
+        // `horizontal_sum` matches the multi-token kernel's reduction
+        // exactly — a scalar sequential sum here differs by 1-2 ulp per
+        // element, and at real-model widths that noise flips near-tie
+        // argmaxes between the chunked and per-position paths (the
+        // speculative-decoding lossless contract depends on them agreeing).
+        let total = horizontal_sum(acc0) + horizontal_sum(acc1);
         let mut tail_total = 0f32;
         for (index, byte_pair) in tail.as_chunks::<2>().0.iter().enumerate() {
             let x_index = full.len() * 16 + index;
