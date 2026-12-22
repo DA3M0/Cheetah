@@ -3212,15 +3212,36 @@ impl OpsToolbox {
         // head 0's score vector.
         let parallel =
             q_heads > 1 && cache_len >= ATTENTION_PARALLEL_MIN_CACHE && !self.debug_capture_armed;
-        if parallel {
-            let head_results: Vec<(Vec<f32>, Vec<f32>)> = (0..q_heads)
-                .into_par_iter()
-                .map(|head| {
-                    let mut scores = vec![f32::NEG_INFINITY; cache_len];
-                    let mut head_out = vec![0f32; head_dim];
-                    Self::attention_head(
-                        keys,
-                        values,
+        if !self.debug_capture_armed {
+            // The GQA group-blocked kernel (P1 #3 phase 1): one K row load
+            // serves every q head in the group's score pass, one V row load
+            // feeds every head's accumulator in the fused value pass — the
+            // per-head pass re-read the same K/V rows head_group times, and
+            // at 8k that redundancy streamed ~58 MB of KV per layer-position
+            // (the 8k prefill pathology). The heads fan out per kv-head
+            // group (2-way on Qwen-scale GQA); the kernel is bandwidth-bound
+            // after the cut, so the narrow fan-out is enough.
+            let compute_group = |kv_head: usize| -> Vec<f32> {
+                let mut group_out = vec![0f32; head_group * head_dim];
+                match (&keys.storage, &values.storage) {
+                    (KvStorage::F32(k), KvStorage::F32(v)) => Self::attention_group_f32(
+                        k, v, q, cache_len, window_start, kv_dim, head_group, head_dim, scale,
+                        kv_head, &mut group_out,
+                    ),
+                    (
+                        KvStorage::Q8 {
+                            codes: key_codes,
+                            scales: key_scales,
+                        },
+                        KvStorage::Q8 {
+                            codes: value_codes,
+                            scales: value_scales,
+                        },
+                    ) => Self::attention_group_q8(
+                        key_codes,
+                        key_scales,
+                        value_codes,
+                        value_scales,
                         q,
                         cache_len,
                         window_start,
@@ -3229,17 +3250,25 @@ impl OpsToolbox {
                         head_group,
                         head_dim,
                         scale,
-                        head,
-                        &mut scores,
-                        &mut head_out,
-                    );
-                    (scores, head_out)
-                })
-                .collect();
-            for (head, (_, head_out)) in head_results.iter().enumerate() {
-                out[head * head_dim..(head + 1) * head_dim].copy_from_slice(head_out);
+                        kv_head,
+                        &mut group_out,
+                    ),
+                    _ => unreachable!("key and value caches always share one storage mode"),
+                }
+                group_out
+            };
+            let group_outs: Vec<Vec<f32>> = if parallel {
+                (0..kv_heads).into_par_iter().map(compute_group).collect()
+            } else {
+                (0..kv_heads).map(compute_group).collect()
+            };
+            for (kv_head, group_out) in group_outs.iter().enumerate() {
+                let base = kv_head * head_group * head_dim;
+                out[base..base + head_group * head_dim].copy_from_slice(group_out);
             }
-        } else {
+            return;
+        }
+        {
             let mut scores = std::mem::take(&mut self.scores);
             scores.clear();
             scores.resize(cache_len, f32::NEG_INFINITY);
@@ -3436,6 +3465,225 @@ impl OpsToolbox {
                 weight,
                 out_head,
             );
+        }
+    }
+
+    /// The GQA group-blocked attention, f32 storage (P1 #3 phase 1): one K
+    /// row load serves every q head in the group's score pass, one V row
+    /// load feeds every head's accumulator in the fused value pass — the
+    /// per-head pass re-read the same K/V rows head_group times, and at 8k
+    /// that redundancy streamed ~58 MB of KV per layer-position. The
+    /// FA-style single pass: the K and V blocks stream adjacently, the
+    /// per-head softmax state is a running max/sum, and the score buffer is
+    /// bounded by the KV block (never the window). The online-softmax
+    /// rescale arithmetic is mathematically equal to the two-pass form and
+    /// consistent across both decode paths (they share this kernel), so the
+    /// lossless contracts hold.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_group_f32(
+        keys: &[f32],
+        values: &[f32],
+        q: &[f32],
+        cache_len: usize,
+        window_start: usize,
+        kv_dim: usize,
+        head_group: usize,
+        head_dim: usize,
+        scale: f32,
+        kv_head: usize,
+        out_group: &mut [f32],
+    ) {
+        const KV_BLOCK: usize = 256;
+        let kv_base = kv_head * head_dim;
+        let group_q_base = kv_head * head_group * head_dim;
+        // The split-K structure (flash-decoding): the KV span splits into
+        // block PARTIALS computed in parallel (many concurrent streams —
+        // the 8k decode is bandwidth-bound and 2 sequential streams cannot
+        // saturate DRAM), then the partials merge through their running
+        // maxima. Each partial is one block's (m, l, acc) for the group's
+        // heads; the K row still loads once for the whole head group.
+        let blocks: Vec<(usize, usize)> = (window_start..cache_len)
+            .step_by(KV_BLOCK)
+            .map(|start| (start, (start + KV_BLOCK).min(cache_len)))
+            .collect();
+        let partials: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = blocks
+            .par_iter()
+            .map(|(block_start, block_end)| {
+                let block_len = block_end - block_start;
+                let mut bm = vec![f32::NEG_INFINITY; head_group];
+                let mut bl = vec![0f32; head_group];
+                let mut bacc = vec![0f32; head_group * head_dim];
+                let mut block_scores = vec![0f32; head_group * block_len];
+                for (gi, pos) in (*block_start..*block_end).enumerate() {
+                    let k_base = pos * kv_dim + kv_base;
+                    let k_row = &keys[k_base..k_base + head_dim];
+                    for h in 0..head_group {
+                        let q_base = group_q_base + h * head_dim;
+                        let score: f32 = k_row
+                            .iter()
+                            .zip(&q[q_base..q_base + head_dim])
+                            .map(|(k, q)| k * q)
+                            .sum::<f32>()
+                            * scale;
+                        block_scores[h * block_len + gi] = score;
+                    }
+                }
+                for h in 0..head_group {
+                    let scores = &block_scores[h * block_len..h * block_len + block_len];
+                    bm[h] = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let acc_row = &mut bacc[h * head_dim..(h + 1) * head_dim];
+                    for (gi, pos) in (*block_start..*block_end).enumerate() {
+                        let weight = (scores[gi] - bm[h]).exp();
+                        bl[h] += weight;
+                        let v_base = pos * kv_dim + kv_base;
+                        let v_row = &values[v_base..v_base + head_dim];
+                        for (acc_value, v) in acc_row.iter_mut().zip(v_row) {
+                            *acc_value += weight * v;
+                        }
+                    }
+                }
+                (bm, bl, bacc)
+            })
+            .collect();
+        // The partial merge: the global max per head, then every partial
+        // rescales its accumulator and denominator into the global frame.
+        let mut m = vec![f32::NEG_INFINITY; head_group];
+        for (bm, _, _) in partials.iter() {
+            for h in 0..head_group {
+                m[h] = m[h].max(bm[h]);
+            }
+        }
+        let mut l = vec![0f32; head_group];
+        let mut acc = vec![0f32; head_group * head_dim];
+        for (bm, bl, bacc) in partials.iter() {
+            for h in 0..head_group {
+                let rescale = (bm[h] - m[h]).exp();
+                l[h] += bl[h] * rescale;
+                let acc_row = &mut acc[h * head_dim..(h + 1) * head_dim];
+                for (acc_value, partial_value) in
+                    acc_row.iter_mut().zip(&bacc[h * head_dim..(h + 1) * head_dim])
+                {
+                    *acc_value += partial_value * rescale;
+                }
+            }
+        }
+        // The normalization + the group's output slice.
+        for h in 0..head_group {
+            let inv = 1.0 / l[h];
+            let out_base = h * head_dim;
+            for (out_value, acc_value) in out_group[out_base..out_base + head_dim]
+                .iter_mut()
+                .zip(&acc[h * head_dim..(h + 1) * head_dim])
+            {
+                *out_value = acc_value * inv;
+            }
+        }
+    }
+
+    /// The GQA group-blocked attention, Q8 storage: the same structure as
+    /// [`Self::attention_group_f32`] with the int8 domain's score and value
+    /// math (the per-position key scale folds into the score, the value
+    /// scale folds into the weight — the cache is never dequantized whole).
+    #[allow(clippy::too_many_arguments)]
+    fn attention_group_q8(
+        key_codes: &[i8],
+        key_scales: &[f32],
+        value_codes: &[i8],
+        value_scales: &[f32],
+        q: &[f32],
+        cache_len: usize,
+        window_start: usize,
+        kv_dim: usize,
+        kv_heads: usize,
+        head_group: usize,
+        head_dim: usize,
+        scale: f32,
+        kv_head: usize,
+        out_group: &mut [f32],
+    ) {
+        const KV_BLOCK: usize = 256;
+        let kv_base = kv_head * head_dim;
+        let group_q_base = kv_head * head_group * head_dim;
+        // The split-K structure (see the f32 variant): block partials in
+        // parallel, then the maxima merge — the many concurrent streams are
+        // what saturates DRAM at long contexts.
+        let blocks: Vec<(usize, usize)> = (window_start..cache_len)
+            .step_by(KV_BLOCK)
+            .map(|start| (start, (start + KV_BLOCK).min(cache_len)))
+            .collect();
+        let partials: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = blocks
+            .par_iter()
+            .map(|(block_start, block_end)| {
+                let block_len = block_end - block_start;
+                let mut bm = vec![f32::NEG_INFINITY; head_group];
+                let mut bl = vec![0f32; head_group];
+                let mut bacc = vec![0f32; head_group * head_dim];
+                let mut block_scores = vec![0f32; head_group * block_len];
+                for (gi, pos) in (*block_start..*block_end).enumerate() {
+                    let code_base = pos * kv_dim + kv_base;
+                    for h in 0..head_group {
+                        let q_base = group_q_base + h * head_dim;
+                        let score = dot_i8_f32(
+                            &key_codes[code_base..code_base + head_dim],
+                            &q[q_base..q_base + head_dim],
+                        ) * key_scales[pos * kv_heads + kv_head]
+                            * scale;
+                        block_scores[h * block_len + gi] = score;
+                    }
+                }
+                for h in 0..head_group {
+                    let scores = &block_scores[h * block_len..h * block_len + block_len];
+                    bm[h] = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let acc_row = &mut bacc[h * head_dim..(h + 1) * head_dim];
+                    for (gi, pos) in (*block_start..*block_end).enumerate() {
+                        // The softmax denominator accumulates the EXP term
+                        // only — the value scale folds into the WEIGHT (the
+                        // accumulator's input), never into `l` (folding it
+                        // here would turn the normalization into a
+                        // scale-weighted mean).
+                        let exp_term = (scores[gi] - bm[h]).exp();
+                        bl[h] += exp_term;
+                        let weight = exp_term * value_scales[pos * kv_heads + kv_head];
+                        let code_base = pos * kv_dim + kv_base;
+                        accumulate_i8_f32(
+                            &value_codes[code_base..code_base + head_dim],
+                            weight,
+                            acc_row,
+                        );
+                    }
+                }
+                (bm, bl, bacc)
+            })
+            .collect();
+        let mut m = vec![f32::NEG_INFINITY; head_group];
+        for (bm, _, _) in partials.iter() {
+            for h in 0..head_group {
+                m[h] = m[h].max(bm[h]);
+            }
+        }
+        let mut l = vec![0f32; head_group];
+        let mut acc = vec![0f32; head_group * head_dim];
+        for (bm, bl, bacc) in partials.iter() {
+            for h in 0..head_group {
+                let rescale = (bm[h] - m[h]).exp();
+                l[h] += bl[h] * rescale;
+                let acc_row = &mut acc[h * head_dim..(h + 1) * head_dim];
+                for (acc_value, partial_value) in
+                    acc_row.iter_mut().zip(&bacc[h * head_dim..(h + 1) * head_dim])
+                {
+                    *acc_value += partial_value * rescale;
+                }
+            }
+        }
+        for h in 0..head_group {
+            let inv = 1.0 / l[h];
+            let out_base = h * head_dim;
+            for (out_value, acc_value) in out_group[out_base..out_base + head_dim]
+                .iter_mut()
+                .zip(&acc[h * head_dim..(h + 1) * head_dim])
+            {
+                *out_value = acc_value * inv;
+            }
         }
     }
 
@@ -4588,5 +4836,109 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod attention_bench {
+    use super::*;
+
+    /// P1 #3 phase 1 acceptance (`cargo test --release bench_attention_group
+    /// -- --ignored --nocapture`): the GQA group-blocked kernel vs the
+    /// per-head pass at the 8192 context, on the Qwen 14q/2kv/64 shape. The
+    /// per-head pass re-reads the same K/V rows head_group times — at 8k
+    /// that streamed ~58 MB of KV per layer-position (the bandwidth
+    /// saturation behind the 8k prefill pathology). The parity check is the
+    /// mathematical-equality guard (the online softmax vs the two-pass).
+    #[test]
+    #[ignore]
+    fn bench_attention_group_at_long_context() {
+        let q_heads = 14usize;
+        let kv_heads = 2usize;
+        let head_dim = 64usize;
+        let head_group = q_heads / kv_heads;
+        let kv_dim = kv_heads * head_dim;
+        let cache_len = 8192usize;
+        let mut state = 0x12345678u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 16) as f32 / u16::MAX as f32 - 0.5) / 4.0
+        };
+        let keys: Vec<f32> = (0..cache_len * kv_dim).map(|_| next()).collect();
+        let values: Vec<f32> = (0..cache_len * kv_dim).map(|_| next()).collect();
+        let q: Vec<f32> = (0..q_heads * head_dim).map(|_| next()).collect();
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let rounds = 3;
+
+        // The per-head pass (the old structure, inline): 14-way rayon, each
+        // head re-reading the whole K and V spans.
+        let started = std::time::Instant::now();
+        let mut out_per_head = vec![0f32; q_heads * head_dim];
+        for _ in 0..rounds {
+            let head_outs: Vec<Vec<f32>> = (0..q_heads)
+                .into_par_iter()
+                .map(|head| {
+                    let mut scores = vec![0f32; cache_len];
+                    let mut head_out = vec![0f32; head_dim];
+                    OpsToolbox::attention_head_f32(
+                        &keys, &values, &q, cache_len, 0, kv_dim, head_group, head_dim, scale,
+                        head, &mut scores, &mut head_out,
+                    );
+                    head_out
+                })
+                .collect();
+            for (head, head_out) in head_outs.iter().enumerate() {
+                out_per_head[head * head_dim..(head + 1) * head_dim].copy_from_slice(head_out);
+            }
+        }
+        let per_head = started.elapsed().as_secs_f64() / rounds as f64;
+
+        // The group-blocked kernel: 2-way rayon (the kv-head groups), one
+        // fused pass each — the wall-clock comparison the dispatch actually
+        // runs.
+        let started = std::time::Instant::now();
+        let mut out_group = vec![0f32; q_heads * head_dim];
+        for _ in 0..rounds {
+            let group_outs: Vec<Vec<f32>> = (0..kv_heads)
+                .into_par_iter()
+                .map(|kv_head| {
+                    let mut group_out =
+                        vec![0f32; head_group * head_dim];
+                    OpsToolbox::attention_group_f32(
+                        &keys,
+                        &values,
+                        &q,
+                        cache_len,
+                        0,
+                        kv_dim,
+                        head_group,
+                        head_dim,
+                        scale,
+                        kv_head,
+                        &mut group_out,
+                    );
+                    group_out
+                })
+                .collect();
+            for (kv_head, group_out) in group_outs.iter().enumerate() {
+                out_group[kv_head * head_group * head_dim..(kv_head + 1) * head_group * head_dim]
+                    .copy_from_slice(group_out);
+            }
+        }
+        let group = started.elapsed().as_secs_f64() / rounds as f64;
+
+        let max_diff = out_per_head
+            .iter()
+            .zip(out_group.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        println!(
+            "attention 14q/2kv/64 @ {cache_len}: per-head {per_head:.4}s vs group {group:.4}s per call ({:.2}x), max_diff={max_diff:.3e}",
+            per_head / group
+        );
+        assert!(
+            max_diff < 1e-3,
+            "the group kernel must track the two-pass math: {max_diff}"
+        );
     }
 }
