@@ -3791,6 +3791,19 @@ mod speculative_tests {
             plain.generated_tokens, spec.generated_tokens,
             "the token count must match too"
         );
+        // The self-draft timing is the mechanism's CEILING probe, not the
+        // product number: the draft here costs the same per forward as the
+        // target, so the real 0.5B→1.5B pairing is where the speedup lives.
+        let (plain_rate, spec_rate) = (
+            plain.tokens_per_second().unwrap_or(0.0),
+            spec.tokens_per_second().unwrap_or(0.0),
+        );
+        eprintln!(
+            "plain: {} tokens at {plain_rate:.2} tokens/s | spec: {} tokens at {spec_rate:.2} tokens/s | self-draft ratio {spec_rate:.3}/{plain_rate:.3} = {:.2}x",
+            plain.generated_tokens,
+            spec.generated_tokens,
+            spec_rate / plain_rate.max(0.001),
+        );
     }
 
     /// The bit-exactness probe at the real-model scale: `forward_verify`'s
