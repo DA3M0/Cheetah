@@ -5,6 +5,20 @@ releases.
 
 ## Unreleased
 
+- Speculative decoding v1 (L6, `--draft <path>` on chat): a smaller
+  same-tokenizer checkpoint drafts up to 3 continuations per round; ONE
+  batched verify forward accepts the target's own token plus every draft
+  the target agrees with, the KV rolls back to the accepted prefix, and
+  the round's last token re-feeds as the next round's input. Greedy-only
+  (lossless — every emitted token is the target's own argmax), native
+  CPU backends, `qwen2`/`llama`/`qwen3` wired. The underpinnings: the
+  chunked verify path is now BIT-EXACT with the per-position decode (the
+  bf16 single-token kernel's reduction was a scalar sum where the
+  multi-token kernel uses the tree sum — 2e-5 of noise at real-model
+  widths, enough to flip near-tie argmaxes) and the KV truncation
+  rollback (`kv_truncate`) is parity-proven. CI: the linux-speculative
+  lane gates the lossless contract + the real-model verify probe on
+  every push.
 - F16 checkpoints join the batched prefill: the blocked GEMM path that
   Bf16/Q8 ride now serves F16 too (each weight row's half lanes decode
   once per token group instead of once per token) — **1.75× faster f16

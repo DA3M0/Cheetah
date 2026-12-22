@@ -115,9 +115,9 @@ jobs:
   linux-speculative:
     name: Linux — speculative decoding (the lossless contract)
     runs-on: ubuntu-latest
-    # The diagnosis lane while the lossless divergence is being chased; the
-    # flag drops once the contract holds on CI.
-    continue-on-error: true
+    # The lossless regression gate: greedy + a same-model draft must produce
+    # the identical text as the plain loop (the contract the L6 work
+    # established; the probe pins the verify path's bit-exactness).
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
