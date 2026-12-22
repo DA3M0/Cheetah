@@ -3806,8 +3806,11 @@ mod speculative_tests {
             .as_str()
             .unwrap_or(raw_config["model_type"].as_str().unwrap_or("qwen2"))
             .to_owned();
+        // The same weight resolution Engine::load runs — load_model takes the
+        // resolved shard files, not the directory.
+        let (weight_paths, _) = resolve_model_files(&path).unwrap();
         let (_, mut model) = crate::chat::registry::load_model(
-            std::slice::from_ref(&path),
+            &weight_paths,
             &config_bytes,
             raw_config,
             &architecture,
