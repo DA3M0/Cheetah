@@ -2307,6 +2307,12 @@ impl Engine {
             // The round's first input: the pending token re-feeds (round 2+,
             // its KV row appends here) or the target's argmax of the pending
             // distribution (round 1, from the prefill logits).
+            // Whether the round's first input is a NEW token (round 1: the
+            // target's argmax of the prefill distribution — it still needs
+            // emitting) or the re-fed pending token (round 2+: already
+            // emitted last round — it rides the verify input only to append
+            // its KV row).
+            let first_is_new = pending_token.is_none();
             let first = match pending_token.take() {
                 Some(token) => token,
                 None => greedy_token(&pending_logits, &history, options)?,
@@ -2350,7 +2356,9 @@ impl Engine {
             // round's earlier tokens. A stale window flips near-tie argmaxes
             // and breaks the lossless contract.
             let mut round_tokens = Vec::with_capacity(span.len() + 1);
-            round_tokens.push(first);
+            if first_is_new {
+                round_tokens.push(first);
+            }
             let mut full_match = true;
             let mut hit_eos = false;
             for (j, drafted_token) in drafted.iter().enumerate() {
@@ -2396,7 +2404,11 @@ impl Engine {
             // Roll both KVs back to the accepted prefix; the round's last
             // token re-feeds as the next round's first input (its KV row
             // appends there — with a full match the truncate is a no-op).
-            committed += round_tokens.len() - 1;
+            // Round 1's `first` carries a KV row and sits inside
+            // `round_tokens` (hence -1); round 2+'s re-fed first appends its
+            // row as this round's input and is NOT in `round_tokens` (hence
+            // the full count).
+            committed += round_tokens.len() - usize::from(first_is_new);
             if !model.kv_truncate(committed) || !draft.kv_truncate(committed) {
                 return Err("The speculative rollback lost KV truncation support.".to_string());
             }
