@@ -148,7 +148,10 @@ jobs:
 
       - name: The draft-pair measurement (0.5B drafting for 1.5B — the >=1.8x criterion)
         run: |
+          set -o pipefail
           echo "--- plain 1.5B ---"
-          echo 'Hello' | target/release/cheetah "$DEST15" --max-tokens 64 --temperature 0 2>/dev/null | grep -a Generated || true
+          echo 'Hello' | target/release/cheetah "$DEST15" --max-tokens 64 --temperature 0 > /tmp/plain.log 2>&1 || { echo "PLAIN FAILED:"; tail -5 /tmp/plain.log; }
+          grep -a Generated /tmp/plain.log || tail -5 /tmp/plain.log
           echo "--- speculative: 0.5B drafts, 1.5B verifies ---"
-          echo 'Hello' | target/release/cheetah "$DEST15" --draft "$DEST" --max-tokens 64 --temperature 0 2>/dev/null | grep -a Generated || true
+          echo 'Hello' | target/release/cheetah "$DEST15" --draft "$DEST" --max-tokens 64 --temperature 0 > /tmp/spec.log 2>&1 || { echo "SPEC FAILED:"; tail -5 /tmp/spec.log; }
+          grep -a Generated /tmp/spec.log || tail -5 /tmp/spec.log
