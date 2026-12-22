@@ -3788,7 +3788,7 @@ mod speculative_tests {
     /// regime's near-tie argmaxes flip. The per-row max_diff prints whether
     /// the drift is 1-ulp noise or structural.
     #[test]
-    fn forward_verify_rows_match_per_position_on_the_real_model() {
+    fn speculative_verify_rows_match_per_position_on_the_real_model() {
         if std::env::var("CHEETAH_TEST_SPEC").is_err() {
             eprintln!("skipping real-model verify probe (set CHEETAH_TEST_SPEC=1)");
             return;

@@ -141,4 +141,4 @@ jobs:
         env:
           CHEETAH_TEST_SPEC: 1
           CHEETAH_TEST_SPEC_MODEL: ${{ env.DEST }}
-        run: cargo test --bin cheetah speculative verify -- --nocapture
+        run: cargo test --bin cheetah speculative -- --nocapture
