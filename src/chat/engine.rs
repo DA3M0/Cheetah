@@ -3806,15 +3806,23 @@ mod speculative_tests {
             .as_str()
             .unwrap_or(raw_config["model_type"].as_str().unwrap_or("qwen2"))
             .to_owned();
-        // The same weight resolution Engine::load runs — load_model takes the
-        // resolved shard files, not the directory.
-        let (weight_paths, _) = resolve_model_files(&path).unwrap();
-        let (_, mut model) = crate::chat::registry::load_model(
-            &weight_paths,
-            &config_bytes,
-            raw_config,
+        // The same native loading path Engine::load runs — load_model itself
+        // is the Vulkan/fallback entry and always errors for native.
+        let loader = match crate::chat::registry::backend_loader_for_architecture(
             &architecture,
+            "native",
+        ) {
+            Some(crate::chat::registry::BackendLoader::Native(loader)) => loader,
+            _ => panic!("the probe architecture has no native backend"),
+        };
+        let family = crate::chat::registry::family_for_architecture(&architecture)
+            .expect("the probe architecture registers family parameters");
+        let mut model = loader(
+            &path,
+            &config_bytes,
+            &raw_config,
             &std::collections::BTreeMap::new(),
+            family,
         )
         .unwrap();
         let vocab = model
