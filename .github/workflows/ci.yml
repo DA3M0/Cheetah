@@ -128,17 +128,27 @@ jobs:
         with:
           path: ~/cheetah-models
           key: cheetah-models-spec-v1
-      - name: Fetch + prepare the model (the hub path)
+      - name: Fetch + prepare the models (the hub path — the 0.5B/1.5B draft pair)
         run: |
           cargo build --release --features avx2,hub
           mkdir -p ~/cheetah-models
-          DEST="$HOME/cheetah-models/Qwen_Qwen2.5-0.5B-Instruct"
-          if [ ! -f "$DEST/cheetah_manifest.json" ]; then
-            target/release/cheetah init --endpoint hf Qwen/Qwen2.5-0.5B-Instruct "$DEST"
-          fi
-          echo "DEST=$DEST" >> "$GITHUB_ENV"
+          for repo in Qwen/Qwen2.5-0.5B-Instruct Qwen/Qwen2.5-1.5B-Instruct; do
+            DEST="$HOME/cheetah-models/$(echo "$repo" | tr '/' '_')"
+            if [ ! -f "$DEST/cheetah_manifest.json" ]; then
+              target/release/cheetah init --endpoint hf "$repo" "$DEST"
+            fi
+          done
+          echo "DEST=$HOME/cheetah-models/Qwen_Qwen2.5-0.5B-Instruct" >> "$GITHUB_ENV"
+          echo "DEST15=$HOME/cheetah-models/Qwen_Qwen2.5-1.5B-Instruct" >> "$GITHUB_ENV"
       - name: The lossless contract (the same model as its own draft, 100% acceptance)
         env:
           CHEETAH_TEST_SPEC: 1
           CHEETAH_TEST_SPEC_MODEL: ${{ env.DEST }}
         run: cargo test --bin cheetah speculative -- --nocapture
+
+      - name: The draft-pair measurement (0.5B drafting for 1.5B — the >=1.8x criterion)
+        run: |
+          echo "--- plain 1.5B ---"
+          echo 'Hello' | target/release/cheetah "$DEST15" --max-tokens 64 --temperature 0 2>/dev/null | grep -a Generated || true
+          echo "--- speculative: 0.5B drafts, 1.5B verifies ---"
+          echo 'Hello' | target/release/cheetah "$DEST15" --draft "$DEST" --max-tokens 64 --temperature 0 2>/dev/null | grep -a Generated || true
