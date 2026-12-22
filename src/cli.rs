@@ -182,6 +182,11 @@ pub fn parse_chat_args(
                 options.system = Some(parse_text_option(args, index, "--system")?);
                 context.chat_options_specified = true;
             }
+            "--draft" => {
+                index += 1;
+                options.draft = Some(parse_text_option(args, index, "--draft")?);
+                context.chat_options_specified = true;
+            }
             "--context" => {
                 index += 1;
                 let name = parse_text_option(args, index, "--context")?;
