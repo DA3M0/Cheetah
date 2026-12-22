@@ -2290,6 +2290,11 @@ impl Engine {
         let capture_text = sink.capture_text();
         let mut pending_token: Option<u32> = None;
         let mut committed = prompt.len();
+        // The acceptance instrumentation (CHEETAH_SPEC_STATS=1): the drafted
+        // vs accepted counts are the rate-determining numbers of the whole
+        // mechanism — the speedup is a function of this ratio alone.
+        let spec_stats = std::env::var("CHEETAH_SPEC_STATS").is_ok();
+        let (mut drafted_total, mut accepted_total, mut rounds) = (0usize, 0usize, 0usize);
         // The draft rides the OS page cache (no Ant plan): prefill its KV for
         // the prompt once; the per-round truncation keeps it aligned.
         draft.clear_cache();
@@ -2361,6 +2366,7 @@ impl Engine {
             }
             let mut full_match = true;
             let mut hit_eos = false;
+            let drafted_this_round = drafted.len();
             for (j, drafted_token) in drafted.iter().enumerate() {
                 let row_start = j * vocab;
                 let verified = greedy_token(
@@ -2400,6 +2406,15 @@ impl Engine {
             }
             if hit_eos {
                 break 'rounds;
+            }
+            let accepted_this_round = round_tokens.len() - 1; // minus the re-fed first
+            drafted_total += drafted_this_round;
+            accepted_total += accepted_this_round;
+            rounds += 1;
+            if spec_stats {
+                eprintln!(
+                    "spec round {rounds}: drafted {drafted_this_round}, accepted {accepted_this_round}, committed {committed}"
+                );
             }
             // Roll both KVs back to the accepted prefix; the round's last
             // token re-feeds as the next round's first input (its KV row
@@ -2453,6 +2468,12 @@ impl Engine {
         sink.finish()?;
         model.clear_cache();
         draft.clear_cache();
+        if spec_stats && drafted_total > 0 {
+            eprintln!(
+                "spec totals: {rounds} rounds, drafted {drafted_total}, accepted {accepted_total} ({:.0}% acceptance)",
+                accepted_total as f64 / drafted_total as f64 * 100.0
+            );
+        }
         tracing::debug!(
             prompt_tokens = prompt.len(),
             generated_tokens = generated_tokens.len(),
