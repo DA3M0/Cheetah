@@ -1,0 +1,25 @@
+name: macOS install check
+
+# The macOS build check, DISPATCH-ONLY (Actions → Run workflow): the
+# installer's Darwin branch — the CLT-anchored cc path, the sysctl tier
+# probe, the apple-darwin toolchain, the CPU-native build. Split from
+# ci.yml after the two auto-runs died waiting for a macos-14 runner
+# (zero steps executed — placement, not quota); triggering here keeps
+# the probe one click without burning the push matrix. continue-on-error
+# while the C substrate's macOS compatibility soaks (the substrate's
+# platform branch is 2.0) — a red is the mac to-do list.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  macos-install:
+    name: macOS — install.sh (Intel + Apple Silicon; the CPU-native build)
+    runs-on: macos-14
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: The in-checkout path — the provisioned apple-darwin toolchain + the sysctl probe + the release build
+        run: |
+          sh install.sh
+          "$HOME/.local/bin/cheetah" --version
