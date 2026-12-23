@@ -13,7 +13,7 @@
 #
 # Environment (all optional):
 #   CHEETAH_VERSION       the source tag for the curl|sh path (default
-#                         v1.5.3; "main" tracks the branch)
+#                         v1.6.0; "main" tracks the branch)
 #   CHEETAH_SRC           build a local source tree instead of downloading
 #   CHEETAH_SRC_URL       build from an arbitrary source tarball URL
 #   CHEETAH_RUST_VERSION  the toolchain pin (default 1.98.0)
@@ -25,11 +25,16 @@
 #   CHEETAH_INSTALL_TMP   the build workspace (default $TMPDIR/cheetah-install-PID)
 #   CHEETAH_KEEP=1        keep the workspace for debugging
 #
+# Platforms: Linux x86_64 (the extension tiers) and Linux aarch64 (the
+# portable scalar build — the ARM instruction tiers land in 1.6.1+, and
+# this installer already probes and reports what this cpu would take).
+# macOS is a 2.0 destination.
+#
 # Disk: ~3 GB free in TMPDIR during the build (cleaned after).
 set -eu
 
 RUST_VERSION="${CHEETAH_RUST_VERSION:-1.98.0}"
-CHEETAH_VERSION="${CHEETAH_VERSION:-v1.5.3}"
+CHEETAH_VERSION="${CHEETAH_VERSION:-v1.6.0}"
 REPO="DA3M0/Cheetah"
 INSTALL_DIR="${HOME}/.local/bin"
 CPUINFO="/proc/cpuinfo"
@@ -46,9 +51,25 @@ fetch() { # fetch <output> <url>
 }
 
 # ── the platform gate (the installer ships the glibc Linux toolchain) ──
-case "$(uname -s)" in
+# x86_64 gets the extension tiers; aarch64 gets the portable scalar build
+# today (the ARM instruction tiers land in 1.6.1+ — P1 #9 — and this
+# installer already probes what this cpu would take); macOS is a 2.0
+# destination.
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+case "$OS" in
     Linux) ;;
-    *) fail "install.sh targets Linux — on macOS use rustup + cargo build (the mac support lands with 2.0)" ;;
+    Darwin)
+        if [ "$ARCH" = "arm64" ]; then
+            fail "macOS (Apple Silicon) is a 2.0 destination — the mac substrate (the unified-memory Ant + MoltenVK) lands there; today: rustup + cargo build"
+        fi
+        fail "macOS is a 2.0 destination — today: rustup + cargo build (the mac support lands with 2.0)"
+        ;;
+    *) fail "unsupported platform '$OS' — install.sh targets Linux (x86_64 / aarch64)" ;;
+esac
+case "$ARCH" in
+    x86_64|aarch64) ;;
+    *) fail "unsupported architecture '$ARCH' — the tiers cover x86_64 and aarch64 (the ARM tiers land in 1.6.1+)" ;;
 esac
 if ldd --version 2>/dev/null | grep -q musl; then
     fail "musl systems are not covered — install rust+cargo via the package manager and build per the README"
@@ -68,26 +89,54 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# ── the CPU tier detection (avx512-vnni > avx512 > avx-vnni > avx2) ────
+# ── the CPU tier detection ─────────────────────────────────────────────
+# x86_64: the extension tiers, highest first (avx512-vnni > avx512 >
+# avx-vnni > avx2; each cargo feature implies its lower, so one name
+# carries the stack). aarch64: the instruction map is PROBED and
+# reported — the fp16/dotprod/i8mm/sve counterparts of the x86 tiers —
+# but the portable scalar default builds today (the ARM tiers land in
+# 1.6.1+, P1 #9).
 detect_tier() {
-    if [ "$(uname -m)" != "x86_64" ] || [ ! -r "$CPUINFO" ]; then
-        echo ""   # non-x86 (or no cpuinfo): the scalar default
-        return
-    fi
-    if grep -q ' avx512_vnni' "$CPUINFO"; then
-        echo "avx512-vnni"
-    elif grep -q ' avx512f' "$CPUINFO"; then
-        echo "avx512"
-    elif grep -q ' avx_vnni' "$CPUINFO"; then
-        echo "avx-vnni"
-    elif grep -q ' avx2' "$CPUINFO"; then
-        echo "avx2"
+    if [ "$ARCH" = "x86_64" ] && [ -r "$CPUINFO" ]; then
+        if grep -q ' avx512_vnni' "$CPUINFO"; then
+            echo "avx512-vnni"
+        elif grep -q ' avx512f' "$CPUINFO"; then
+            echo "avx512"
+        elif grep -q ' avx_vnni' "$CPUINFO"; then
+            echo "avx-vnni"
+        elif grep -q ' avx2' "$CPUINFO"; then
+            echo "avx2"
+        else
+            echo ""
+        fi
     else
         echo ""
     fi
 }
+
+# The aarch64 forward-report: which of the future tier map's extensions
+# THIS cpu carries (report-only — the portable default builds today).
+report_arm_map() {
+    [ "$ARCH" = "aarch64" ] || return 0
+    [ -r "$CPUINFO" ] || return 0
+    log "cheetah installer: aarch64 — the portable scalar build (the ARM tiers land in 1.6.1+, P1 #9)"
+    arm_features=$(grep -m1 '^Features' "$CPUINFO" || true)
+    [ -n "$arm_features" ] || return 0
+    future=""
+    echo "$arm_features" | grep -q 'asimddp' && future="$future dotprod"
+    echo "$arm_features" | grep -q 'fphp' && future="$future fp16"
+    echo "$arm_features" | grep -q 'i8mm' && future="$future i8mm"
+    echo "$arm_features" | grep -q 'sve' && future="$future sve"
+    if [ -n "$future" ]; then
+        log "  the tiers this cpu would take once 1.6.1+ unlocks them:$future (neon is the aarch64 baseline)"
+    else
+        log "  neon is the aarch64 baseline; no higher extensions probed"
+    fi
+    return 0
+}
 TIER="$(detect_tier)"
 log "cheetah installer: tier='${TIER:-scalar (default)}'"
+report_arm_map
 
 # ── the feature set (the tier + the opt-in backends, or the override) ──
 FEATURES="${CHEETAH_FEATURES:-}"
@@ -175,8 +224,12 @@ set -- --release --manifest-path "$SRC/Cargo.toml" --target-dir "$WORK/target"
 if [ -n "$FEATURES" ]; then
     set -- "$@" --features "$FEATURES"
 fi
-RUSTFLAGS="-C target-cpu=native" "$RUST_DIR/bin/cargo" build "$@" \
-    || fail "the build failed"
+if ! RUSTFLAGS="-C target-cpu=native" "$RUST_DIR/bin/cargo" build "$@"; then
+    if [ "$ARCH" = "aarch64" ]; then
+        fail "the build failed — the aarch64 port is 1.6.1+ work (P1 #9) and untested at scale; what broke is worth an issue"
+    fi
+    fail "the build failed"
+fi
 
 BINARY="$WORK/target/release/cheetah"
 [ -x "$BINARY" ] || fail "the build produced no binary"

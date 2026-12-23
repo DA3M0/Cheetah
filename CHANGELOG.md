@@ -3,6 +3,17 @@
 The user-facing version history. The per-release pages live on the GitHub
 releases.
 
+## Unreleased
+
+- The installer grows the platform/instruction-set detection ahead of the
+  heterogeneous arrivals: the aarch64 path is structured end to end (the
+  Rust dist triple, the portable scalar build, and a forward probe that
+  reports which of the ARM instruction tiers — fp16/dotprod/i8mm/sve —
+  the cpu would take once 1.6.1+ unlocks them, P1 #9), the macOS gate
+  names the Apple Silicon destination (the 2.0 substrate), unsupported
+  architectures fail loudly, and the piped-install default source pin
+  moves v1.5.3 → v1.6.0.
+
 ## v1.6.0 — the performance cycle opens (2026-12-23)
 
 - The P3.4 closeout batch brings the per-family wiring to FULL coverage
