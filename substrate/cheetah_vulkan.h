@@ -177,6 +177,20 @@ int vk_qwen_attention_device(const float *query, void *keys, void *values,
                              uint32_t kv_heads, uint32_t head_dim,
                              uint32_t sliding_window);
 
+/* Attention over the Q8 device-resident KV cache (shared op 20): the cache
+ * stores symmetric int8 codes per direction —
+ * `[position * kv_heads * head_dim + head * head_dim + dim]` byte layout —
+ * plus one interleaved scale buffer holding a f32 scale per
+ * (position, kv_head, direction): `scale[position * 2 * kv_heads + kv_head]`
+ * for keys, `+ kv_heads` for values. All three pool pointers bind in place;
+ * the query still comes from host. Returns 0 on success, -1 on failure. */
+int vk_qwen_attention_device_q8(const float *query, void *key_codes,
+                                void *value_codes, void *kv_scales,
+                                float *output, uint32_t sequence,
+                                uint32_t offset, uint32_t cache_len,
+                                uint32_t query_heads, uint32_t kv_heads,
+                                uint32_t head_dim, uint32_t sliding_window);
+
 #ifdef __cplusplus
 }
 #endif

@@ -163,8 +163,20 @@ impl VulkanForwardContext {
 ///   both the batched path (`GpuKvCache::batch_append`) and the eager path
 ///   (`GpuKvCache::attention_eager` through `attention_device`) read/write
 ///   it in place, so a layer's cache never round-trips through host memory.
+///
+/// Device rows additionally pick a format (W1): symmetric int8 codes plus
+/// per-(position, kv_head) scales by default — halving the attention read
+/// traffic and the device residency — or f32 values under the
+/// `CHEETAH_VK_DEVICE_KV_F32=1` parity opt-out. The format is transparent to
+/// callers: appends quantize, readbacks dequantize, and attention dispatches
+/// to the Q8 shader.
 pub(crate) struct GpuKvCache {
     kv_dim: usize,
+    /// Per-head geometry, remembered from promotion for the Q8 device paths
+    /// (quantize-append dispatch parameters, scale addressing, dequantized
+    /// readback); the host paths receive geometry per call and leave these 0.
+    kv_heads: usize,
+    head_dim: usize,
     len_positions: usize,
     storage: KvStorage,
 }
@@ -187,7 +199,14 @@ enum KvStorage {
     Device {
         keys: DevicePointer,
         values: DevicePointer,
+        /// Q8 only: interleaved per-(position, kv_head, direction) f32 scales
+        /// — `position * 2 * kv_heads + head` for keys, `+ kv_heads` for
+        /// values. Null in the f32 residency mode.
+        scales: DevicePointer,
         capacity_positions: usize,
+        /// Whether the rows store symmetric int8 codes (the default) or f32
+        /// values (the parity opt-out).
+        q8: bool,
     },
 }
 
@@ -218,6 +237,8 @@ impl GpuKvCache {
     fn host_with_dim(kv_dim: usize) -> Self {
         Self {
             kv_dim,
+            kv_heads: 0,
+            head_dim: 0,
             len_positions: 0,
             storage: KvStorage::Host {
                 keys: Vec::new(),
@@ -232,16 +253,30 @@ impl GpuKvCache {
         !std::env::var("CHEETAH_VK_DEVICE_KV").is_ok_and(|value| value == "0")
     }
 
+    /// Whether promoted device rows store symmetric int8 codes (the default)
+    /// or f32 values. `CHEETAH_VK_DEVICE_KV_F32=1` opts out for bit-parity
+    /// with the host-mirror path; the format also falls back to f32 when
+    /// `head_dim` is not a multiple of four (the quantize-append shader
+    /// writes whole words per code run).
+    fn device_q8(head_dim: usize) -> bool {
+        !std::env::var("CHEETAH_VK_DEVICE_KV_F32").is_ok_and(|value| value == "1")
+            && head_dim % 4 == 0
+    }
+
     /// Attempts to promote this layer's cache to device storage. The caller
-    /// knows the model geometry (`kv_dim` = kv_heads × head_dim per position);
+    /// knows the model geometry (`kv_heads × head_dim` per position);
     /// promotion allocates the first growth block from the Vulkan pool and
     /// returns whether it succeeded. On failure the host path stays active.
-    pub(crate) fn enable_device_storage(&mut self, kv_dim: usize) -> bool {
+    /// Q8 promotion allocates one code buffer per direction plus the shared
+    /// interleaved scale buffer.
+    pub(crate) fn enable_device_storage(&mut self, kv_heads: usize, head_dim: usize) -> bool {
+        let kv_dim = kv_heads * head_dim;
         self.kv_dim = kv_dim;
-        if !Self::device_enabled() || kv_dim == 0 {
+        if !Self::device_enabled() || kv_heads == 0 || head_dim == 0 {
             return false;
         }
-        let row_bytes = kv_dim * 4;
+        let q8 = Self::device_q8(head_dim);
+        let row_bytes = if q8 { kv_dim } else { kv_dim * 4 };
         let keys = match cheetah::native::vulkan::pool_alloc(KV_GROWTH_BLOCK * row_bytes) {
             Ok(pointer) => DevicePointer(pointer),
             Err(_) => return false,
@@ -253,19 +288,41 @@ impl GpuKvCache {
                 return false;
             }
         };
+        let scales = if q8 {
+            match cheetah::native::vulkan::pool_alloc(KV_GROWTH_BLOCK * kv_heads * 8) {
+                Ok(pointer) => DevicePointer(pointer),
+                Err(_) => {
+                    cheetah::native::vulkan::pool_free(keys.0);
+                    cheetah::native::vulkan::pool_free(values.0);
+                    return false;
+                }
+            }
+        } else {
+            DevicePointer(std::ptr::null_mut())
+        };
         // Zero the first block: attention workgroups may run threads past the
         // live rows (idle lanes), and uninitialized pool memory would make
         // results depend on where the allocator placed the buffer.
         unsafe {
             std::ptr::write_bytes(keys.0.cast::<u8>(), 0, KV_GROWTH_BLOCK * row_bytes);
             std::ptr::write_bytes(values.0.cast::<u8>(), 0, KV_GROWTH_BLOCK * row_bytes);
+            if q8 {
+                std::ptr::write_bytes(
+                    scales.0.cast::<u8>(),
+                    0,
+                    KV_GROWTH_BLOCK * kv_heads * 8,
+                );
+            }
         }
-        self.kv_dim = kv_dim;
+        self.kv_heads = kv_heads;
+        self.head_dim = head_dim;
         self.len_positions = 0;
         self.storage = KvStorage::Device {
             keys,
             values,
+            scales,
             capacity_positions: KV_GROWTH_BLOCK,
+            q8,
         };
         true
     }
@@ -322,7 +379,9 @@ impl GpuKvCache {
         let KvStorage::Device {
             keys,
             values,
+            scales,
             capacity_positions,
+            q8,
         } = &mut self.storage
         else {
             return Ok(());
@@ -338,16 +397,28 @@ impl GpuKvCache {
                 KV_GROWTH_BLOCK
             };
         }
-        let row_bytes = self.kv_dim * 4;
-        let old_keys = keys.0;
-        let old_values = values.0;
-        let new_keys = cheetah::native::vulkan::pool_alloc(new_capacity * row_bytes)?;
-        let new_values = match cheetah::native::vulkan::pool_alloc(new_capacity * row_bytes) {
+        let code_row_bytes = if *q8 { self.kv_dim } else { self.kv_dim * 4 };
+        let scale_row_bytes = if *q8 { self.kv_heads * 8 } else { 0 };
+        let new_keys = cheetah::native::vulkan::pool_alloc(new_capacity * code_row_bytes)?;
+        let new_values = match cheetah::native::vulkan::pool_alloc(new_capacity * code_row_bytes)
+        {
             Ok(pointer) => pointer,
             Err(error) => {
                 cheetah::native::vulkan::pool_free(new_keys);
                 return Err(error);
             }
+        };
+        let new_scales = if *q8 {
+            match cheetah::native::vulkan::pool_alloc(new_capacity * scale_row_bytes) {
+                Ok(pointer) => pointer,
+                Err(error) => {
+                    cheetah::native::vulkan::pool_free(new_keys);
+                    cheetah::native::vulkan::pool_free(new_values);
+                    return Err(error);
+                }
+            }
+        } else {
+            std::ptr::null_mut()
         };
         // Zero the grown buffers first (see the first-block note in
         // enable_device_storage: idle attention lanes read past the live
@@ -355,36 +426,49 @@ impl GpuKvCache {
         // the buffers are host-visible and no GPU work is in flight (growth
         // runs at forward boundaries, never inside a batch).
         unsafe {
-            std::ptr::write_bytes(
-                new_keys.cast::<u8>(),
-                0,
-                new_capacity * row_bytes,
-            );
+            std::ptr::write_bytes(new_keys.cast::<u8>(), 0, new_capacity * code_row_bytes);
             std::ptr::write_bytes(
                 new_values.cast::<u8>(),
                 0,
-                new_capacity * row_bytes,
+                new_capacity * code_row_bytes,
             );
+            if *q8 {
+                std::ptr::write_bytes(new_scales.cast::<u8>(), 0, new_capacity * scale_row_bytes);
+            }
         }
-        let live_bytes = self.len_positions * row_bytes;
-        if live_bytes > 0 {
+        let live_code_bytes = self.len_positions * code_row_bytes;
+        let live_scale_bytes = self.len_positions * scale_row_bytes;
+        if live_code_bytes > 0 {
             unsafe {
                 std::ptr::copy_nonoverlapping(
-                    old_keys.cast::<u8>(),
+                    keys.0.cast::<u8>(),
                     new_keys.cast::<u8>(),
-                    live_bytes,
+                    live_code_bytes,
                 );
                 std::ptr::copy_nonoverlapping(
-                    old_values.cast::<u8>(),
+                    values.0.cast::<u8>(),
                     new_values.cast::<u8>(),
-                    live_bytes,
+                    live_code_bytes,
                 );
             }
         }
-        cheetah::native::vulkan::pool_free(old_keys);
-        cheetah::native::vulkan::pool_free(old_values);
+        if *q8 && live_scale_bytes > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    scales.0.cast::<u8>(),
+                    new_scales.cast::<u8>(),
+                    live_scale_bytes,
+                );
+            }
+        }
+        cheetah::native::vulkan::pool_free(keys.0);
+        cheetah::native::vulkan::pool_free(values.0);
+        if *q8 {
+            cheetah::native::vulkan::pool_free(scales.0);
+        }
         keys.0 = new_keys;
         values.0 = new_values;
+        scales.0 = new_scales;
         *capacity_positions = new_capacity;
         Ok(())
     }
@@ -426,9 +510,12 @@ impl GpuKvCache {
     }
 
     fn discard_device_storage(&mut self) {
-        if let KvStorage::Device { keys, values, .. } = &self.storage {
+        if let KvStorage::Device { keys, values, scales, .. } = &self.storage {
             cheetah::native::vulkan::pool_free(keys.0);
             cheetah::native::vulkan::pool_free(values.0);
+            if !scales.0.is_null() {
+                cheetah::native::vulkan::pool_free(scales.0);
+            }
         }
         self.storage = KvStorage::Host {
             keys: Vec::new(),
@@ -437,8 +524,22 @@ impl GpuKvCache {
         self.len_positions = 0;
     }
 
+    /// The Q8 device pointers: key codes, value codes, and the interleaved
+    /// scale buffer (Q8 device storage only).
+    fn device_q8_pointers(&self) -> Option<(*mut std::os::raw::c_void, *mut std::os::raw::c_void, *mut std::os::raw::c_void)> {
+        match &self.storage {
+            KvStorage::Device {
+                keys,
+                values,
+                scales,
+                q8: true,
+                ..
+            } => Some((keys.0, values.0, scales.0)),
+            _ => None,
+        }
+    }
+
     fn append_device_from_host(&mut self, keys: &[f32], values: &[f32]) -> Result<(), String> {
-        let row_bytes = self.kv_dim * 4;
         let rows = keys.len() / self.kv_dim.max(1);
         if keys.len() != rows * self.kv_dim || values.len() != rows * self.kv_dim {
             return Err(format!(
@@ -451,23 +552,55 @@ impl GpuKvCache {
         if rows == 0 {
             return Ok(());
         }
+        let q8 = matches!(&self.storage, KvStorage::Device { q8: true, .. });
+        let code_row_bytes = if q8 { self.kv_dim } else { self.kv_dim * 4 };
+        let scale_row_bytes = self.kv_heads * 8;
         self.grow_device(self.len_positions + rows)?;
+        // Q8 quantizes on the host (one symmetric int8 scale per
+        // (position, head), the native quantizer's exact scheme) and uploads
+        // codes plus interleaved scales; f32 uploads the raw rows.
         let (keys_ptr, values_ptr) = self
             .device_pointers()
             .ok_or_else(|| "device KV pointers unavailable.".to_string())?;
-        let offset = self.len_positions * row_bytes;
-        let bytes = rows * row_bytes;
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                keys.as_ptr().cast::<u8>(),
-                keys_ptr.cast::<u8>().add(offset),
-                bytes,
-            );
-            std::ptr::copy_nonoverlapping(
-                values.as_ptr().cast::<u8>(),
-                values_ptr.cast::<u8>().add(offset),
-                bytes,
-            );
+        let code_offset = self.len_positions * code_row_bytes;
+        let code_bytes = rows * code_row_bytes;
+        let scale_offset = self.len_positions * scale_row_bytes;
+        if q8 {
+            let (key_codes, value_codes, scales) =
+                quantize_kv_q8(keys, values, rows, self.kv_heads, self.head_dim);
+            let (.., scales_ptr) = self
+                .device_q8_pointers()
+                .ok_or_else(|| "device KV pointers unavailable.".to_string())?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    key_codes.as_ptr(),
+                    keys_ptr.cast::<u8>().add(code_offset),
+                    code_bytes,
+                );
+                std::ptr::copy_nonoverlapping(
+                    value_codes.as_ptr(),
+                    values_ptr.cast::<u8>().add(code_offset),
+                    code_bytes,
+                );
+                std::ptr::copy_nonoverlapping(
+                    scales.as_ptr().cast::<u8>(),
+                    scales_ptr.cast::<u8>().add(scale_offset),
+                    scales.len() * 4,
+                );
+            }
+        } else {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    keys.as_ptr().cast::<u8>(),
+                    keys_ptr.cast::<u8>().add(code_offset),
+                    code_bytes,
+                );
+                std::ptr::copy_nonoverlapping(
+                    values.as_ptr().cast::<u8>(),
+                    values_ptr.cast::<u8>().add(code_offset),
+                    code_bytes,
+                );
+            }
         }
         self.len_positions += rows;
         Ok(())
@@ -475,15 +608,21 @@ impl GpuKvCache {
 
     /// Records one step's keys/values spans into the layer's device buffer
     /// inside `batch` (1.4 batched decode path: the rows never touch host).
+    /// Q8 storage routes through the op 21 quantize-append (codes and scales
+    /// quantize in transients, then transfer into the persistent buffers).
     pub(crate) fn batch_append(
         &mut self,
         batch: &mut super::batch::Batch,
         keys: &super::batch::Span,
         values: &super::batch::Span,
     ) -> Result<(), String> {
-        let row_bytes = self.kv_dim * 4;
+        let q8 = matches!(&self.storage, KvStorage::Device { q8: true, .. });
+        let row_bytes = if q8 { self.kv_dim } else { self.kv_dim * 4 };
         let rows = (keys.bytes() / 4) / self.kv_dim.max(1);
-        if keys.bytes() != rows * row_bytes || values.bytes() != rows * row_bytes || rows == 0 {
+        if keys.bytes() != rows * self.kv_dim * 4
+            || values.bytes() != rows * self.kv_dim * 4
+            || rows == 0
+        {
             return Err(format!(
                 "Batch KV spans ({} + {} bytes) do not match the layer's kv_dim {}.",
                 keys.bytes(),
@@ -495,16 +634,46 @@ impl GpuKvCache {
         let (keys_ptr, values_ptr) = self
             .device_pointers()
             .ok_or_else(|| "device KV pointers unavailable.".to_string())?;
-        let offset = self.len_positions * row_bytes;
-        batch.kv_append(keys_ptr, offset, keys)?;
-        batch.kv_append(values_ptr, offset, values)?;
+        let code_offset = self.len_positions * row_bytes;
+        if q8 {
+            let (.., scales_ptr) = self
+                .device_q8_pointers()
+                .ok_or_else(|| "device KV pointers unavailable.".to_string())?;
+            let scales_offset = self.len_positions * self.kv_heads * 8;
+            batch.kv_quant_append(
+                keys_ptr,
+                code_offset,
+                scales_ptr,
+                scales_offset,
+                keys,
+                rows,
+                self.kv_heads,
+                self.head_dim,
+                0,
+            )?;
+            batch.kv_quant_append(
+                values_ptr,
+                code_offset,
+                scales_ptr,
+                scales_offset,
+                values,
+                rows,
+                self.kv_heads,
+                self.head_dim,
+                1,
+            )?;
+        } else {
+            batch.kv_append(keys_ptr, code_offset, keys)?;
+            batch.kv_append(values_ptr, code_offset, values)?;
+        }
         self.len_positions += rows;
         Ok(())
     }
 
     /// Attention over this layer's cache: the device-resident path binds the
-    /// persistent buffers in place; the host path uploads the mirror (the
-    /// legacy behavior). Both return the attention output for the query.
+    /// persistent buffers in place (Q8 storage dispatches the op 20 code/scale
+    /// read path); the host path uploads the mirror (the legacy behavior).
+    /// Both return the attention output for the query.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn attention_eager(
         &self,
@@ -517,6 +686,24 @@ impl GpuKvCache {
         sliding_window: usize,
     ) -> Result<Vec<f32>, String> {
         match &self.storage {
+            KvStorage::Device { q8: true, .. } => {
+                let (key_codes, value_codes, kv_scales) = self
+                    .device_q8_pointers()
+                    .ok_or_else(|| "device KV pointers unavailable.".to_string())?;
+                cheetah::native::vulkan::attention_device_q8(
+                    query,
+                    key_codes,
+                    value_codes,
+                    kv_scales,
+                    sequence,
+                    offset,
+                    self.len_positions,
+                    query_heads,
+                    kv_heads,
+                    head_dim,
+                    sliding_window,
+                )
+            }
             KvStorage::Device { .. } => {
                 let (keys, values) = self
                     .device_pointers()
@@ -551,7 +738,8 @@ impl GpuKvCache {
 
     /// Attention over this layer's device-resident cache inside a recorded
     /// batch: the persistent buffers bind as device-source spans (no
-    /// per-step upload).
+    /// per-step upload). Q8 storage binds the code buffers plus the
+    /// interleaved scales and dispatches the op 20 read path.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn batch_attention(
         &self,
@@ -567,29 +755,97 @@ impl GpuKvCache {
         let (keys, values) = self
             .device_pointers()
             .ok_or_else(|| "batched device attention requires device-resident KV.".to_string())?;
-        let kv_rows = self.len_positions * self.kv_dim * 4;
-        let keys_span = super::batch::Span::resident_device(keys, kv_rows);
-        let values_span = super::batch::Span::resident_device(values, kv_rows);
-        batch.attention_device(
-            query,
-            &keys_span,
-            &values_span,
-            sequence,
-            offset,
-            self.len_positions,
-            query_heads,
-            kv_heads,
-            head_dim,
-            sliding_window,
-        )
+        if matches!(&self.storage, KvStorage::Device { q8: true, .. }) {
+            let (.., scales) = self
+                .device_q8_pointers()
+                .ok_or_else(|| "device KV pointers unavailable.".to_string())?;
+            let code_bytes = self.len_positions * self.kv_dim;
+            let keys_span = super::batch::Span::resident_device(keys, code_bytes);
+            let values_span = super::batch::Span::resident_device(values, code_bytes);
+            let scales_span = super::batch::Span::resident_device(
+                scales,
+                self.len_positions * self.kv_heads * 8,
+            );
+            batch.attention_device_q8(
+                query,
+                &keys_span,
+                &values_span,
+                &scales_span,
+                sequence,
+                offset,
+                self.len_positions,
+                query_heads,
+                kv_heads,
+                head_dim,
+                sliding_window,
+            )
+        } else {
+            let kv_rows = self.len_positions * self.kv_dim * 4;
+            let keys_span = super::batch::Span::resident_device(keys, kv_rows);
+            let values_span = super::batch::Span::resident_device(values, kv_rows);
+            batch.attention_device(
+                query,
+                &keys_span,
+                &values_span,
+                sequence,
+                offset,
+                self.len_positions,
+                query_heads,
+                kv_heads,
+                head_dim,
+                sliding_window,
+            )
+        }
     }
 
     /// Snapshot readback (prefix cache): the device rows copy to host once,
-    /// at a generation boundary — never per token. The Vulkan executors'
-    /// `kv_snapshot` rides this (the #6 wiring).
+    /// at a generation boundary — never per token. Q8 device rows dequantize
+    /// on the way out (the caller always sees f32 rows; one quantization step
+    /// of error per element). The Vulkan executors' `kv_snapshot` rides this
+    /// (the #6 wiring).
     pub(crate) fn readback_rows(&self) -> (Vec<f32>, Vec<f32>) {
         match &self.storage {
             KvStorage::Host { keys, values } => (keys.clone(), values.clone()),
+            KvStorage::Device { q8: true, .. } => {
+                let total = self.len_positions * self.kv_dim;
+                let keys = vec![0.0f32; total];
+                let values = vec![0.0f32; total];
+                if total == 0 {
+                    return (keys, values);
+                }
+                let Some((key_codes, value_codes, kv_scales)) = self.device_q8_pointers() else {
+                    return (keys, values);
+                };
+                let mut key_code_bytes = vec![0u8; total];
+                let mut value_code_bytes = vec![0u8; total];
+                let mut scales = vec![0.0f32; self.len_positions * self.kv_heads * 2];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        key_codes.cast::<u8>(),
+                        key_code_bytes.as_mut_ptr(),
+                        total,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        value_codes.cast::<u8>(),
+                        value_code_bytes.as_mut_ptr(),
+                        total,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        kv_scales.cast::<u8>(),
+                        scales.as_mut_ptr().cast::<u8>(),
+                        scales.len() * 4,
+                    );
+                }
+                let (readback_keys, readback_values) = dequantize_kv_q8(
+                    &key_code_bytes,
+                    &value_code_bytes,
+                    &scales,
+                    self.len_positions,
+                    self.kv_heads,
+                    self.head_dim,
+                );
+                (readback_keys, readback_values)
+            }
             KvStorage::Device { .. } => {
                 let total = self.len_positions * self.kv_dim;
                 let mut keys = vec![0.0f32; total];
@@ -616,8 +872,9 @@ impl GpuKvCache {
     }
 
     /// Restores a captured prefix into a freshly cleared cache (prefix
-    /// cache): device storage gains a growth block and the rows copy in;
-    /// host storage replaces its mirrors. The Vulkan executors'
+    /// cache): device storage gains a growth block and the rows copy in —
+    /// quantized back to the storage format on Q8 device caches; host
+    /// storage replaces its mirrors. The Vulkan executors'
     /// `restore_kv_prefix` rides this (the #6 wiring).
     pub(crate) fn restore_rows(&mut self, keys: &[f32], values: &[f32]) {
         match &mut self.storage {
@@ -632,6 +889,35 @@ impl GpuKvCache {
                 } else {
                     0
                 };
+            }
+            KvStorage::Device { q8: true, .. } => {
+                let positions = keys.len() / self.kv_dim.max(1);
+                if positions > 0 && self.grow_device(positions).is_ok() {
+                    if let Some((keys_ptr, values_ptr)) = self.device_pointers() {
+                        let (key_codes, value_codes, scales) =
+                            quantize_kv_q8(keys, values, positions, self.kv_heads, self.head_dim);
+                        if let Some((.., scales_ptr)) = self.device_q8_pointers() {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    key_codes.as_ptr(),
+                                    keys_ptr.cast::<u8>(),
+                                    positions * self.kv_dim,
+                                );
+                                std::ptr::copy_nonoverlapping(
+                                    value_codes.as_ptr(),
+                                    values_ptr.cast::<u8>(),
+                                    positions * self.kv_dim,
+                                );
+                                std::ptr::copy_nonoverlapping(
+                                    scales.as_ptr().cast::<u8>(),
+                                    scales_ptr.cast::<u8>(),
+                                    scales.len() * 4,
+                                );
+                            }
+                        }
+                    }
+                    self.len_positions = positions;
+                }
             }
             KvStorage::Device { .. } => {
                 let positions = keys.len() / self.kv_dim.max(1);
@@ -668,22 +954,81 @@ impl GpuKvCache {
     }
 }
 
+/// Quantizes `row_count` fresh K/V rows for the Q8 device cache: symmetric
+/// int8 per (position, kv_head) — scale = max|value| / 127, zero rows use
+/// scale 1.0 — mirroring the native KV quantizer and the op 21 shader
+/// exactly. Returns the flat code rows per direction plus the interleaved
+/// scale rows (`position * 2 * kv_heads + head` for keys, `+ kv_heads` for
+/// values).
+fn quantize_kv_q8(
+    keys: &[f32],
+    values: &[f32],
+    row_count: usize,
+    kv_heads: usize,
+    head_dim: usize,
+) -> (Vec<u8>, Vec<u8>, Vec<f32>) {
+    let kv_dim = kv_heads * head_dim;
+    let mut key_codes = vec![0u8; row_count * kv_dim];
+    let mut value_codes = vec![0u8; row_count * kv_dim];
+    let mut scales = vec![0.0f32; row_count * 2 * kv_heads];
+    for row in 0..row_count {
+        let scale_base = row * 2 * kv_heads;
+        for head in 0..kv_heads {
+            let base = row * kv_dim + head * head_dim;
+            let key_end = base + head_dim;
+            scales[scale_base + head] =
+                quantize_head(&mut key_codes[base..key_end], &keys[base..key_end]);
+            scales[scale_base + kv_heads + head] =
+                quantize_head(&mut value_codes[base..key_end], &values[base..key_end]);
+        }
+    }
+    (key_codes, value_codes, scales)
+}
+
+/// Quantizes one head's run in place, returning the head's scale.
+fn quantize_head(codes: &mut [u8], values: &[f32]) -> f32 {
+    let max_abs = values.iter().fold(0f32, |acc, value| acc.max(value.abs()));
+    let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+    for (code, value) in codes.iter_mut().zip(values) {
+        *code = ((value / scale).round().clamp(-127.0, 127.0) as i8) as u8;
+    }
+    scale
+}
+
+/// Dequantizes Q8 code/scale rows back to f32 (the readback's transparent
+/// view; one quantization step of error per element).
+fn dequantize_kv_q8(
+    key_codes: &[u8],
+    value_codes: &[u8],
+    scales: &[f32],
+    row_count: usize,
+    kv_heads: usize,
+    head_dim: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let kv_dim = kv_heads * head_dim;
+    let mut keys = vec![0.0f32; row_count * kv_dim];
+    let mut values = vec![0.0f32; row_count * kv_dim];
+    for row in 0..row_count {
+        let scale_base = row * 2 * kv_heads;
+        for head in 0..kv_heads {
+            let base = row * kv_dim + head * head_dim;
+            let key_scale = scales[scale_base + head];
+            let value_scale = scales[scale_base + kv_heads + head];
+            for offset in base..base + head_dim {
+                keys[offset] = key_codes[offset] as i8 as f32 * key_scale;
+                values[offset] = value_codes[offset] as i8 as f32 * value_scale;
+            }
+        }
+    }
+    (keys, values)
+}
+
 #[cfg(test)]
 mod kv_prefix_tests {
     use super::*;
 
-    /// The device-side restore contract (#6): append 6 rows, readback,
-    /// clear, restore the 6, append the last 2 — the continued cache must
-    /// be bit-exact with a full 8-row append path (the prefix cache's
-    /// correctness on the DEVICE storage, both the readback and the
-    /// re-upload exercised).
-    #[test]
-    #[ignore = "requires a Vulkan compute device"]
-    fn readback_restore_continuation_matches_full_appends_bit_exact() {
-        crate::native::vulkan::initialize().unwrap();
-        crate::native::vulkan::prepare().unwrap();
-        let kv_dim = 8usize; // 2 kv-heads × 4
-        let rows: Vec<(Vec<f32>, Vec<f32>)> = (0..8)
+    fn sample_rows(row_count: usize, kv_dim: usize) -> Vec<(Vec<f32>, Vec<f32>)> {
+        (0..row_count)
             .map(|r| {
                 (
                     (0..kv_dim)
@@ -694,11 +1039,47 @@ mod kv_prefix_tests {
                         .collect(),
                 )
             })
-            .collect();
+            .collect()
+    }
+
+    /// One head's quantization step (scale) for the original row values —
+    /// the test's independent bound, mirroring the quantizer's
+    /// `scale = max|value| / 127` scheme.
+    fn head_scale(row: &[f32], head: usize, head_dim: usize) -> f32 {
+        let values = &row[head * head_dim..(head + 1) * head_dim];
+        let max_abs = values.iter().fold(0f32, |acc, value| acc.max(value.abs()));
+        if max_abs > 0.0 {
+            max_abs / 127.0
+        } else {
+            1.0
+        }
+    }
+
+    /// The device-side restore contract (#6), pinned to the f32 residency
+    /// format (`CHEETAH_VK_DEVICE_KV_F32=1`): append 6 rows, readback, clear,
+    /// restore the 6, append the last 2 — the continued cache must be
+    /// bit-exact with a full 8-row append path (the prefix cache's
+    /// correctness on the DEVICE storage, both the readback and the
+    /// re-upload exercised).
+    #[test]
+    #[ignore = "requires a Vulkan compute device"]
+    fn readback_restore_continuation_matches_full_appends_bit_exact() {
+        let _guard = super::super::batch::device_test_guard();
+        // SAFETY: test-scoped process env mutation; device tests run
+        // single-threaded (CI pins --test-threads=1) and the guard
+        // serializes the rest.
+        unsafe { std::env::set_var("CHEETAH_VK_DEVICE_KV_F32", "1") };
+        crate::native::vulkan::initialize().unwrap();
+        crate::native::vulkan::prepare().unwrap();
+        let kv_heads = 2usize;
+        let head_dim = 4usize;
+        let kv_dim = kv_heads * head_dim; // 8
+        let rows = sample_rows(8, kv_dim);
 
         // The snapshot path: append 6, readback, clear, restore, continue.
         let mut cache = GpuKvCache::default();
-        cache.enable_device_storage(kv_dim);
+        assert!(cache.enable_device_storage(kv_heads, head_dim));
+        assert!(!matches!(cache.storage, KvStorage::Device { q8: true, .. }));
         for (k, v) in &rows[..6] {
             cache.append_rows(k, v);
         }
@@ -712,7 +1093,7 @@ mod kv_prefix_tests {
 
         // The full-append reference.
         let mut full = GpuKvCache::default();
-        full.enable_device_storage(kv_dim);
+        full.enable_device_storage(kv_heads, head_dim);
         for (k, v) in &rows {
             full.append_rows(k, v);
         }
@@ -720,7 +1101,198 @@ mod kv_prefix_tests {
 
         assert_eq!(continued_k, full_k, "the continued K must be bit-exact");
         assert_eq!(continued_v, full_v, "the continued V must be bit-exact");
-        let _ = (snap_k, snap_v);
+        crate::native::vulkan::shutdown().unwrap();
+        unsafe { std::env::remove_var("CHEETAH_VK_DEVICE_KV_F32") };
+    }
+
+    /// The Q8 device-storage contract (W1): appends quantize, readbacks
+    /// dequantize (within one quantization step per element), and the
+    /// restore continuation matches a full-append reference (within two
+    /// steps — the restored rows pass through a second quantization).
+    #[test]
+    #[ignore = "requires a Vulkan compute device"]
+    fn q8_device_storage_round_trips_within_one_step() {
+        crate::native::vulkan::initialize().unwrap();
+        crate::native::vulkan::prepare().unwrap();
+        let kv_heads = 2usize;
+        let head_dim = 8usize; // multiple of 4 — the q8 promotion requirement
+        let kv_dim = kv_heads * head_dim;
+        assert!(GpuKvCache::device_q8(head_dim));
+        let rows = sample_rows(8, kv_dim);
+
+        let mut cache = GpuKvCache::default();
+        assert!(cache.enable_device_storage(kv_heads, head_dim));
+        assert!(matches!(cache.storage, KvStorage::Device { q8: true, .. }));
+        for (k, v) in &rows {
+            cache.append_rows(k, v);
+        }
+        assert_eq!(cache.len(), rows.len());
+        assert_eq!(cache.elements(), rows.len() * kv_dim);
+        let (readback_k, readback_v) = cache.readback_rows();
+        for (row_index, (original_k, original_v)) in rows.iter().enumerate() {
+            for head in 0..kv_heads {
+                let step = head_scale(original_k, head, head_dim);
+                let v_step = head_scale(original_v, head, head_dim);
+                for dim in 0..head_dim {
+                    let flat = row_index * kv_dim + head * head_dim + dim;
+                    let in_row = head * head_dim + dim;
+                    assert!(
+                        (readback_k[flat] - original_k[in_row]).abs() <= step,
+                        "K readback[{flat}] {} vs {} exceeds one step {step}",
+                        readback_k[flat],
+                        original_k[in_row]
+                    );
+                    assert!(
+                        (readback_v[flat] - original_v[in_row]).abs() <= v_step,
+                        "V readback[{flat}] {} vs {} exceeds one step {v_step}",
+                        readback_v[flat],
+                        original_v[in_row]
+                    );
+                }
+            }
+        }
+
+        // The restore continuation: snapshot 6, clear, restore, append 2.
+        let (snap_k, snap_v) = {
+            let (k, v) = cache.readback_rows();
+            cache.clear();
+            cache.restore_rows(&k[..6 * kv_dim], &v[..6 * kv_dim]);
+            for (k, v) in &rows[6..] {
+                cache.append_rows(k, v);
+            }
+            cache.readback_rows()
+        };
+        let mut full = GpuKvCache::default();
+        assert!(full.enable_device_storage(kv_heads, head_dim));
+        for (k, v) in &rows {
+            full.append_rows(k, v);
+        }
+        let (full_k, full_v) = full.readback_rows();
+        for (row_index, (original_k, original_v)) in rows.iter().enumerate() {
+            for head in 0..kv_heads {
+                let step = 2.0 * head_scale(original_k, head, head_dim);
+                let v_step = 2.0 * head_scale(original_v, head, head_dim);
+                for dim in 0..head_dim {
+                    let flat = row_index * kv_dim + head * head_dim + dim;
+                    assert!(
+                        (snap_k[flat] - full_k[flat]).abs() <= step,
+                        "continued K[{flat}] {} vs full {} exceeds two steps",
+                        snap_k[flat],
+                        full_k[flat]
+                    );
+                    assert!(
+                        (snap_v[flat] - full_v[flat]).abs() <= v_step,
+                        "continued V[{flat}] {} vs full {} exceeds two steps",
+                        snap_v[flat],
+                        full_v[flat]
+                    );
+                }
+            }
+        }
+        crate::native::vulkan::shutdown().unwrap();
+    }
+
+    /// The op 20 Q8 attention entry: pool-resident codes plus the
+    /// interleaved scales produce the same attention as a scalar reference
+    /// over the dequantized rows (the shader's math is the f32 pipeline with
+    /// code/scale loads, so the agreement is tight up to f32 rounding).
+    #[test]
+    #[ignore = "requires a Vulkan compute device"]
+    fn q8_device_attention_matches_dequantized_reference() {
+        crate::native::vulkan::initialize().unwrap();
+        crate::native::vulkan::prepare().unwrap();
+        let query_heads = 2usize;
+        let kv_heads = 1usize;
+        let head_dim = 4usize;
+        let kv_dim = kv_heads * head_dim;
+        let positions = 3usize;
+        let sampled = sample_rows(positions, kv_dim);
+        let keys: Vec<f32> = sampled.iter().flat_map(|(k, _)| k.iter().copied()).collect();
+        let values: Vec<f32> = sampled.iter().flat_map(|(_, v)| v.iter().copied()).collect();
+        let (key_codes, value_codes, scales) =
+            quantize_kv_q8(&keys, &values, positions, kv_heads, head_dim);
+
+        let key_buffer = crate::native::vulkan::pool_alloc(positions * kv_dim).unwrap();
+        let value_buffer = crate::native::vulkan::pool_alloc(positions * kv_dim).unwrap();
+        let scale_buffer =
+            crate::native::vulkan::pool_alloc(positions * 2 * kv_heads * 4).unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                key_codes.as_ptr(),
+                key_buffer.cast::<u8>(),
+                key_codes.len(),
+            );
+            std::ptr::copy_nonoverlapping(
+                value_codes.as_ptr(),
+                value_buffer.cast::<u8>(),
+                value_codes.len(),
+            );
+            std::ptr::copy_nonoverlapping(
+                scales.as_ptr().cast::<u8>(),
+                scale_buffer.cast::<u8>(),
+                scales.len() * 4,
+            );
+        }
+
+        // One sequence position, two query heads over one kv head.
+        let query: Vec<f32> = (0..query_heads * head_dim)
+            .map(|i| ((i * 13 + 5) as f32 * 0.19 - 0.6).sin())
+            .collect();
+        let output = crate::native::vulkan::attention_device_q8(
+            &query,
+            key_buffer,
+            value_buffer,
+            scale_buffer,
+            1,
+            positions - 1, // one fresh token at the last absolute position
+            positions,
+            query_heads,
+            kv_heads,
+            head_dim,
+            0,
+        )
+        .unwrap();
+        assert_eq!(output.len(), query_heads * head_dim);
+
+        // Scalar reference over the dequantized rows (softmax over all
+        // positions; scale pulled out of the dot product, as the shader does).
+        for head in 0..query_heads {
+            let kv_head = head / (query_heads / kv_heads);
+            let query_start = head * head_dim;
+            let mut scores = Vec::new();
+            for position in 0..positions {
+                let base = position * kv_dim + kv_head * head_dim;
+                let mut sum = 0.0;
+                for dim in 0..head_dim {
+                    sum += query[query_start + dim]
+                        * (key_codes[base + dim] as i8 as f32
+                            * scales[position * 2 * kv_heads + kv_head]);
+                }
+                scores.push(sum * (head_dim as f32).sqrt().recip());
+            }
+            let max_score = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let denominator: f32 = scores.iter().map(|s| (s - max_score).exp()).sum();
+            for dim in 0..head_dim {
+                let mut expected = 0.0;
+                for position in 0..positions {
+                    let base = position * kv_dim + kv_head * head_dim;
+                    let probability =
+                        (scores[position] - max_score).exp() / denominator;
+                    expected += probability
+                        * (value_codes[base + dim] as i8 as f32
+                            * scales[position * 2 * kv_heads + kv_heads + kv_head]);
+                }
+                let actual = output[query_start + dim];
+                assert!(
+                    (actual - expected).abs() < 1e-4,
+                    "head {head} dim {dim}: {actual} vs {expected}"
+                );
+            }
+        }
+
+        crate::native::vulkan::pool_free(key_buffer);
+        crate::native::vulkan::pool_free(value_buffer);
+        crate::native::vulkan::pool_free(scale_buffer);
         crate::native::vulkan::shutdown().unwrap();
     }
 }

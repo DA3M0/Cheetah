@@ -988,9 +988,10 @@ impl VulkanPhiExecutor {
         }
                 // 1.4: device-resident KV — every layer's cache promotes to pool
         // buffers when the substrate can serve the first growth block.
-        let kv_dim_total = config.num_key_value_heads * config.head_dim;
+        let kv_heads = config.num_key_value_heads;
+        let head_dim = config.head_dim;
         for layer in &mut layers {
-            layer.kv.enable_device_storage(kv_dim_total);
+            layer.kv.enable_device_storage(kv_heads, head_dim);
         }
 Ok(Self {
             config: config.clone(),

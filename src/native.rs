@@ -1193,6 +1193,23 @@ static SUBSTRATE_LEASES: Mutex<usize> = Mutex::new(0);
             head_dim: u32,
             sliding_window: u32,
         ) -> c_int;
+        // The Q8 variant (shared op 20): the persistent buffers are int8 code
+        // arrays plus one interleaved (position, kv_head, direction) scale
+        // buffer; see cheetah_vulkan.h for the layout contract.
+        fn vk_qwen_attention_device_q8(
+            query: *const f32,
+            key_codes: *mut c_void,
+            value_codes: *mut c_void,
+            kv_scales: *mut c_void,
+            output: *mut f32,
+            sequence: u32,
+            offset: u32,
+            cache_len: u32,
+            query_heads: u32,
+            kv_heads: u32,
+            head_dim: u32,
+            sliding_window: u32,
+        ) -> c_int;
     }
 
     /// C `VkBatchSpan` (cheetah_vulkan.h): one operator slot. `handle` binds a
@@ -1472,6 +1489,52 @@ static SUBSTRATE_LEASES: Mutex<usize> = Mutex::new(0);
             )
         };
         check_native_result(result, "Vulkan device-resident attention")?;
+        Ok(output)
+    }
+
+    /// Attention over the Q8 device-resident KV cache (eager path): the
+    /// persistent buffers hold int8 codes plus the interleaved scale buffer
+    /// (`attention_device`'s f32 counterpart). The query uploads from host.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_device_q8(
+        query: &[f32],
+        key_codes: *mut c_void,
+        value_codes: *mut c_void,
+        kv_scales: *mut c_void,
+        sequence: usize,
+        offset: usize,
+        cache_len: usize,
+        query_heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        sliding_window: usize,
+    ) -> Result<Vec<f32>, String> {
+        let query_count = sequence
+            .checked_mul(query_heads)
+            .and_then(|count| count.checked_mul(head_dim))
+            .ok_or_else(|| "Vulkan Q8 device attention query size overflow.".to_string())?;
+        if query.len() != query_count {
+            return Err("Vulkan Q8 device attention query length mismatch.".into());
+        }
+        let mut output = vec![0.0f32; query_count];
+        let _guard = lock_guard()?;
+        let result = unsafe {
+            vk_qwen_attention_device_q8(
+                query.as_ptr(),
+                key_codes,
+                value_codes,
+                kv_scales,
+                output.as_mut_ptr(),
+                to_u32(sequence)?,
+                to_u32(offset)?,
+                to_u32(cache_len)?,
+                to_u32(query_heads)?,
+                to_u32(kv_heads)?,
+                to_u32(head_dim)?,
+                to_u32(sliding_window)?,
+            )
+        };
+        check_native_result(result, "Vulkan Q8 device-resident attention")?;
         Ok(output)
     }
 

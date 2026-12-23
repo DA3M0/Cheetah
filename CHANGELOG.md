@@ -5,6 +5,20 @@ releases.
 
 ## Unreleased
 
+- The Vulkan device-resident KV cache stores Q8 by default (W1): every
+  promoted layer keeps symmetric int8 codes per direction — quantized per
+  (position, kv_head) with the native KV quantizer's exact scheme — plus
+  one interleaved scale buffer, the attention shader reads the codes
+  directly (shared op 20) and the batched appends quantize on device
+  (op 21 into transients, then the existing transfer copies). The device
+  KV read traffic and the residency halve by construction; nothing in a
+  cache ever moves on append (the interleaved scales grow at the tail).
+  Transparent to callers: snapshots/restore still exchange f32 rows (one
+  quantization step of error per element), the eager and batched paths
+  agree, and `CHEETAH_VK_DEVICE_KV_F32=1` restores the full-precision
+  residency for parity (configs whose head_dim is not a multiple of four
+  fall back automatically). Storage round-trip, restore-continuation, and
+  the op 20 dequantized-reference parity are gated in the CI vulkan lane.
 - The prefix cache extends to the Vulkan backend: the executor implements
   the KV snapshot/restore (the device rows read back to host at a
   generation boundary, the truncated restore re-uploads with a growth

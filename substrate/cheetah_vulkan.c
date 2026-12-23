@@ -2100,6 +2100,58 @@ int vk_qwen_attention_device(const float *query, void *keys, void *values,
                                         ceil_div_u32(sequence * query_heads, 64));
 }
 
+/* Attention over the Q8 device-resident KV cache (shared op 20): the same
+ * dispatch as vk_qwen_attention_device with the persistent buffers swapped
+ * for int8 codes (keys/values) plus the interleaved scale buffer, and the
+ * op code routed to the Q8 read path. Buffer byte sizes describe the visible
+ * cache (`cache_len` rows) exactly as the f32 entry does. */
+int vk_qwen_attention_device_q8(const float *query, void *key_codes,
+                                void *value_codes, void *kv_scales,
+                                float *output, uint32_t sequence,
+                                uint32_t offset, uint32_t cache_len,
+                                uint32_t query_heads, uint32_t kv_heads,
+                                uint32_t head_dim, uint32_t sliding_window) {
+    const void *sources[5] = {query, NULL, NULL, NULL, NULL};
+    void *const device_sources[5] = {NULL, key_codes, kv_scales, NULL,
+                                     value_codes};
+    void *destinations[5] = {NULL, NULL, NULL, output, NULL};
+    size_t sizes[5];
+    uint32_t parameters[8] = {0};
+    uint64_t query_count;
+    uint64_t kv_count;
+    if (query == NULL || key_codes == NULL || value_codes == NULL ||
+        kv_scales == NULL || output == NULL || sequence == 0 ||
+        query_heads == 0 || kv_heads == 0 || head_dim == 0 ||
+        query_heads % kv_heads != 0 || offset > UINT32_MAX - sequence ||
+        cache_len < offset + sequence) {
+        report_error("invalid arguments to vk_qwen_attention_device_q8");
+        return -1;
+    }
+    if (tensor_element_count(sequence, query_heads, head_dim, &query_count) != 0 ||
+        tensor_element_count(cache_len, kv_heads, head_dim, &kv_count) != 0 ||
+        query_count > UINT32_MAX || kv_count > UINT32_MAX ||
+        query_count > SIZE_MAX / sizeof(float) ||
+        kv_count > SIZE_MAX / sizeof(float) ||
+        (uint64_t)sequence * query_heads > UINT32_MAX) {
+        report_error("Q8 device attention tensor exceeds supported shader indexing");
+        return -1;
+    }
+    sizes[0] = sizes[3] = (size_t)query_count * sizeof(float);
+    sizes[1] = sizes[4] = (size_t)kv_count;
+    sizes[2] = (size_t)cache_len * kv_heads * 2U * sizeof(float);
+    parameters[0] = 20;
+    parameters[1] = sequence;
+    parameters[2] = offset;
+    parameters[3] = cache_len;
+    parameters[4] = query_heads;
+    parameters[5] = kv_heads;
+    parameters[6] = head_dim;
+    parameters[7] = sliding_window;
+    return run_qwen_compute_with_device(sources, destinations, sizes, parameters,
+                                        device_sources,
+                                        ceil_div_u32(sequence * query_heads, 64));
+}
+
 static int matrix_byte_size(int rows, int columns, size_t *bytes_out) {
     size_t row_count = (size_t)rows;
     size_t column_count = (size_t)columns;

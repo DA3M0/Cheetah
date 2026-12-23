@@ -211,6 +211,85 @@ impl Batch {
         vk::batch_kv_append(destination, offset, keys.device, keys.bytes)
     }
 
+    /// Quantize-append for the Q8 device-resident KV cache (shared op 21):
+    /// the fresh f32 rows quantize into batch transients (symmetric int8
+    /// codes plus the interleaved per-(row, head) scales), then the existing
+    /// transfer copies land them in the layer's persistent buffers at the
+    /// given byte offsets. Nothing in the persistent cache ever moves.
+    /// `direction` selects the scale half (0 = keys, 1 = values).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn kv_quant_append(
+        &mut self,
+        codes_destination: *mut c_void,
+        codes_offset: usize,
+        scales_destination: *mut c_void,
+        scales_offset: usize,
+        rows: &Span,
+        row_count: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        direction: u32,
+    ) -> Result<(), String> {
+        let kv_dim = kv_heads * head_dim;
+        let code_bytes = row_count
+            .checked_mul(kv_dim)
+            .ok_or_else(|| "Q8 KV append size overflows.".to_string())?;
+        let scale_bytes = row_count
+            .checked_mul(2 * kv_heads * 4)
+            .ok_or_else(|| "Q8 KV append size overflows.".to_string())?;
+        if rows.bytes != code_bytes * 4 || code_bytes % 4 != 0 {
+            return Err(format!(
+                "Q8 KV append rows ({} bytes) do not match {} rows × kv_dim {}.",
+                rows.bytes, row_count, kv_dim
+            ));
+        }
+        let transient_codes = self.alloc_f32(code_bytes / 4)?;
+        let transient_scales = self.alloc_f32(scale_bytes / 4)?;
+        let parameters = [
+            21u32,
+            row_count.try_into().unwrap_or(u32::MAX),
+            kv_heads.try_into().unwrap_or(u32::MAX),
+            head_dim.try_into().unwrap_or(u32::MAX),
+            direction,
+            0,
+            0,
+            0,
+        ];
+        self.dispatch(
+            PIPELINE_QWEN,
+            &parameters,
+            [
+                rows.clone(),
+                Span::empty(),
+                Span::empty(),
+                Span::empty(),
+                Span::empty(),
+            ],
+            [
+                Span::empty(),
+                Span::empty(),
+                transient_codes.clone(),
+                transient_scales.clone(),
+                Span::empty(),
+            ],
+            ceil_div(row_count * kv_heads, 64),
+            1,
+        )?;
+        vk::batch_kv_append(
+            codes_destination,
+            codes_offset,
+            transient_codes.device,
+            code_bytes,
+        )?;
+        vk::batch_kv_append(
+            scales_destination,
+            scales_offset,
+            transient_scales.device,
+            scale_bytes,
+        )?;
+        Ok(())
+    }
+
     /// Device-to-device copy inside the pool (the residual clone).
     pub(crate) fn copy(&mut self, destination: &Span, source: &Span) -> Result<(), String> {
         if destination.bytes != source.bytes {
@@ -540,6 +619,62 @@ impl Batch {
                 Span::empty(),
                 Span::empty(),
                 values.clone(),
+            ],
+            [
+                Span::empty(),
+                Span::empty(),
+                Span::empty(),
+                output.clone(),
+                Span::empty(),
+            ],
+            ceil_div(sequence * query_heads, 64),
+            1,
+        )?;
+        Ok(output)
+    }
+
+    /// The Q8 counterpart of [`Batch::attention_device`] (shared op 20): the
+    /// int8 code buffers bind as the keys/values sources and the interleaved
+    /// (position, kv_head, direction) scale buffer as source slot 2.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention_device_q8(
+        &mut self,
+        query: &Span,
+        key_codes: &Span,
+        value_codes: &Span,
+        kv_scales: &Span,
+        sequence: usize,
+        offset: usize,
+        cache_len: usize,
+        query_heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        sliding_window: usize,
+    ) -> Result<Span, String> {
+        let query_count = sequence * query_heads * head_dim;
+        if query.bytes != query_count * 4 {
+            return Err("Batch Q8 device attention query span does not match the geometry.".into());
+        }
+        let output = self.alloc_f32(query_count)?;
+        let parameters = [
+            20u32,
+            sequence.try_into().unwrap_or(u32::MAX),
+            offset.try_into().unwrap_or(u32::MAX),
+            cache_len.try_into().unwrap_or(u32::MAX),
+            query_heads.try_into().unwrap_or(u32::MAX),
+            kv_heads.try_into().unwrap_or(u32::MAX),
+            head_dim.try_into().unwrap_or(u32::MAX),
+            sliding_window.try_into().unwrap_or(u32::MAX),
+        ];
+        self.dispatch(
+            PIPELINE_QWEN,
+            &parameters,
+            [
+                query.clone(),
+                key_codes.clone(),
+                kv_scales.clone(),
+                Span::empty(),
+                value_codes.clone(),
             ],
             [
                 Span::empty(),
