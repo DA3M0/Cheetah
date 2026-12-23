@@ -16,8 +16,11 @@ constants into the generated `OUT_DIR/model_registry.rs` (`REGISTRY` /
 family is adding a file, with no table edits and no core-code branches
 anywhere.
 
-For the memory manager and the native backend that implement the Ant tiers,
-read [ANT_MEMORY.md](ANT_MEMORY.md) alongside this document.
+For the hands-on walkthrough of registering a model family (the shape
+classification, the validation workflow, the worked checklist), read
+[MODEL_REGISTRATION.md](MODEL_REGISTRATION.md); for the memory manager
+and the native backend that implement the Ant tiers, read
+[ANT_MEMORY.md](ANT_MEMORY.md) alongside this document.
 
 The same declarative pattern backs two companion registries:
 `src/chat/precision/` (weight formats) and `src/chat/ops/` (the generic
