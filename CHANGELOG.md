@@ -5,6 +5,16 @@ releases.
 
 ## Unreleased
 
+- The P3.4 closeout batch brings the per-family wiring to FULL coverage
+  on the native backend: the chunk-batched attention (the KV read once
+  per chunk instead of once per row) now serves llama, qwen3, gemma,
+  mistral, mixtral and phi — each locked bit-exact against the
+  per-position path by the existing per-family chunked-prefill parity
+  tests — and the speculative-decoding capability (kv_truncate +
+  forward_verify) joins gemma, mistral, mixtral and phi, each with its
+  own verify-rows parity test in the decoder matrix. Every registered
+  chat family is now a first-class citizen: the prefix cache, the
+  speculative decoding and the chunked prefill everywhere.
 - The attention shader drops the value pass's per-dim dot recomputation
   (W2a): the online softmax and the head_dim-wide output accumulator now
   advance in ONE pass over the cache — each position's QK dot runs once
@@ -45,7 +55,8 @@ releases.
   the target agrees with, the KV rolls back to the accepted prefix, and
   the round's last token re-feeds as the next round's input. Greedy-only
   (lossless — every emitted token is the target's own argmax), native
-  CPU backends, `qwen2`/`llama`/`qwen3` wired. The underpinnings: the
+  CPU backends, all 7 chat families wired (the P3.4 closeout). The
+  underpinnings: the
   chunked verify path is now BIT-EXACT with the per-position decode (the
   bf16 single-token kernel's reduction was a scalar sum where the
   multi-token kernel uses the tree sum — 2e-5 of noise at real-model

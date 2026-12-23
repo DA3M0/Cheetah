@@ -2303,6 +2303,87 @@ mod forward_tests {
             );
         }
     }
+
+    /// L6 验证前向的按家族 parity（P3.4 接线）：`forward_verify` 的每一行
+    /// 必须与逐位置前向的 logits 逐比特一致——分块路径与逐位置路径比特一致
+    /// 已由上方测试锁定，逐行 norm + lm_head 亦同，这里锁的是各家族
+    /// `forward_verify` 组合两者的端到端契约。
+    fn assert_verify_matches_per_position(
+        fixture: &Fixture,
+        make: impl Fn(
+            DecoderConfig,
+            Arc<crate::chat::native::store::MmapWeightStore>,
+        ) -> Box<dyn ModelForward>,
+        cfg: impl Fn() -> DecoderConfig,
+    ) {
+        let mut spec = make(cfg(), Arc::clone(&fixture.store));
+        spec.forward(&[1, 2, 3, 4], 0).unwrap();
+        let flat = spec.forward_verify(&[5, 6, 7], 4).unwrap();
+        let vocab = flat.len() / 3;
+        assert_eq!(flat.len(), 3 * vocab, "verify 应返回 [n, vocab] 的平铺 logits");
+
+        // 逐位置对照：同一上下文，逐 token 前向。
+        let mut per = make(cfg(), Arc::clone(&fixture.store));
+        per.forward(&[1, 2, 3, 4], 0).unwrap();
+        let l5 = per.forward(&[5], 4).unwrap();
+        let l6 = per.forward(&[6], 5).unwrap();
+        let l7 = per.forward(&[7], 6).unwrap();
+        assert_eq!(
+            &flat[0..vocab],
+            &l5[..],
+            "verify 行 0 必须与逐位置前向比特一致"
+        );
+        assert_eq!(
+            &flat[vocab..2 * vocab],
+            &l6[..],
+            "verify 行 1 必须与逐位置前向比特一致"
+        );
+        assert_eq!(
+            &flat[2 * vocab..],
+            &l7[..],
+            "verify 行 2 必须与逐位置前向比特一致"
+        );
+    }
+
+    #[test]
+    fn mistral_verify_matches_per_position_bit_exact() {
+        let fixture = Fixture::new("mistral_verify", FeedForward::Dense, true);
+        assert_verify_matches_per_position(
+            &fixture,
+            |cfg, store| Box::new(MistralNative::with_store(cfg, store)),
+            || dense_config(0),
+        );
+    }
+
+    #[test]
+    fn gemma_verify_matches_per_position_bit_exact() {
+        let fixture = Fixture::new("gemma_verify", FeedForward::Dense, true);
+        assert_verify_matches_per_position(
+            &fixture,
+            |cfg, store| Box::new(GemmaNative::with_store(cfg, store)),
+            || dense_config(0),
+        );
+    }
+
+    #[test]
+    fn phi_verify_matches_per_position_bit_exact() {
+        let fixture = Fixture::phi("phi_verify", true);
+        assert_verify_matches_per_position(
+            &fixture,
+            |cfg, store| Box::new(PhiNative::with_store(cfg, store)),
+            phi_config,
+        );
+    }
+
+    #[test]
+    fn mixtral_verify_matches_per_position_bit_exact() {
+        let fixture = Fixture::new("mixtral_verify", FeedForward::SparseMoE, true);
+        assert_verify_matches_per_position(
+            &fixture,
+            |cfg, store| Box::new(MixtralNative::with_store(cfg, store)),
+            || moe_config(2),
+        );
+    }
     // --- 一次性性能分解基准（`cargo test --release bench_prefill -- --ignored --nocapture`）---
 
     /// 分别计时 FFN 形状的 gemm、逐 token gemv 批次与 1400 上下文的

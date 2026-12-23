@@ -323,9 +323,13 @@ impl GemmaNative {
             );
         }
 
-        // Rope, cache append and attention per row, in order: appending row
-        // r's K/V before attending position r keeps the causal prefix exactly
-        // what the per-position path sees at that point.
+        // Rope all rows, append ALL rows' K/V in row order — the causal
+        // prefix exactly as the per-position path builds it — then ONE
+        // chunk-batched attention over the whole span (the KV read once for
+        // the chunk, not once per row; P3.4's per-family wiring). The
+        // online-block kernel with the absolute-aligned blocks keeps the
+        // result bit-exact with the per-position path, and the sliding
+        // window rides the kernel's per-layer window.
         self.chunk.attn_out.clear();
         self.chunk.attn_out.resize(rows * q_dim, 0.0);
         for row in 0..rows {
@@ -348,18 +352,21 @@ impl GemmaNative {
                 cfg.rope_theta,
             &cfg.rope_scaling,
             );
+        }
+        for row in 0..rows {
             self.ctx.cache_append(
                 layer,
                 &self.chunk.k[row * kv_dim..(row + 1) * kv_dim],
                 &self.chunk.v[row * kv_dim..(row + 1) * kv_dim],
             );
-            self.ctx.attention(
-                layer,
-                position,
-                &self.chunk.q[row * q_dim..(row + 1) * q_dim],
-                &mut self.chunk.attn_out[row * q_dim..(row + 1) * q_dim],
-            );
         }
+        self.ctx.attention_chunk(
+            layer,
+            offset,
+            rows,
+            &self.chunk.q,
+            &mut self.chunk.attn_out,
+        );
 
         // Output projection as a batched GEMM (plus optional bias), then the
         // residual add.
@@ -647,6 +654,55 @@ impl ModelForward for GemmaNative {
     fn restore_kv_prefix(&mut self, snapshot: &KvSnapshot, positions: usize) -> bool {
         self.ctx.restore_kv_prefix(snapshot, positions);
         true
+    }
+
+    /// The speculative-decoding rollback (the toolbox truncates in place;
+    /// capacity is kept, and re-appending the dropped span is bit-equivalent
+    /// to a fresh append).
+    fn kv_truncate(&mut self, positions: usize) -> bool {
+        self.ctx.kv_truncate(positions);
+        true
+    }
+
+    /// The speculative-verification forward (L6): the drafted span runs
+    /// through the chunked path exactly as a prefill does (bit-exact with
+    /// the per-position path), then EVERY position's post-norm logits come
+    /// back, flattened `[n, vocab]`. The per-row cost is one final norm +
+    /// one lm_head sweep; the span's KV rows all append (the caller
+    /// truncates to the accepted prefix). The span is always a draft length
+    /// (≤ the speculative k, single digits) — one chunk, so `chunk.hidden`
+    /// holds every row.
+    fn forward_verify(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
+        if tokens.len() == 1 {
+            return self.forward(tokens, offset);
+        }
+        self.ctx.validate_tokens(tokens)?;
+        self.ctx.reserve_kv(offset + tokens.len());
+        self.forward_chunked(tokens, offset, ops::prefill_chunk_size())?;
+        let hidden = self.cfg.hidden_size;
+        let head_unit = if self.cfg.tie_word_embeddings {
+            "model.embed_tokens.weight"
+        } else {
+            "lm_head.weight"
+        };
+        let mut all = Vec::with_capacity(tokens.len() * self.cfg.vocab_size);
+        let mut logits = std::mem::take(&mut self.scratch.logits);
+        for row in 0..tokens.len() {
+            self.scratch.hidden.clear();
+            self.scratch
+                .hidden
+                .extend_from_slice(&self.chunk.hidden[row * hidden..(row + 1) * hidden]);
+            self.ctx
+                .rmsnorm_offset("model.norm", &mut self.scratch.hidden)?;
+            logits.clear();
+            logits.resize(self.cfg.vocab_size, 0.0);
+            self.ctx
+                .lm_head_into(head_unit, &self.scratch.hidden, &mut logits)?;
+            all.extend_from_slice(&logits);
+        }
+        self.scratch.logits = logits;
+        self.ctx.drop_disk_units_of_layer(0);
+        Ok(all)
     }
 
 /// Reports the constant backend label `"native-cpu"`.
