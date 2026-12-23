@@ -65,7 +65,9 @@ avx-vnni = ["avx2"]
 #                            server quantized-GEMM accelerator, the i8mm
 #                            counterpart)
 
-# ── The ARM performance tiers (1.6 — Part Q) ───────────────────────────
+# ── The ARM performance tiers (2.0 — Part Q, moved from 1.6 by the
+# 2026-12-24 directive; the runway — the aarch64 CI lane, the installer
+# probe, this map — was prepared during 1.6) ────────────────────────────
 # The full aarch64 extension map for our workload — SIX tiers (the x86
 # side's every tier has an ARM equivalent, plus i8mm which x86 lacks).
 # The hierarchy: everything implies neon. The device support differs:
