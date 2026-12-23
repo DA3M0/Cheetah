@@ -3,7 +3,7 @@
 The user-facing version history. The per-release pages live on the GitHub
 releases.
 
-## Unreleased
+## v1.6.0 — the performance cycle opens (2026-12-23)
 
 - The P3.4 closeout batch brings the per-family wiring to FULL coverage
   on the native backend: the chunk-batched attention (the KV read once
