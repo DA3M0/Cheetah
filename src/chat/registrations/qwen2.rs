@@ -427,9 +427,12 @@ impl Qwen2Native {
             );
         }
 
-        // Rope, cache append and attention per row, in order: appending row
-        // r's K/V before attending position r keeps the causal prefix exactly
-        // what the per-position path sees at that point.
+        // Rope all rows (the positions per row), append ALL rows' K/V in row
+        // order — the causal prefix exactly as the per-position path builds
+        // it — then ONE chunk-batched attention over the whole span (the KV
+        // read once for the chunk, not once per row; P1 #3 phase 2). The
+        // online-block kernel with the absolute-aligned blocks keeps the
+        // result bit-exact with the per-position path.
         self.chunk.attn_out.clear();
         self.chunk.attn_out.resize(rows * q_dim, 0.0);
         for row in 0..rows {
@@ -452,18 +455,21 @@ impl Qwen2Native {
                 cfg.rope_theta,
             &cfg.rope_scaling,
             );
+        }
+        for row in 0..rows {
             self.ctx.cache_append(
                 layer,
                 &self.chunk.k[row * kv_dim..(row + 1) * kv_dim],
                 &self.chunk.v[row * kv_dim..(row + 1) * kv_dim],
             );
-            self.ctx.attention(
-                layer,
-                position,
-                &self.chunk.q[row * q_dim..(row + 1) * q_dim],
-                &mut self.chunk.attn_out[row * q_dim..(row + 1) * q_dim],
-            );
         }
+        self.ctx.attention_chunk(
+            layer,
+            offset,
+            rows,
+            &self.chunk.q,
+            &mut self.chunk.attn_out,
+        );
 
         // Output projection as a batched GEMM (plus the o_proj bias), then the
         // residual add.
