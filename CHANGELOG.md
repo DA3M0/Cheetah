@@ -5,6 +5,15 @@ releases.
 
 ## Unreleased
 
+- The prefix cache extends to the Vulkan backend: the executor implements
+  the KV snapshot/restore (the device rows read back to host at a
+  generation boundary, the truncated restore re-uploads with a growth
+  block) — multi-turn conversations on Vulkan skip the shared-prefix
+  re-prefill entirely (the native-side proof: a 43-token prefix saved
+  ~1050 ms of a 112-token turn's prefill; the 8k-class extrapolation is
+  the full ~610 s re-prefill skipped on a hit). The device-side restore
+  contract (readback → clear → restore → continue, bit-exact with a full
+  append path) is gated in the CI vulkan lane.
 - Speculative decoding v1 (L6, `--draft <path>` on chat): a smaller
   same-tokenizer checkpoint drafts up to 3 continuations per round; ONE
   batched verify forward accepts the target's own token plus every draft
