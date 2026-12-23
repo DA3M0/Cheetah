@@ -448,6 +448,10 @@ enforces — the source doc comments carry the same story in place.
 | `Engine::generate(context, prompt, options, extra_stop, sink, resident_overrides)` | Public generation entry (ignores the context placeholder); delegates to `generate_inner`. |
 | `Engine::generate_with_chat_params(...)` | Generation entry that extends the stop list with the chat template's own stop markers parsed from `ChatParams`. |
 | `Engine::generate_inner(prompt, options, extra_stop, sink, resident_overrides)` | The core loop: validates limits, runs the four Ant hooks (overrides → prefetch → promote → enforce), clones the model out of the mutex, clears KV, prefills, then samples token by token (stop markers checked on the decoded text, character-boundary guarded), feeding each token back at its absolute position. |
+| `Engine::generate_speculative(...)` | The speculative decode loop (greedy-only): the round's first input is ALWAYS the target's own argmax for the next position (lossless by construction — it comes from the target's distribution, never the draft), the draft proposes up to `SPECULATIVE_K-1` continuations, ONE batched verify forward scores the span, mismatches promote the target's token, the KV rolls back to the accepted prefix (`kv_truncate`) and the last emitted token re-feeds as the next round's input. The walked tokens join `history` immediately — the repeat-penalty window must see the round's earlier tokens (the bug class the lossless contract caught). |
+| `greedy_argmax(scores)` / `greedy_token(logits, history, options)` | The penalized greedy token — exactly `sample_token`'s temperature-0 branch — shared by the plain loop and the speculative acceptance walk, so the lossless property holds bit for bit. |
+| `Engine::load_draft(path)` / `load_draft_runtime(path)` | Attaches the speculative draft (`--draft`): the same registry loading path without Ant, the native backend required, capability-probed against the TARGET (`kv_truncate` + `forward_verify` must be supported — the vulkan executor errors cleanly). The draft must share the target's tokenizer (a same-family checkpoint). |
+| the acceptance instrumentation (`CHEETAH_SPEC_STATS=1`) | Per-round drafted/accepted counts + the end-of-generation totals — the rate-determining numbers of the mechanism (the speedup is a function of this ratio alone). |
 | `resolve_model_files(path)` | Resolves the weight paths + manifest stop markers for a model path (directory or file). |
 | `synth_config_from_manifest(model_dir, read_error)` | Rebuilds a minimal config.json from the manifest snapshot when the copied config is missing; merges family fallback fields so a prepared directory stays loadable on its own. |
 | `read_model_manifest(model_dir)` | Reads `cheetah_manifest.json` if present (None otherwise); parse errors are loud. |
@@ -475,6 +479,10 @@ enforces — the source doc comments carry the same story in place.
 |---|---|
 | `ModelForward::forward(tokens, offset)` | The backend-agnostic inference boundary: runs tokens from absolute position `offset`, returns final-position logits. |
 | `ModelForward::clear_cache()` | Drops the runtime's KV state between generations. |
+| `ModelForward::kv_snapshot()` | Captures the runtime's KV state for cross-generation prefix reuse; `None` on backends without a reusable snapshot (the engine's prefix cache stays disabled for them). The Q8 caches snapshot their codes and scales directly — no f32 inflation. |
+| `ModelForward::restore_kv_prefix(snapshot, positions)` | Restores the first `positions` positions of a snapshot into an EMPTY cache; the native families implement it (bit-exact with a full prefill — the decoder continuation tests pin it, f32 and Q8). |
+| `ModelForward::kv_truncate(positions)` | The speculative-decoding rollback: drops the KV rows beyond `positions` (the verify round appended the whole drafted span; only the accepted prefix survives). Capacity kept; re-appending the dropped span is bit-equivalent to a fresh append. The qwen2/llama/qwen3 native families implement it (the toolbox truncate in place). |
+| `ModelForward::forward_verify(tokens, offset)` | The speculative-verification forward: runs the drafted span and returns the FLATTENED per-position logits `[n, vocab]` — row j is the distribution after consuming input j, which verifies drafted token j+1. The native families implement it through the chunk-batched path (bit-exact with the per-position forwards — the verify parity test pins it). |
 | `ModelForward::device_name()` | Backend label for the banner and logs. |
 | `ModelForward::as_ant_tier_control()` | Exposes real page-level tier control on backends that own mmap weights; host-resident backends report None. |
 | `AntTierControl::page_in_unit(unit_id, tier)` | Faults one unit's pages back in (native backend); bool = manifest knows the unit. |
@@ -534,7 +542,8 @@ Each file has the same skeleton; only the family-specific pieces differ.
 | `<Family>Native::run_forward(tokens, offset)` (all 7) | The family's full forward shell: validates tokens, walks positions, sweeps the lm head (tied vs untied per family constant), drops layer-0 disk pages. |
 | `<Family>Native::forward_position(token, position)` (all 7) | One token position: embedding row (gemma adds the sqrt(hidden) scale), every layer, final norm (phi names it `final_layernorm` and uses LayerNorm; gemma uses offset RMSNorm). |
 | `<Family>Native::forward_layer(layer, position)` (all 7) | One decoder block in the family's topology: llama/qwen/mistral/qwen3/mixtral run sequential residuals (norm → attn → residual → norm → FFN → residual); gemma swaps in offset norms + GeGLU; phi runs the parallel residual `x + attn + mlp` off one shared input norm. |
-| `<Family>Native::forward_attention(prefix, layer, position)` (all 7) | The attention block: split q/k/v projections (qwen3 adds per-head q/k RMSNorm before rope; phi fuses them into `qkv_proj` and names the output `dense`), family-unit-optional bias adds, full or partial rope, KV-cache append, GQA attention through the toolbox (sliding window from config), output projection. |
+| `<Family>Native::forward_attention(prefix, layer, position)` (all 7) | The attention block: split q/k/v projections (qwen3 adds per-head q/k RMSNorm before rope; phi fuses them into `qkv_proj` and names the output `dense`), family-unit-optional bias adds, full or partial rope, KV-cache append, GQA attention through the toolbox (sliding window from config), output projection. **qwen2's chunked prefill routes through `attention_chunk` instead** (the KV scanned once per chunk; the rope-all → append-all → batched-attention restructure). |
+| `<Family>Native::kv_truncate / forward_verify` (qwen2, llama, qwen3) | The speculative-decoding primitives per family: the toolbox rollback in place + the verification forward through the chunk-batched path (bit-exact with the per-position forwards). The other families fall back to the plain loop gracefully (the trait defaults). |
 | `<Family>Native::forward_mlp(prefix)` / `(prefix, layer)` (all 7) | The feed-forward block: SwiGLU (`silu_multiply`) for llama/qwen2/qwen3/mistral; GeGLU (`gelu_multiply`) for gemma; phi's plain `fc1`/`gelu`/`fc2` with biases; mixtral dispatches dense-vs-MoE on config counts. |
 | `MixtralNative::forward_moe_block(prefix, layer)` | The sparse block: router gemv → shared `select_experts` → routing-aware expert residency → per-expert gate/up/down with route-weighted accumulation into `mlp_out`. |
 | `MixtralNative::forward_dense_mlp(prefix)` | Dense fallback for a mixtral-shaped manifest without routed experts. |
@@ -553,7 +562,7 @@ Each file has the same skeleton; only the family-specific pieces differ.
 | phi vulkan executor: `VulkanPhiConfig::parse` / `PhiNorm::forward` / `take_phi_norm` / `PhiLayer` / `VulkanPhiExecutor::load` / `load_initialized` / `forward` (+ trait impls) | phi's dedicated GPU compute graph, hosted in the family file (one family, one file on both backends): biased LayerNorms, parallel residual `x + attn + mlp`, partial rotary, plain `fc1`/`fc2` GELU MLP, split projections with `dense` output; bootstraps the substrate through `load_with_substrate` and dispatches operators through the shared weights layer |
 | family Vulkan tests *(test)* | Per-family feature assertions: qwen2 bias/tie + dimension rejection, qwen3 dense layout / window disable / rope-scaling rejection / attention bias, gemma norm+embedding defaults, mixtral MoE layout + count rejection. |
 
-### 10.15 `src/chat/native/ops.rs` — the OpsToolbox (v1.3.4: 124 fns, 23 tests)
+### 10.15 `src/chat/native/ops.rs` — the OpsToolbox (v1.6.0: the attention family rewritten — the rows below are the maintained substance)
 
 | Function | Analysis |
 |---|---|
@@ -606,7 +615,11 @@ Each file has the same skeleton; only the family-specific pieces differ.
 | `OpsToolbox::add_bias(values, unit)` | Adds `{unit}.bias` values; no-op when absent (families without biases). |
 | `OpsToolbox::linear(unit, rows, cols, x, y)` | The linear dispatch: quantized buffer (fast path) → lazy first-use quantization (dequant once, quantize, drop source pages, re-check under the table lock to deduplicate concurrent generations) → stored-precision gemv via the precision registry. |
 | `OpsToolbox::cache_append(layer, k, v)` | Appends one position's K/V rows to a layer's cache. |
-| `OpsToolbox::attention(layer, position, q, out)` | GQA attention over the cached keys: per-head scores with `1/sqrt(head_dim)` scale, the sliding window resolved PER LAYER (global pattern, `sliding_window_pattern` every-Nth-full, or explicit `layer_types`), softmax-weighted value mix; captures head-0 scores when the debug hook is armed. |
+| `OpsToolbox::attention(layer, position, q, out)` | GQA attention over the cached keys, rows=1: dispatches through the UNIFIED online-block kernel (`attention_rows_online_f32/q8` — the same kernel the chunk prefill rides, the KV blocks aligned to the absolute position multiples); the per-head pass survives ONLY as the debug-capture fallback (it materializes head 0's score vector for the capture hook). |
+| `OpsToolbox::attention_rows_online_f32(keys, values, window, offset, rows, ..., kv_head, q_all, out_group)` | The unified online-block kernel, f32 (P1 #3): the KV blocks aligned to the ABSOLUTE position multiples of `KV_BLOCK` (256) — the decode (rows=1) and the chunk prefill (rows=N) share ONE code path, so their outputs are bit-equal (the lossless contracts are structural). The GQA group blocking: one K row load serves the whole head group's score pass, one V row load feeds every head's accumulator (the per-head pass re-read them head_group times — the 8k prefill pathology). The online softmax per (row, head): the running max/sum, the causal + per-row window bounds, the score buffer bounded by the block. |
+| `OpsToolbox::attention_rows_online_q8(...)` (unsafe-free) | The Q8 mirror of the f32 online kernel: the score = the int8 dot × the key scale; the value = the int8 accumulate with exp × the value scale; `l` accumulates the EXP term only (the scale-weighted-denominator bug class guarded by a comment). |
+| `OpsToolbox::attention_chunk(layer, offset, rows, q_all, out_all)` | The chunk-batched entry (the prefill's fast path): the chunk's rows attend the KV span in ONE kernel call per kv-head group — the per-row calls re-read the shared prefix once per row (256× per chunk, hundreds of GB at 8k). The caller ropes all rows and appends ALL rows' K/V first; the online kernel (rows=N) then scans the span once. e2e-neutral at 8k (the weight-GEMM FLOPs floor dominates) — kept for the traffic headroom + the structural simplification. |
+| `KvCache::truncate(positions)` / `OpsToolbox::kv_truncate(positions)` | The speculative-decoding rollback: drops the KV rows beyond `positions` (the verify round appended the whole drafted span; only the accepted prefix survives). Capacity is kept; re-appending the dropped span is bit-equivalent to a fresh append (the caches are pure appends) — pinned by the truncate-continuation parity test. |
 | `OpsToolbox::update_expert_residency(layer, picked)` | RC2-B: evicts experts the router moved away from, pages in newly selected ones; keyed `(layer, expert)`, persists across positions. |
 | `OpsToolbox::set_expert_resident(layer, expert, resident)` | Moves one expert's gate/up/down units together between tiers; unknown unit ids are ignored. |
 | `OpsToolbox::lm_head_into(head_unit, hidden, logits)` | Vocabulary logits via a 16k-row chunked sweep that releases each chunk's pages when the head sits on the disk tier. |
@@ -889,17 +902,21 @@ vendor: Intel Haswell iGPU, NVIDIA GT 730M (470.256.02), and Lavapipe.
 
 ### 10.23 Coverage notes & regeneration
 
-> **Coverage status (v1.3.4-patch2):** the reference was comprehensively
+> **Coverage status (v1.6.0-dev):** the reference was comprehensively
 > backfilled for every subsystem touched by v1.3.1–v1.3.4 (the operator
 > catalog and reductions, rope scaling, per-layer windows, the batched
 > quantized GEMMs, the compile-time CPU features, the family-owned Vulkan
 > executors + `context.rs`, Ant auto-configuration, tool-call response
-> packaging). Per-section header counts are snapshots of the original
-> audit and may drift from the current tree; the function rows are the
-> maintained substance. Ant is flag-free since v1.3.3 — rows for the
-> removed `--setup` wizard and CLI flag machinery have been deleted.
-
-### 10.23 Coverage notes & regeneration
+> packaging) and is being maintained through v1.6 (the unified online
+> attention kernel, the speculative decoding loop, the KV truncation
+> rollback — see the new rows in §10.10/§10.12/§10.15). Per-section
+> header counts are snapshots of the original audit and may drift from
+> the current tree; the function rows are the maintained substance. Ant
+> is flag-free since v1.3.3 — rows for the removed `--setup` wizard and
+> CLI flag machinery have been deleted.
+>
+> (The duplicate §10.23 header that stood here was a doc bug — merged
+> 2026-12-23.)
 
 - **Coverage**: the tables above cover all 924 functions extracted from
   `src/` — 537 runtime functions (including the 16 `extern` FFI entry points
