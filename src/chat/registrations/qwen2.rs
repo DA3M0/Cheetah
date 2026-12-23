@@ -1437,6 +1437,47 @@ impl ModelForward for Qwen2VulkanExecutor {
         Qwen2VulkanExecutor::clear_cache(self);
     }
 
+    fn kv_snapshot(&self) -> Option<KvSnapshot> {
+        // The per-layer device readback — once at a generation boundary,
+        // never per token (the device rows copy to host; the host-mirror
+        // mode clones). The prefix cache activates for the Vulkan backend
+        // with this (the #6 wiring).
+        let mut positions = None;
+        let mut kv_k = Vec::with_capacity(self.layers.len());
+        let mut kv_v = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            let (keys, values) = layer.kv.readback_rows();
+            positions.get_or_insert(layer.kv.len());
+            kv_k.push(keys);
+            kv_v.push(values);
+        }
+        Some(KvSnapshot {
+            positions: positions.unwrap_or(0),
+            kv_k,
+            kv_v,
+            q8: None,
+        })
+    }
+
+    fn restore_kv_prefix(&mut self, snapshot: &KvSnapshot, positions: usize) -> bool {
+        // The caller has cleared the caches (the engine's restore path);
+        // each layer restores its truncated rows (the device upload with a
+        // growth block, or the host mirror replace). All layers must carry
+        // the snapshot's rows — a short layer fails the restore.
+        let kv_dim = self.config.num_key_value_heads * self.config.head_dim;
+        for (index, layer) in self.layers.iter_mut().enumerate() {
+            let Some(keys) = snapshot.kv_k.get(index) else {
+                return false;
+            };
+            let Some(values) = snapshot.kv_v.get(index) else {
+                return false;
+            };
+            let keep = (positions * kv_dim).min(keys.len());
+            layer.kv.restore_rows(&keys[..keep], &values[..keep.min(values.len())]);
+        }
+        true
+    }
+
     fn device_name(&self) -> &'static str {
         "Vulkan"
     }

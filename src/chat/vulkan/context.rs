@@ -270,9 +270,7 @@ impl GpuKvCache {
         true
     }
 
-    /// Cached positions so far. Unused until the Vulkan executors adopt
-    /// prefix caching (the eager validation path uses `elements`).
-    #[allow(dead_code)]
+    /// Cached positions so far (the snapshot's positions source).
     pub(crate) fn len(&self) -> usize {
         self.len_positions
     }
@@ -587,9 +585,8 @@ impl GpuKvCache {
     }
 
     /// Snapshot readback (prefix cache): the device rows copy to host once,
-    /// at a generation boundary — never per token. Unused until the Vulkan
-    /// executors adopt prefix caching (a native-only feature today).
-    #[allow(dead_code)]
+    /// at a generation boundary — never per token. The Vulkan executors'
+    /// `kv_snapshot` rides this (the #6 wiring).
     pub(crate) fn readback_rows(&self) -> (Vec<f32>, Vec<f32>) {
         match &self.storage {
             KvStorage::Host { keys, values } => (keys.clone(), values.clone()),
@@ -620,9 +617,8 @@ impl GpuKvCache {
 
     /// Restores a captured prefix into a freshly cleared cache (prefix
     /// cache): device storage gains a growth block and the rows copy in;
-    /// host storage replaces its mirrors. Unused until the Vulkan executors
-    /// adopt prefix caching.
-    #[allow(dead_code)]
+    /// host storage replaces its mirrors. The Vulkan executors'
+    /// `restore_kv_prefix` rides this (the #6 wiring).
     pub(crate) fn restore_rows(&mut self, keys: &[f32], values: &[f32]) {
         match &mut self.storage {
             KvStorage::Host {
@@ -669,5 +665,62 @@ impl GpuKvCache {
             keys.clear();
             values.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod kv_prefix_tests {
+    use super::*;
+
+    /// The device-side restore contract (#6): append 6 rows, readback,
+    /// clear, restore the 6, append the last 2 — the continued cache must
+    /// be bit-exact with a full 8-row append path (the prefix cache's
+    /// correctness on the DEVICE storage, both the readback and the
+    /// re-upload exercised).
+    #[test]
+    #[ignore = "requires a Vulkan compute device"]
+    fn readback_restore_continuation_matches_full_appends_bit_exact() {
+        crate::native::vulkan::initialize().unwrap();
+        crate::native::vulkan::prepare().unwrap();
+        let kv_dim = 8usize; // 2 kv-heads × 4
+        let rows: Vec<(Vec<f32>, Vec<f32>)> = (0..8)
+            .map(|r| {
+                (
+                    (0..kv_dim)
+                        .map(|i| ((r * 7 + i) as f32 * 0.11 - 0.3).sin())
+                        .collect(),
+                    (0..kv_dim)
+                        .map(|i| ((r * 5 + i) as f32 * 0.23 + 0.7).cos())
+                        .collect(),
+                )
+            })
+            .collect();
+
+        // The snapshot path: append 6, readback, clear, restore, continue.
+        let mut cache = GpuKvCache::default();
+        cache.enable_device_storage(kv_dim);
+        for (k, v) in &rows[..6] {
+            cache.append_rows(k, v);
+        }
+        let (snap_k, snap_v) = cache.readback_rows();
+        cache.clear();
+        cache.restore_rows(&snap_k, &snap_v);
+        for (k, v) in &rows[6..] {
+            cache.append_rows(k, v);
+        }
+        let (continued_k, continued_v) = cache.readback_rows();
+
+        // The full-append reference.
+        let mut full = GpuKvCache::default();
+        full.enable_device_storage(kv_dim);
+        for (k, v) in &rows {
+            full.append_rows(k, v);
+        }
+        let (full_k, full_v) = full.readback_rows();
+
+        assert_eq!(continued_k, full_k, "the continued K must be bit-exact");
+        assert_eq!(continued_v, full_v, "the continued V must be bit-exact");
+        let _ = (snap_k, snap_v);
+        crate::native::vulkan::shutdown().unwrap();
     }
 }
