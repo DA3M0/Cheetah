@@ -248,15 +248,21 @@ unsafe fn dot_row_bf16_avx2(row: &[u8], x: &[f32]) -> f32 {
 /// Runtime AVX2+FMA availability. Under the `avx2` compile feature this is
 /// statically true (the build emitted the target features; running the binary
 /// on a CPU without them is the user's opt-in responsibility), otherwise the
-/// standard runtime detection applies.
+/// standard runtime detection applies — x86_64 only (the macro is
+/// target-specific; other architectures take the scalar paths, which is
+/// exactly what a non-x86 build wants).
 pub(crate) fn has_avx2() -> bool {
     #[cfg(feature = "avx2")]
     {
         true
     }
-    #[cfg(not(feature = "avx2"))]
+    #[cfg(all(not(feature = "avx2"), target_arch = "x86_64"))]
     {
         std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(all(not(feature = "avx2"), not(target_arch = "x86_64")))]
+    {
+        false
     }
 }
 
