@@ -25,10 +25,12 @@
 #   CHEETAH_INSTALL_TMP   the build workspace (default $TMPDIR/cheetah-install-PID)
 #   CHEETAH_KEEP=1        keep the workspace for debugging
 #
-# Platforms: Linux x86_64 (the extension tiers) and Linux aarch64 (the
-# portable scalar build — the ARM instruction tiers land in 1.6.1+, and
-# this installer already probes and reports what this cpu would take).
-# macOS is a 2.0 destination.
+# Platforms: Linux (x86_64 / aarch64) and macOS (Intel / Apple Silicon) —
+# the CPU-native build on all four. Linux x86_64 gets the extension
+# tiers; aarch64 gets the portable scalar build (the ARM instruction
+# tiers land in 1.6.1+, and this installer probes and reports what the
+# cpu would take). The mac FEATURE layer (the substrate platform branch
+# + MoltenVK) stays 2.0. Windows has its own installer path (issue #16).
 #
 # Disk: ~3 GB free in TMPDIR during the build (cleaned after).
 set -eu
@@ -50,34 +52,37 @@ fetch() { # fetch <output> <url>
     fi
 }
 
-# ── the platform gate (the installer ships the glibc Linux toolchain) ──
-# x86_64 gets the extension tiers; aarch64 gets the portable scalar build
-# today (the ARM instruction tiers land in 1.6.1+ — P1 #9 — and this
-# installer already probes what this cpu would take); macOS is a 2.0
-# destination.
+# ── the platform gate ──────────────────────────────────────────────────
+# Linux (x86_64 / aarch64) and macOS (Intel / Apple Silicon) — the
+# CPU-native build on all four. x86_64 gets the extension tiers;
+# aarch64 gets the portable scalar build today (the ARM instruction
+# tiers land in 1.6.1+ — P1 #9 — and this installer already probes what
+# this cpu would take). The mac FEATURE layer (the substrate platform
+# branch + MoltenVK) stays 2.0 — what installs on macOS today is the
+# CPU-native binary.
 OS="$(uname -s)"
 ARCH="$(uname -m)"
+[ "$ARCH" = "arm64" ] && ARCH="aarch64"   # macOS names it arm64
 case "$OS" in
-    Linux) ;;
-    Darwin)
-        if [ "$ARCH" = "arm64" ]; then
-            fail "macOS (Apple Silicon) is a 2.0 destination — the mac substrate (the unified-memory Ant + MoltenVK) lands there; today: rustup + cargo build"
-        fi
-        fail "macOS is a 2.0 destination — today: rustup + cargo build (the mac support lands with 2.0)"
-        ;;
-    *) fail "unsupported platform '$OS' — install.sh targets Linux (x86_64 / aarch64)" ;;
+    Linux|Darwin) ;;
+    *) fail "unsupported platform '$OS' — install.sh targets Linux and macOS (x86_64 / aarch64); Windows has its own installer path (issue #16)" ;;
 esac
 case "$ARCH" in
     x86_64|aarch64) ;;
     *) fail "unsupported architecture '$ARCH' — the tiers cover x86_64 and aarch64 (the ARM tiers land in 1.6.1+)" ;;
 esac
-if ldd --version 2>/dev/null | grep -q musl; then
+if [ "$OS" = "Linux" ] && ldd --version 2>/dev/null | grep -q musl; then
     fail "musl systems are not covered — install rust+cargo via the package manager and build per the README"
 fi
 
 # ── the C compiler prerequisite (the substrate needs cc; we never sudo) ─
 if ! command -v cc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1 \
     && ! command -v clang >/dev/null 2>&1; then
+    if [ "$OS" = "Darwin" ]; then
+        log "no C compiler — triggering the Command Line Tools install (a dialog appears)"
+        xcode-select --install >/dev/null 2>&1 || true
+        fail "click through the Command Line Tools dialog, then re-run this script"
+    fi
     fail "no C compiler found — install one first (apt install build-essential / dnf install gcc)"
 fi
 
@@ -92,12 +97,14 @@ trap 'exit 143' TERM
 # ── the CPU tier detection ─────────────────────────────────────────────
 # x86_64: the extension tiers, highest first (avx512-vnni > avx512 >
 # avx-vnni > avx2; each cargo feature implies its lower, so one name
-# carries the stack). aarch64: the instruction map is PROBED and
-# reported — the fp16/dotprod/i8mm/sve counterparts of the x86 tiers —
-# but the portable scalar default builds today (the ARM tiers land in
-# 1.6.1+, P1 #9).
+# carries the stack) — probed via /proc/cpuinfo on Linux and sysctl on
+# macOS (the flags print uppercase there; the match is case-blind).
+# aarch64: the instruction map is PROBED and reported — the
+# fp16/dotprod/i8mm/sve counterparts of the x86 tiers — but the portable
+# scalar default builds today (the ARM tiers land in 1.6.1+, P1 #9).
 detect_tier() {
-    if [ "$ARCH" = "x86_64" ] && [ -r "$CPUINFO" ]; then
+    [ "$ARCH" = "x86_64" ] || return 0
+    if [ "$OS" = "Linux" ] && [ -r "$CPUINFO" ]; then
         if grep -q ' avx512_vnni' "$CPUINFO"; then
             echo "avx512-vnni"
         elif grep -q ' avx512f' "$CPUINFO"; then
@@ -106,20 +113,31 @@ detect_tier() {
             echo "avx-vnni"
         elif grep -q ' avx2' "$CPUINFO"; then
             echo "avx2"
-        else
-            echo ""
         fi
-    else
-        echo ""
+        return 0
     fi
+    if [ "$OS" = "Darwin" ]; then
+        cpu_flags=$(sysctl -n machdep.cpu.features machdep.cpu.leaf7_features 2>/dev/null || true)
+        case "$cpu_flags" in
+            *AVX512_VNNI*|*AVX512VNNI*) echo "avx512-vnni" ;;
+            *AVX512F*)                  echo "avx512" ;;
+            *AVX2*)                     echo "avx2" ;;
+            *)                          echo "" ;;
+        esac
+        return 0
+    fi
+    return 0
 }
 
 # The aarch64 forward-report: which of the future tier map's extensions
 # THIS cpu carries (report-only — the portable default builds today).
 report_arm_map() {
     [ "$ARCH" = "aarch64" ] || return 0
-    [ -r "$CPUINFO" ] || return 0
     log "cheetah installer: aarch64 — the portable scalar build (the ARM tiers land in 1.6.1+, P1 #9)"
+    if [ "$OS" != "Linux" ] || [ ! -r "$CPUINFO" ]; then
+        log "  neon is the aarch64 baseline (Apple Silicon carries the fp16/dotprod set — the probe reports per-os)"
+        return 0
+    fi
     arm_features=$(grep -m1 '^Features' "$CPUINFO" || true)
     [ -n "$arm_features" ] || return 0
     future=""
@@ -148,8 +166,10 @@ if [ -z "$FEATURES" ]; then
 fi
 
 # ── the minimal Rust toolchain (the component tarballs — no rustup) ────
-ARCH="$(uname -m)"
-TRIPLE="${ARCH}-unknown-linux-gnu"
+case "$OS" in
+    Linux)  TRIPLE="${ARCH}-unknown-linux-gnu" ;;
+    Darwin) TRIPLE="${ARCH}-apple-darwin" ;;
+esac
 case "${CHEETAH_RUST_MIRROR:-}" in
     "")  DIST_BASE="https://static.rust-lang.org/dist" ;;
     *)   DIST_BASE="${CHEETAH_RUST_MIRROR%/}/dist" ;;
@@ -203,6 +223,9 @@ fi
 # ── the Vulkan opt-in needs the shader compiler + the headers ──────────
 case " $FEATURES " in
     *" vulkan "*)
+        if [ "$OS" = "Darwin" ]; then
+            fail "the Vulkan backend on macOS rides MoltenVK — 2.0 scope; drop CHEETAH_VULKAN for the CPU-native build"
+        fi
         if command -v glslc >/dev/null 2>&1; then
             :
         elif command -v glslangValidator >/dev/null 2>&1; then
@@ -227,6 +250,9 @@ fi
 if ! RUSTFLAGS="-C target-cpu=native" "$RUST_DIR/bin/cargo" build "$@"; then
     if [ "$ARCH" = "aarch64" ]; then
         fail "the build failed — the aarch64 port is 1.6.1+ work (P1 #9) and untested at scale; what broke is worth an issue"
+    fi
+    if [ "$OS" = "Darwin" ]; then
+        fail "the build failed — the macOS build is fresh (the CI macos lane covers it continuously); what broke is worth an issue"
     fi
     fail "the build failed"
 fi

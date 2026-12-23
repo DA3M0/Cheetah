@@ -117,6 +117,23 @@ jobs:
           sh install.sh
           "$HOME/.local/bin/cheetah" --version
 
+  macos-install:
+    name: macOS — install.sh (Intel + Apple Silicon; the CPU-native build; non-gating until the lane soaks)
+    runs-on: macos-14
+    # The macOS build check: the installer's Darwin branch runs for real —
+    # the CLT-anchored cc path, the sysctl tier probe, the apple-darwin
+    # toolchain, the CPU-native build. Non-gating while the C substrate's
+    # macOS compatibility soaks (the substrate's platform branch is 2.0):
+    # a red here is the mac to-do list, not a release blocker. macOS
+    # runner minutes cost 10x — one path only, no curl|sh duplicate.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: The in-checkout path — the provisioned apple-darwin toolchain + the sysctl probe + the release build
+        run: |
+          sh install.sh
+          "$HOME/.local/bin/cheetah" --version
+
   linux-image:
     name: Linux — image feature (the vision tower)
     runs-on: ubuntu-latest

@@ -54,11 +54,11 @@ Rust toolchain itself (the rustc + cargo + rust-std component tarballs from
 the official dist, no rustup), detects your platform and CPU tier (the
 x86_64 extension tiers — AVX2 / AVX-VNNI / AVX-512 / AVX-512-VNNI, highest
 first), builds the machine-optimal binary and installs it to `~/.local/bin`.
-The only prerequisites: a C compiler and curl or wget. Linux x86_64 and
-aarch64: aarch64 builds the portable scalar today — the installer probes
-and reports which of the ARM instruction tiers (fp16/dotprod/i8mm/sve)
-your cpu would take once they unlock in 1.6.1+; macOS is a 2.0
-destination.
+Linux (x86_64 / aarch64) and macOS (Intel / Apple Silicon): the CPU-native
+build everywhere — aarch64 is the portable scalar today, with the installer
+probing which of the ARM instruction tiers (fp16/dotprod/i8mm/sve) the cpu
+would take once they unlock in 1.6.1+. The mac GPU story (MoltenVK) and the
+Windows installer are separate follow-ups (issue #16).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/DA3M0/Cheetah/main/install.sh | sh
