@@ -224,9 +224,39 @@ void run_attention(uint query_head_index) {
     uint start = window == 0u || end <= window ? 0u : end - window;
     uint kv_head = query_head / (query_heads / kv_heads);
     uint query_start = query_head_index * head_dim;
-    // Online softmax: the running denominator folds into the max pass with
-    // rescaling, so each QK dot is computed here once and once more in the
-    // value loop — two passes instead of three.
+    if (head_dim <= 256u) {
+        // Single-pass online attention: the head_dim-wide output accumulator
+        // lives in private memory (a 1 KB working set per thread, L1-hot),
+        // each position's QK dot runs ONCE, and the softmax statistics
+        // rescale the accumulator in the same step — the old structure
+        // recomputed the dot for every output dim (head_dim-fold redundant).
+        float acc[256];
+        float max_score = -3.402823466e+38;
+        float denominator = 0.0;
+        for (uint dim = 0u; dim < head_dim; ++dim) {
+            acc[dim] = 0.0;
+        }
+        for (uint position = start; position < end; ++position) {
+            uint key_start = (position * kv_heads + kv_head) * head_dim;
+            float score = attention_score(query_start, key_start, head_dim);
+            float new_max = max(max_score, score);
+            float rescale = exp(max_score - new_max);
+            float weight = exp(score - new_max);
+            denominator = denominator * rescale + weight;
+            max_score = new_max;
+            uint value_start = (position * kv_heads + kv_head) * head_dim;
+            for (uint dim = 0u; dim < head_dim; ++dim) {
+                acc[dim] = acc[dim] * rescale +
+                           weight * uintBitsToFloat(b4.data[value_start + dim]);
+            }
+        }
+        for (uint dim = 0u; dim < head_dim; ++dim) {
+            b3.data[query_start + dim] = floatBitsToUint(acc[dim] / denominator);
+        }
+        return;
+    }
+    // head_dim beyond the accumulator bound: the legacy two-pass path
+    // (correct at any width, head_dim-fold more dot work).
     float max_score = -3.402823466e+38;
     float denominator = 0.0;
     for (uint position = start; position < end; ++position) {
@@ -599,8 +629,10 @@ int load_q8_code_b4(uint byte_index) {
 }
 
 // op 20: GQA attention over the Q8 device-resident KV cache — op 4's online
-// softmax pipeline with the f32 K/V reads replaced by int8 code loads scaled
-// outside the dot products. One thread per (sequence position × query head).
+// pipeline with the f32 K/V reads replaced by int8 code loads scaled outside
+// the dot products, the same single-pass accumulator restructure (each QK
+// dot runs once; the old value pass recomputed it per output dim). One
+// thread per (sequence position × query head).
 void run_attention_q8(uint query_head_index) {
     uint sequence = params.p1;
     uint offset = params.p2;
@@ -623,15 +655,51 @@ void run_attention_q8(uint query_head_index) {
     uint start = window == 0u || end <= window ? 0u : end - window;
     uint kv_head = query_head / (query_heads / kv_heads);
     uint query_start = query_head_index * head_dim;
+    if (head_dim <= 256u) {
+        float acc[256];
+        float max_score = -3.402823466e+38;
+        float denominator = 0.0;
+        for (uint dim = 0u; dim < head_dim; ++dim) {
+            acc[dim] = 0.0;
+        }
+        for (uint position = start; position < end; ++position) {
+            uint code_start = (position * kv_heads + kv_head) * head_dim;
+            uint scale_base = position * 2u * kv_heads;
+            float key_scale = uintBitsToFloat(b2.data[scale_base + kv_head]);
+            float sum = 0.0;
+            for (uint dim = 0u; dim < head_dim; ++dim) {
+                sum += float(load_q8_code_b1(code_start + dim)) *
+                       uintBitsToFloat(b0.data[query_start + dim]);
+            }
+            float score = sum * key_scale * inversesqrt(float(head_dim));
+            float new_max = max(max_score, score);
+            float rescale = exp(max_score - new_max);
+            float weight = exp(score - new_max);
+            denominator = denominator * rescale + weight;
+            max_score = new_max;
+            float value_scale =
+                uintBitsToFloat(b2.data[scale_base + kv_heads + kv_head]);
+            for (uint dim = 0u; dim < head_dim; ++dim) {
+                acc[dim] = acc[dim] * rescale +
+                           weight * float(load_q8_code_b4(code_start + dim)) *
+                               value_scale;
+            }
+        }
+        for (uint dim = 0u; dim < head_dim; ++dim) {
+            b3.data[query_start + dim] = floatBitsToUint(acc[dim] / denominator);
+        }
+        return;
+    }
+    // head_dim beyond the accumulator bound: the legacy two-pass path.
     float max_score = -3.402823466e+38;
     float denominator = 0.0;
     for (uint position = start; position < end; ++position) {
-        uint key_start = (position * kv_heads + kv_head) * head_dim;
-        float key_scale =
-            uintBitsToFloat(b2.data[position * 2u * kv_heads + kv_head]);
+        uint code_start = (position * kv_heads + kv_head) * head_dim;
+        uint scale_base = position * 2u * kv_heads;
+        float key_scale = uintBitsToFloat(b2.data[scale_base + kv_head]);
         float sum = 0.0;
         for (uint dim = 0u; dim < head_dim; ++dim) {
-            sum += float(load_q8_code_b1(key_start + dim)) *
+            sum += float(load_q8_code_b1(code_start + dim)) *
                    uintBitsToFloat(b0.data[query_start + dim]);
         }
         float score = sum * key_scale * inversesqrt(float(head_dim));

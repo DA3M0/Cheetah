@@ -5,6 +5,17 @@ releases.
 
 ## Unreleased
 
+- The attention shader drops the value pass's per-dim dot recomputation
+  (W2a): the online softmax and the head_dim-wide output accumulator now
+  advance in ONE pass over the cache — each position's QK dot runs once
+  where the old value loop recomputed the full dot per output dim (an
+  O(head_dim²) term that dominated long-context attention). Both the f32
+  (op 4) and the Q8 (op 20) read paths restructured identically, and
+  `head_dim > 256` keeps the legacy two-pass body as the fallback.
+  Measured on the GT 730M (0.5B, release): the 258-token prefill **2.01×
+  faster** (781 → 388 ms per token) and decode **5.4×** (0.10 → 0.54
+  tokens/s) — on a compute-floor-bound device; the margin grows with
+  head_dim and cache length.
 - The Vulkan device-resident KV cache stores Q8 by default (W1): every
   promoted layer keeps symmetric int8 codes per direction — quantized per
   (position, kv_head) with the native KV quantizer's exact scheme — plus
