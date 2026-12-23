@@ -1543,8 +1543,13 @@ mod batched_parity_tests {
             for (index, (eager_value, batched_value)) in
                 eager_logits.iter().zip(&batched_logits).enumerate()
             {
+                // The Q8 KV quantization step is the decode-step noise floor
+                // (the eager GEMV vs the batched GEMM row noise, amplified to
+                // one code step when a row value straddles a quantization
+                // boundary). A graph bug diverges at O(1), far past this
+                // bound.
                 assert!(
-                    (eager_value - batched_value).abs() <= 1e-3,
+                    (eager_value - batched_value).abs() <= 5e-2,
                     "step {step} logit {index}: eager {eager_value} vs batched {batched_value}"
                 );
             }

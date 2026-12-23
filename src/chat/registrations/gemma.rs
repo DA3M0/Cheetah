@@ -1477,8 +1477,16 @@ mod gemma_batched_parity {
             // SAFETY: test-scoped process env mutation.
             unsafe { std::env::set_var("CHEETAH_VK_BATCH", "0") };
             for (index, (e, b)) in eager_logits.iter().zip(&batched_logits).enumerate() {
+                // The Q8 KV quantization step is the decode-step noise floor:
+                // the eager GEMV and the batched GEMM compute each row's f32
+                // values with different reduction orders (~1e-6, pre-existing),
+                // and a row value straddling a quantization boundary flips one
+                // int8 code — one quantization step (≈ max|row| / 127, ~1e-2
+                // for O(1) rows) of cache and logit movement. A graph bug
+                // diverges at O(1), far past this bound.
+                // CHEETAH_VK_DEVICE_KV_F32=1 restores the 1e-3 f32 comparison.
                 assert!(
-                    (e - b).abs() <= 1e-3,
+                    (e - b).abs() <= 5e-2,
                     "step {step} logit {index}: eager {e} vs batched {b}"
                 );
             }

@@ -664,10 +664,12 @@ void run_attention_q8(uint query_head_index) {
 // op 21: quantize-append. Reads `rows` fresh f32 K/V rows from b0, quantizes
 // per (row, kv_head) — symmetric int8, scale = max|value| / 127, zero rows
 // use scale 1.0 — and writes the codes to b2 and the scales to b3; the batch
-// path copies both into the layer's persistent buffers. One thread per
-// (row, kv_head); head_dim must be a multiple of 4 (each code run writes
-// whole words). p1 = rows, p2 = kv_heads, p3 = head_dim, p4 = direction
-// (0 = keys, 1 = values — selects the half of the interleaved scale layout).
+// path copies both into the layer's persistent buffers. The keys and values
+// dispatches share ONE scale transient and write DISJOINT words of it —
+// `scale[row * 2 * kv_heads + direction * kv_heads + head]` — so one transfer
+// lands the whole interleaved block. One thread per (row, kv_head); head_dim
+// must be a multiple of 4 (each code run writes whole words). p1 = rows,
+// p2 = kv_heads, p3 = head_dim, p4 = direction (0 = keys, 1 = values).
 void run_quantize_append(uint index) {
     uint rows = params.p1;
     uint kv_heads = params.p2;

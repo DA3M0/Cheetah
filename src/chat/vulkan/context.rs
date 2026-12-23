@@ -639,28 +639,24 @@ impl GpuKvCache {
             let (.., scales_ptr) = self
                 .device_q8_pointers()
                 .ok_or_else(|| "device KV pointers unavailable.".to_string())?;
-            let scales_offset = self.len_positions * self.kv_heads * 8;
-            batch.kv_quant_append(
-                keys_ptr,
-                code_offset,
-                scales_ptr,
-                scales_offset,
+            // The two op 21 dispatches quantize into transients — one code
+            // buffer per direction plus the SHARED interleaved scale block —
+            // then three transfer copies land them. The scales copy is one
+            // contiguous block because the dispatches wrote the per-position
+            // [keys | values] halves in place.
+            let (key_codes, value_codes, scales) = batch.kv_quant_transients(
                 keys,
-                rows,
-                self.kv_heads,
-                self.head_dim,
-                0,
-            )?;
-            batch.kv_quant_append(
-                values_ptr,
-                code_offset,
-                scales_ptr,
-                scales_offset,
                 values,
                 rows,
                 self.kv_heads,
                 self.head_dim,
-                1,
+            )?;
+            batch.kv_append(keys_ptr, code_offset, &key_codes)?;
+            batch.kv_append(values_ptr, code_offset, &value_codes)?;
+            batch.kv_append(
+                scales_ptr,
+                self.len_positions * self.kv_heads * 8,
+                &scales,
             )?;
         } else {
             batch.kv_append(keys_ptr, code_offset, keys)?;
@@ -1293,6 +1289,74 @@ mod kv_prefix_tests {
         crate::native::vulkan::pool_free(key_buffer);
         crate::native::vulkan::pool_free(value_buffer);
         crate::native::vulkan::pool_free(scale_buffer);
+        crate::native::vulkan::shutdown().unwrap();
+    }
+
+    /// The batched append's op 21 quantize-append must land the codes and
+    /// scales BIT-EXACT with the eager host-quantize path for the same rows
+    /// (the batched decode graph rides this parity; the regression this
+    /// locks: the direction's scale block copying the whole transient once
+    /// zeroed the keys' scales with the values' transfer).
+    #[test]
+    #[ignore = "requires a Vulkan compute device"]
+    fn batch_append_matches_host_quantize_bit_exact() {
+        crate::native::vulkan::initialize().unwrap();
+        crate::native::vulkan::prepare().unwrap();
+        let kv_heads = 2usize;
+        let head_dim = 4usize;
+        let kv_dim = kv_heads * head_dim;
+        let row = |seed: usize| -> (Vec<f32>, Vec<f32>) {
+            (
+                (0..kv_dim)
+                    .map(|i| ((seed * 7 + i) as f32 * 0.11 - 0.3).sin())
+                    .collect(),
+                (0..kv_dim)
+                    .map(|i| ((seed * 5 + i) as f32 * 0.23 + 0.7).cos())
+                    .collect(),
+            )
+        };
+        let mut eager = GpuKvCache::default();
+        assert!(eager.enable_device_storage(kv_heads, head_dim));
+        let mut batched = GpuKvCache::default();
+        assert!(batched.enable_device_storage(kv_heads, head_dim));
+
+        // An identical eager prefix, then the same new rows through each
+        // path: one decode row (rows = 1) and one chunked span (rows = 3,
+        // the prefill shape).
+        for seed in 0..3 {
+            let (k, v) = row(seed);
+            eager.append_rows(&k, &v);
+            batched.append_rows(&k, &v);
+        }
+        let decode_row = row(3);
+        eager.append_rows(&decode_row.0, &decode_row.1);
+        {
+            let mut batch = super::super::batch::Batch::begin(8).unwrap();
+            let keys_span = batch.source_from_host(&decode_row.0).unwrap();
+            let values_span = batch.source_from_host(&decode_row.1).unwrap();
+            batched
+                .batch_append(&mut batch, &keys_span, &values_span)
+                .unwrap();
+            batch.end().unwrap();
+        }
+        let chunked_keys: Vec<f32> = (4..7).flat_map(|seed| row(seed).0).collect();
+        let chunked_values: Vec<f32> = (4..7).flat_map(|seed| row(seed).1).collect();
+        eager.append_rows(&chunked_keys, &chunked_values);
+        {
+            let mut batch = super::super::batch::Batch::begin(8).unwrap();
+            let keys_span = batch.source_from_host(&chunked_keys).unwrap();
+            let values_span = batch.source_from_host(&chunked_values).unwrap();
+            batched
+                .batch_append(&mut batch, &keys_span, &values_span)
+                .unwrap();
+            batch.end().unwrap();
+        }
+
+        assert_eq!(eager.len(), batched.len());
+        let (eager_keys, eager_values) = eager.readback_rows();
+        let (batched_keys, batched_values) = batched.readback_rows();
+        assert_eq!(eager_keys, batched_keys, "K codes must be bit-exact");
+        assert_eq!(eager_values, batched_values, "V codes must be bit-exact");
         crate::native::vulkan::shutdown().unwrap();
     }
 }

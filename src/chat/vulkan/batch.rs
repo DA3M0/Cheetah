@@ -212,24 +212,21 @@ impl Batch {
     }
 
     /// Quantize-append for the Q8 device-resident KV cache (shared op 21):
-    /// the fresh f32 rows quantize into batch transients (symmetric int8
-    /// codes plus the interleaved per-(row, head) scales), then the existing
-    /// transfer copies land them in the layer's persistent buffers at the
-    /// given byte offsets. Nothing in the persistent cache ever moves.
-    /// `direction` selects the scale half (0 = keys, 1 = values).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn kv_quant_append(
+    /// both directions' fresh f32 rows quantize into batch transients — one
+    /// code transient per direction plus ONE shared interleaved scale
+    /// transient the two dispatches write disjoint words of (keys at
+    /// `row * 2 * kv_heads + head`, values `+ kv_heads`) — and the caller
+    /// lands all three with transfer copies at the persistent offsets. The
+    /// returned spans live until batch end. Nothing in the persistent cache
+    /// ever moves.
+    pub(crate) fn kv_quant_transients(
         &mut self,
-        codes_destination: *mut c_void,
-        codes_offset: usize,
-        scales_destination: *mut c_void,
-        scales_offset: usize,
-        rows: &Span,
+        keys: &Span,
+        values: &Span,
         row_count: usize,
         kv_heads: usize,
         head_dim: usize,
-        direction: u32,
-    ) -> Result<(), String> {
+    ) -> Result<(Span, Span, Span), String> {
         let kv_dim = kv_heads * head_dim;
         let code_bytes = row_count
             .checked_mul(kv_dim)
@@ -237,57 +234,48 @@ impl Batch {
         let scale_bytes = row_count
             .checked_mul(2 * kv_heads * 4)
             .ok_or_else(|| "Q8 KV append size overflows.".to_string())?;
-        if rows.bytes != code_bytes * 4 || code_bytes % 4 != 0 {
+        if keys.bytes != code_bytes * 4 || values.bytes != code_bytes * 4 || code_bytes % 4 != 0 {
             return Err(format!(
-                "Q8 KV append rows ({} bytes) do not match {} rows × kv_dim {}.",
-                rows.bytes, row_count, kv_dim
+                "Q8 KV append rows ({} + {} bytes) do not match {} rows × kv_dim {}.",
+                keys.bytes, values.bytes, row_count, kv_dim
             ));
         }
-        let transient_codes = self.alloc_f32(code_bytes / 4)?;
-        let transient_scales = self.alloc_f32(scale_bytes / 4)?;
-        let parameters = [
-            21u32,
-            row_count.try_into().unwrap_or(u32::MAX),
-            kv_heads.try_into().unwrap_or(u32::MAX),
-            head_dim.try_into().unwrap_or(u32::MAX),
-            direction,
-            0,
-            0,
-            0,
-        ];
-        self.dispatch(
-            PIPELINE_QWEN,
-            &parameters,
-            [
-                rows.clone(),
-                Span::empty(),
-                Span::empty(),
-                Span::empty(),
-                Span::empty(),
-            ],
-            [
-                Span::empty(),
-                Span::empty(),
-                transient_codes.clone(),
-                transient_scales.clone(),
-                Span::empty(),
-            ],
-            ceil_div(row_count * kv_heads, 64),
-            1,
-        )?;
-        vk::batch_kv_append(
-            codes_destination,
-            codes_offset,
-            transient_codes.device,
-            code_bytes,
-        )?;
-        vk::batch_kv_append(
-            scales_destination,
-            scales_offset,
-            transient_scales.device,
-            scale_bytes,
-        )?;
-        Ok(())
+        let key_codes = self.alloc_f32(code_bytes / 4)?;
+        let value_codes = self.alloc_f32(code_bytes / 4)?;
+        let scales = self.alloc_f32(scale_bytes / 4)?;
+        for (direction, rows, codes) in [(0u32, keys, &key_codes), (1u32, values, &value_codes)] {
+            let parameters = [
+                21u32,
+                row_count.try_into().unwrap_or(u32::MAX),
+                kv_heads.try_into().unwrap_or(u32::MAX),
+                head_dim.try_into().unwrap_or(u32::MAX),
+                direction,
+                0,
+                0,
+                0,
+            ];
+            self.dispatch(
+                PIPELINE_QWEN,
+                &parameters,
+                [
+                    rows.clone(),
+                    Span::empty(),
+                    Span::empty(),
+                    Span::empty(),
+                    Span::empty(),
+                ],
+                [
+                    Span::empty(),
+                    Span::empty(),
+                    codes.clone(),
+                    scales.clone(),
+                    Span::empty(),
+                ],
+                ceil_div(row_count * kv_heads, 64),
+                1,
+            )?;
+        }
+        Ok((key_codes, value_codes, scales))
     }
 
     /// Device-to-device copy inside the pool (the residual clone).
