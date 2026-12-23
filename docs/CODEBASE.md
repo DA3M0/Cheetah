@@ -20,6 +20,7 @@ cheetah/
 │   │                           the GPU backend: vulkan | the x86 tiers: avx2/avx512/avx512-vnni/avx-vnni |
 │   │                           the capabilities: image, hub | the 2.0 planned: arm/neon/dotprod (the
 │   │                           ARM tiers), mac (the platform), npu, audio, video
+├── install.sh                  the zero-prerequisite installer (the toolchain provisioning + the tiered build; CI-gated)
 ├── build.rs                    shader discovery + generated model/precision/ops registries
 ├── substrate/                  ★ the C substrate — one home for all of it:
 │   ├── cheetah_platform.h      the platform layer: every OS difference lives here (mmap/fsync/clock wrappers; Win32 + POSIX branches) — call sites carry no #ifdefs
@@ -75,6 +76,8 @@ cheetah/
 │   ├── inspect.rs              model inspection (load/inspect command)
 │   ├── color.rs, options.rs    CLI coloring, ChatOptions
 │   └── context.rs              (see above)
+├── parity/                     the transformers-reference fixture generators (the parity tests' data)
+├── CHANGELOG.md                the user-facing version history (the Unreleased assembly area)
 └── docs/                       developer guides (this directory)
 ```
 
