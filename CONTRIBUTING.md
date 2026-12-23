@@ -23,8 +23,9 @@ matches what you want to touch:
 
 - **accessible**: usage bug reports (with repro steps), hardware reports
   (your device + the env-gated test results — invaluable), docs;
-- **moderate**: a model-family registration (the declarative pattern is — the step-by-step guide: [docs/MODEL_REGISTRATION.md](docs/MODEL_REGISTRATION.md)
-  documented; the invariant tests and the four-combination CI guard it);
+- **moderate**: a model-family registration (the declarative pattern is
+  documented; the invariant tests and the four-combination CI guard it) —
+  the step-by-step guide: [docs/MODEL_REGISTRATION.md](docs/MODEL_REGISTRATION.md);
 - **the hard core**: SIMD kernels, the Vulkan C substrate, the Ant page
   tiering, the precision matrix — these carry bit-exact contracts and a
   zero-warning standard across four feature combinations; a PR here
