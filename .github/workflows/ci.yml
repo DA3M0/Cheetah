@@ -118,15 +118,18 @@ jobs:
           "$HOME/.local/bin/cheetah" --version
 
   macos-install:
-    name: macOS — install.sh (Intel + Apple Silicon; the CPU-native build; non-gating until the lane soaks)
+    name: macOS — install.sh (Intel + Apple Silicon; the CPU-native build; manual dispatch)
     runs-on: macos-14
     # The macOS build check: the installer's Darwin branch runs for real —
     # the CLT-anchored cc path, the sysctl tier probe, the apple-darwin
-    # toolchain, the CPU-native build. Non-gating while the C substrate's
-    # macOS compatibility soaks (the substrate's platform branch is 2.0):
-    # a red here is the mac to-do list, not a release blocker. macOS
-    # runner minutes cost 10x — one path only, no curl|sh duplicate.
+    # toolchain, the CPU-native build. DISPATCH-ONLY (Actions → Run
+    # workflow): the two auto-runs died waiting for a macos-14 runner
+    # (zero steps executed — a placement/quota question on the account
+    # side), so the lane waits for a manual trigger instead of cancelling
+    # on every push. continue-on-error while the C substrate's macOS
+    # compatibility soaks (the substrate's platform branch is 2.0).
     continue-on-error: true
+    if: github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v4
       - name: The in-checkout path — the provisioned apple-darwin toolchain + the sysctl probe + the release build
