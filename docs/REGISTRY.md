@@ -233,6 +233,11 @@ build time).
 
 ### 4.5 A new operator (the `xxx_ops` catalog)
 
+The operators' numerical validation against the PyTorch reference lives
+in [REDUCTIONS_VALIDATION.md](REDUCTIONS_VALIDATION.md) (the 1.3.1
+reduction operators' deviation report — the fixture pattern for
+validating new catalog entries).
+
 The generic operator catalog lives in `src/chat/ops/`; it carries non-matmul
 transformer operators (activations, elementwise, norms, position/embedding,
 stateful recurrent steps) on **f32 buffers**. Large linear projections stay in

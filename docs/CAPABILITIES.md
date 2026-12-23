@@ -1,6 +1,8 @@
 # Capability features — the extension architecture
 
-Status: design finalized 2026-12-16; the `image` capability lands in v1.5.
+Status: the `image` capability shipped in v1.5; the audio/video domains
+and image v2 are the 2.0 capability lanes (see the Part P2 FINAL ruling
+in the plan notes and issue #10).
 This document is the contract for how Cheetah gains capabilities (vision,
 audio, video, …) without ever reworking the main logic.
 
@@ -119,14 +121,19 @@ feature-gated and the
 default suites stay byte-identical without the hardware; unlike the
 capability domains it changes where math runs, not what the math is for.
 
-## 6. v1.5 roadmap (2027 opening release)
+## 6. The v1.5 roadmap — executed as planned (shipped 2026-12-19)
+
+The L0-L5 phases below all shipped in the v1.5 series (the benchmark
+baseline lives in [BENCHMARKS.md](BENCHMARKS.md), the image capability
+above, the Hub-direct init + the embedding family + the Q8-KV default
+in the CHANGELOG):
 
 | Phase | Content |
 |-------|---------|
 | L0 | llama.cpp benchmark baseline (docs/BENCHMARKS.md) — the gate |
 | L2 | `image` capability feature (above) |
 | L3 | model expansion: `cheetah init <hf-repo>` (Hub-direct) + the embedding family (decoder + mean pooling) |
-| L4 | memory/perf line, gated on L0's numbers (streaming quantization, chunked pool, Q8-KV, prefix-cache, fusion) |
+| L4 | memory/perf line (the Q8-KV default landed; the streaming quantization, the chunked pool, the prefix-cache and the fusion ride 1.6/2.0) |
 | L5 | verification + v1.5.0 |
 
 ## 7. Policy
