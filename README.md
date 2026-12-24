@@ -25,6 +25,7 @@
 
 **Newcomer paths**
 
+- 📖 *I want to read the documentation*: the [wiki](https://github.com/DA3M0/Cheetah/wiki) — the full docs, synced from the repository on every push, searchable and always current. The offline way: everything lives in [`docs/`](#developer-documentation--contributing) inside the clone.
 - 👤 *I just want to run a model*: follow the [beginner tutorial](#beginner-tutorial) — five steps, ~10 minutes.
 - 🧑‍💻 *I want to contribute*: [CONTRIBUTING.md](CONTRIBUTING.md) → [docs/CODEBASE.md](docs/CODEBASE.md) (repository map) → pick a task in §3.
 - 📜 *What changed per version*: [CHANGELOG.md](CHANGELOG.md).
@@ -477,6 +478,8 @@ The interactive preset wizard was removed in v1.3.3: `cheetah init` auto-configu
 The startup banner prints the backend capability list per architecture (`backends: native, vulkan`) and the resolved device (`device: native-cpu` / `device: Vulkan`). If the device does not match your expectation, check that `CHEETAH_DEVICE` is exported — an unexported variable silently falls back to the default. The OpenAI-compatible server resolves Ant from the model's preset file like chat; generation requests may additionally pass a `resident_units` override list.
 
 ### Developer documentation & contributing
+
+The documentation lives in two forms with one source: the [wiki](https://github.com/DA3M0/Cheetah/wiki) is the browsable view (synced from this repository on every push), and the files below are the **offline source of truth** — they version with the code and travel with every clone.
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) — start here: build/test commands, step-by-step contribution workflows, the debugging toolbox, and the error-message cheat sheet.
 - [docs/CODEBASE.md](docs/CODEBASE.md) — repository map: every file's role, request data flows, module index, environment surface, test matrix, and the invariants that must not break.
