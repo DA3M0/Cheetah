@@ -769,6 +769,19 @@ void run_quantize_append(uint index) {
         floatBitsToUint(scale);
 }
 
+// op 22: pool.last — the sequence last-position gather. b0 carries the
+// row-major [rows, width] buffer; p1 = rows, p2 = width. b2 receives the
+// FINAL row (width floats) — one thread per output element. The pooling
+// op behind the embedding/rerank tails.
+void run_pool_last(uint index) {
+    uint rows = params.p1;
+    uint width = params.p2;
+    if (index >= width || rows == 0u) {
+        return;
+    }
+    b2.data[index] = b0.data[(rows - 1u) * width + index];
+}
+
 void main() {
     uint index = gl_GlobalInvocationID.x;
     if (params.op == 0u) {
@@ -813,5 +826,7 @@ void main() {
         run_attention_q8(index);
     } else if (params.op == 21u) {
         run_quantize_append(index);
+    } else if (params.op == 22u) {
+        run_pool_last(index);
     }
 }

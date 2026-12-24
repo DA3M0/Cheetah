@@ -96,6 +96,13 @@ pub(crate) enum OpCall<'a> {
         head_k_dim: usize,
         head_v_dim: usize,
     },
+    /// The sequence last-position gather: `x` is the row-major
+    /// `[rows, width]` buffer, the output is its final row.
+    PoolLast {
+        x: &'a [f32],
+        rows: usize,
+        width: usize,
+    },
     /// Reduction over one axis of a row-major `[rows, width]` buffer; the
     /// `VulkanOp`'s sub-op picks the reduction.
     Reduce {
@@ -353,6 +360,16 @@ pub(crate) fn run_vulkan_op(op: &VulkanOp, call: OpCall<'_>) -> Result<OpOutput,
             destinations[3] = state.as_mut_ptr() as *mut c_void;
             sizes[2] = bytes(out_len);
             invocation_count = num_v_heads;
+        }
+        OpCall::PoolLast { x, rows, width } => {
+            params[1] = rows as u32;
+            params[2] = width as u32;
+            sources[0] = x.as_ptr() as *const c_void;
+            sizes[0] = bytes(x.len());
+            primary = vec![0.0; width];
+            destinations[2] = primary.as_mut_ptr() as *mut c_void;
+            sizes[2] = bytes(width);
+            invocation_count = width;
         }
         OpCall::Reduce {
             x,

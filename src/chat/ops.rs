@@ -69,6 +69,9 @@ pub(crate) const OP_GATED_DELTA_STEP: u32 = 17;
 pub(crate) const OP_REDUCE: u32 = 18;
 /// Non-causal dense attention over full q/k/v tensors (the vision-tower op).
 pub(crate) const OP_DENSE_ATTENTION: u32 = 19;
+/// The sequence last-position gather: a row-major `[rows, width]` buffer's
+/// final row (the pooling op behind the embedding/rerank tails).
+pub(crate) const OP_POOL_LAST: u32 = 22;
 
 /// Op codes >= this base route to a registration-supplied custom SPIR-V shader
 /// (see [`CustomShader`]) instead of the shared `shared_ops` pipeline. This is
@@ -128,6 +131,8 @@ pub(crate) enum OpKind {
     Reduce,
     /// Non-causal dense attention over full q/k/v (no mask, no rope, no KV).
     DenseAttention,
+    /// The sequence last-position gather (pool.last).
+    PoolLast,
 }
 
 /// One native CPU operator, tagged by its calling signature. The variants are
@@ -162,6 +167,9 @@ pub(crate) enum NativeOp {
     /// Reduction over one axis of a row-major `[rows, width]` buffer:
     /// `(x, rows, width, axis, out)`; the sub-op picks the reduction.
     Reduce(fn(&[f32], u32, u32, u32, &mut [f32])),
+    /// The sequence last-position gather: `(x, rows, width, out)` — out is
+    /// the final row of the row-major `[rows, width]` buffer.
+    PoolLast(fn(&[f32], u32, u32, &mut [f32])),
     /// Non-causal dense attention over full row-major
     /// `[tokens, heads, head_dim]` q/k/v: `(q, k, v, tokens, heads,
     /// head_dim, out)` — softmax(Q·Kᵀ/√dim)·V per head, no causal mask, no
@@ -461,6 +469,7 @@ mod invariants {
                 NativeOp::GatedDeltaStep(_) => OpKind::GatedDeltaStep,
                 NativeOp::Reduce(_) => OpKind::Reduce,
                 NativeOp::DenseAttention(_) => OpKind::DenseAttention,
+                NativeOp::PoolLast(_) => OpKind::PoolLast,
             };
             assert_eq!(v.kind, expected, "op {id} kind mismatch");
         }

@@ -2046,6 +2046,16 @@ pub fn causal_conv1d_step(
 /// When the value-head count exceeds the key-head count each key head serves
 /// `num_v_heads / num_k_heads` consecutive value heads, matching HF's
 /// `repeat_interleave` grouping.
+/// The sequence last-position gather: out = the final row of the row-major
+/// `[rows, width]` buffer (the pooling op behind the embedding/rerank
+/// tails).
+pub fn pool_last(x: &[f32], rows: usize, width: usize, out: &mut [f32]) {
+    if rows == 0 || width == 0 {
+        return;
+    }
+    out[..width].copy_from_slice(&x[(rows - 1) * width..rows * width]);
+}
+
 pub fn gated_delta_step(
     query: &[f32],
     key: &[f32],

@@ -8,7 +8,8 @@ use crate::chat::native::ops as native_ops;
 
 #[cfg(feature = "vulkan")]
 use super::{
-    OpKind, VulkanOp, OP_REDUCE, RED_ARGMAX, RED_MAX, RED_MEAN, RED_SUM,
+    OpKind, VulkanOp, OP_POOL_LAST, OP_REDUCE, RED_ARGMAX, RED_MAX, RED_MEAN,
+    RED_SUM,
 };
 
 fn reduce_sum(x: &[f32], rows: u32, width: u32, axis: u32, out: &mut [f32]) {
@@ -103,6 +104,41 @@ const fn argmax_backends() -> &'static [OpBackend] {
     }
 }
 
+/// The sequence last-position gather: out = the final row of the row-major
+/// `[rows, width]` buffer (the pooling op behind the embedding/rerank
+/// tails).
+pub fn pool_last(x: &[f32], rows: u32, width: u32, out: &mut [f32]) {
+    let rows = rows as usize;
+    let width = width as usize;
+    if rows == 0 {
+        return;
+    }
+    out[..width].copy_from_slice(&x[(rows - 1) * width..rows * width]);
+}
+
+fn pool_last_wrap(x: &[f32], rows: u32, width: u32, out: &mut [f32]) {
+    native_ops::pool_last(x, rows as usize, width as usize, out);
+}
+
+const fn pool_last_backends() -> &'static [OpBackend] {
+    #[cfg(feature = "vulkan")]
+    {
+        &[
+            OpBackend::Native(NativeOp::PoolLast(pool_last_wrap)),
+            OpBackend::Vulkan(VulkanOp {
+                op_code: OP_POOL_LAST,
+                kind: OpKind::PoolLast,
+                sub_op: 0,
+                custom_shader: None,
+            }),
+        ]
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        &[OpBackend::Native(NativeOp::PoolLast(pool_last_wrap))]
+    }
+}
+
 pub(crate) const REGISTRATION: OpRegistration = OpRegistration {
     source: "reductions",
     entries: &[
@@ -110,6 +146,7 @@ pub(crate) const REGISTRATION: OpRegistration = OpRegistration {
         OpEntry { id: "reduce.mean", backends: mean_backends() },
         OpEntry { id: "reduce.max", backends: max_backends() },
         OpEntry { id: "reduce.argmax", backends: argmax_backends() },
+        OpEntry { id: "pool.last", backends: pool_last_backends() },
     ],
 };
 
@@ -209,6 +246,77 @@ mod tests {
             assert_eq!(op.sub_op, sub_op);
             assert!(op.custom_shader.is_none());
         }
+    }
+
+    #[test]
+    fn pool_last_gathers_the_final_row() {
+        // [2, 5]: the last row is [4.0, -1.5, 2.5, -0.5, 1.5].
+        let mut out = vec![f32::NAN; 5];
+        match super::super::native_op_for("pool.last").unwrap() {
+            NativeOp::PoolLast(f) => f(&X, 2, 5, &mut out),
+            other => panic!("pool.last should be PoolLast, got {other:?}"),
+        }
+        assert_eq!(out, [-1.5, 2.5, -0.5, 1.5, 2.0]);
+        // A single-row buffer gathers itself; an empty buffer is a no-op.
+        let mut one = vec![f32::NAN; 5];
+        match super::super::native_op_for("pool.last").unwrap() {
+            NativeOp::PoolLast(f) => f(&X[..5], 1, 5, &mut one),
+            other => panic!("pool.last should be PoolLast, got {other:?}"),
+        }
+        assert_eq!(one, [1.0, -2.0, 3.0, 0.5, 4.0]);
+        let mut empty = vec![f32::NAN; 5];
+        match super::super::native_op_for("pool.last").unwrap() {
+            NativeOp::PoolLast(f) => f(&[], 0, 5, &mut empty),
+            other => panic!("pool.last should be PoolLast, got {other:?}"),
+        }
+        assert!(empty.iter().all(|v| v.is_nan()), "rows=0 is a no-op");
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn pool_last_resolves_the_expected_code_and_kind() {
+        let op = super::super::vulkan_op_for("pool.last").expect("pool.last");
+        assert_eq!(op.op_code, OP_POOL_LAST);
+        assert_eq!(op.kind, OpKind::PoolLast);
+        assert_eq!(op.sub_op, 0);
+        assert!(op.custom_shader.is_none());
+    }
+
+    /// The pool.last vulkan-vs-native parity (device-gated): the shader's
+    /// final-row gather must be bit-exact with the native gather (a pure
+    /// copy — no arithmetic to reorder).
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn pool_last_vulkan_matches_native_bit_exact() {
+        if !cfg!(feature = "vulkan") {
+            eprintln!("SKIP: the vulkan feature is off");
+            return;
+        }
+        if crate::native::vulkan::initialize()
+            .and_then(|_| crate::native::vulkan::prepare())
+            .is_err()
+        {
+            eprintln!("SKIP: no vulkan device");
+            return;
+        }
+        let op = super::super::vulkan_op_for("pool.last").expect("pool.last");
+        let v_out = crate::chat::vulkan::ops::run_vulkan_op(
+            &op,
+            crate::chat::vulkan::ops::OpCall::PoolLast {
+                x: &X,
+                rows: 2,
+                width: 5,
+            },
+        )
+        .expect("pool.last vulkan")
+        .primary;
+        let mut n_out = vec![f32::NAN; 5];
+        match super::super::native_op_for("pool.last").unwrap() {
+            NativeOp::PoolLast(f) => f(&X, 2, 5, &mut n_out),
+            other => panic!("pool.last should be PoolLast, got {other:?}"),
+        }
+        assert_eq!(v_out, n_out, "the vulkan gather must be bit-exact");
+        crate::native::vulkan::shutdown().unwrap();
     }
 
     /// Max/mean absolute deviation and max relative deviation of `got`

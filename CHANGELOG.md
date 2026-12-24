@@ -5,6 +5,20 @@ releases.
 
 ## Unreleased
 
+- The three 1.6.1 operators land (P3.3's frozen list), each with both
+  arms per the NATIVE_ONLY discipline: **pool.last** (the sequence
+  last-position gather — the pooling op behind the embedding/rerank
+  tails; op 22, the full stack: the native gather, the shader kernel,
+  the registry entry, and the vulkan-vs-native bit-exact parity) and
+  **attn.qk_norm** (the per-head QK norm — the Gemma-3/Qwen3 style;
+  registered as its own entry because the native arm loops the heads
+  while the whole-slice rmsnorm would mix them; the vulkan arm rides the
+  per-row rmsnorm shader; the last-ulp tolerance documents the GLSL
+  inversesqrt approximation). The gated-delta-rule step
+  (`attn.gated_delta_step`, op 17 — already full-stack) gains its
+  independent-formula parity test (the outer-product reference vs the
+  implementation's row-walk: the new state matches bit-exact). The HF
+  reference generator covers all six registration targets.
 - The HF-reference parity harness lands (P3.3's
   test-infrastructure-first rule) and its first run catches a real bug:
   transformers ≥ 5 nests the rope settings under
