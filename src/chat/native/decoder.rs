@@ -577,7 +577,20 @@ impl DecoderConfig {
             intermediate_size,
             vocab_size,
             rms_eps: field_f("rms_norm_eps").unwrap_or(family.rms_norm_eps) as f32,
-            rope_theta: field_f("rope_theta").unwrap_or(family.rope_theta) as f32,
+            rope_theta: field_f("rope_theta")
+            .or_else(|| {
+                // transformers ≥ 5 nests the rope settings under
+                // `rope_parameters` (the flat `rope_theta` disappears) — the
+                // absence falls back to the nested field before the family
+                // constant. The mistral family's 10k default coinciding with
+                // the transformers 4-era exports masked this for mistral;
+                // qwen2's 1M default exposed it (the HF-parity bisect,
+                // 2026-12-24).
+                raw.and_then(|value| value.get("rope_parameters"))
+                    .and_then(|rope| rope.get("rope_theta"))
+                    .and_then(Value::as_f64)
+            })
+            .unwrap_or(family.rope_theta) as f32,
             rope_scaling,
             tie_word_embeddings: field_b("tie_word_embeddings")
                 .unwrap_or(family.tie_word_embeddings),

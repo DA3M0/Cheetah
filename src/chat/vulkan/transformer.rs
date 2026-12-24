@@ -193,6 +193,13 @@ impl VulkanTransformerConfig {
             .unwrap_or(1e-5);
         let rope_theta = raw
             .get("rope_theta")
+            .or_else(|| {
+                // transformers ≥ 5 nests the rope settings under
+                // `rope_parameters` (the flat field disappears) — the same
+                // fallback the native config resolution carries.
+                raw.get("rope_parameters")
+                    .and_then(|rope| rope.get("rope_theta"))
+            })
             .and_then(Value::as_f64)
             .unwrap_or(10_000.0) as f32;
         let sliding_window = raw

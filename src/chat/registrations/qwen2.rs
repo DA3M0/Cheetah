@@ -662,6 +662,17 @@ impl Qwen2Native {
         &cfg.rope_scaling,
         );
 
+        if std::env::var("CHEETAH_BISECT").is_ok() {
+            eprintln!(
+                "BISECT q_roped L{layer} p{position} [0:8]: {:?}",
+                &self.scratch.q[..8]
+            );
+            eprintln!(
+                "BISECT k_roped L{layer} p{position} [0:8]: {:?}",
+                &self.scratch.k[..8]
+            );
+        }
+
         // Append K/V to the cache for this position, then GQA attention over
         // the visible cached keys (the resolved sliding window applies —
         // qwen2's `use_sliding_window: false` resolves it to full attention).
@@ -1738,11 +1749,7 @@ mod qwen2_hf_parity {
     /// sliding_window=8 CUTS the 12-token stream: the windowed path is
     /// under parity, not bypassed.
     #[test]
-    #[ignore = "the qwen2 HF-reference parity: row 0 is exact (1.8e-7) but
-             row 1+ (the first multi-key positions, where the rope rotates
-             for real) deviates ~2.5e-4 — the rope-parameter bisect is the
-             next probe (the mistral family is exact at 1e-7 on the SAME
-             rope code, so it is qwen2-path-specific)"]
+
     fn hf_reference_logits_match_within_tolerance() -> Result<(), Box<dyn std::error::Error>> {
         let manifest = env!("CARGO_MANIFEST_DIR");
         let source = std::path::Path::new(manifest).join("parity/fixtures/mistral");
@@ -1774,6 +1781,15 @@ mod qwen2_hf_parity {
             .map_err(|e| format!("open: {e}"))?;
         let mut model = Qwen2Native::new(ctx, family.unit_prefix);
         model.ctx.force_kv_f32();
+        eprintln!(
+            "BISECT qwen2 cfg: rotary_dim={} head_dim={} q_heads={} kv_heads={} hidden={} theta={}",
+            model.cfg.rotary_dim,
+            model.cfg.head_dim,
+            model.cfg.q_heads,
+            model.cfg.kv_heads,
+            model.cfg.hidden_size,
+            model.cfg.rope_theta
+        );
 
         let tokens: Vec<u32> = (1..=12).collect();
         let reference = std::fs::read(dir.join("reference.logits"))?;
@@ -1824,21 +1840,31 @@ mod qwen2_hf_parity {
         let ctx2 = OpsToolbox::open(&dir, &raw, &BTreeMap::new(), family)
             .map_err(|e| format!("open: {e}"))?;
         let mut per = Qwen2Native::new(ctx2, family.unit_prefix);
-        let per_logits = per.forward(&[1], 0).unwrap();
-        let ref_row0: Vec<f32> = reference[..128 * 4]
+        per.ctx.force_kv_f32();
+        per.forward(&[1], 0).unwrap();
+        // The second step runs forward_attention at position 1 — the first
+        // real rope rotation (the bisect hooks fire here).
+        let per_logits = per.forward(&[2], 1).unwrap();
+        // Token 2 at position 1: the distribution is the reference's ROW 1
+        // (the per-position step consumes the prefix [1, 2]).
+        let ref_row1: Vec<f32> = reference[128 * 4..256 * 4]
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
             .collect();
         let mut worst_per = (0usize, 0.0f32);
-        for (dim, chunk) in ref_row0.chunks_exact(1).enumerate() {
-            let delta = (per_logits[dim] - chunk[0]).abs();
+        for (dim, value) in ref_row1.iter().enumerate() {
+            let delta = (per_logits[dim] - value).abs();
             if delta > worst_per.1 {
                 worst_per = (dim, delta);
             }
         }
         eprintln!(
-            "per-position row0: max |d| = {:.3e} at vocab {}",
+            "per-position row1: max |d| = {:.3e} at vocab {}",
             worst_per.1, worst_per.0
+        );
+        assert!(
+            worst_per.1 < 1e-4,
+            "the per-position row 1 deviates from the HF reference: {worst_per:?}"
         );
 
         // The reference: all-position [12, vocab] rows; the LAST row is
