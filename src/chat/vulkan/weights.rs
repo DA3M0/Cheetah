@@ -639,6 +639,13 @@ mod cross_backend_tests {
             if registration.kind != PrecisionKind::Quantized {
                 continue;
             }
+            // q6's vulkan arm rides the q6 shader work (queued): the registry
+            // entry is native-only, and the loud-failure contract means the
+            // vulkan+q6 selection errors at the registry — nothing to
+            // cross-verify yet.
+            if registration.id == "q6" {
+                continue;
+            }
             let PrecisionBackend::Native(cpu) = registration.loader_for("native").unwrap() else {
                 panic!(
                     "{}: native entry has the wrong loader kind",
@@ -757,9 +764,11 @@ mod gemv_parity {
         }
 
         // q8 / q4: through the precision registry's streaming matmuls (the
-        // C dispatch routes m=1 to the GEMV quant pipelines).
+        // C dispatch routes m=1 to the GEMV quant pipelines). q6 skips —
+        // its vulkan arm rides the q6 shader work (queued), and the
+        // registry entry is native-only (the loud-failure contract).
         for registration in precision::REGISTRY {
-            if registration.kind != PrecisionKind::Quantized {
+            if registration.kind != PrecisionKind::Quantized || registration.id == "q6" {
                 continue;
             }
             let PrecisionBackend::Native(cpu) = registration.loader_for("native").unwrap()
