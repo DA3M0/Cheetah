@@ -74,6 +74,13 @@ def configs() -> dict:
     qwen = base_config()
     phi = base_config()
     phi.update({"model_type": "phi3", "partial_rotary_factor": 0.25})
+    # phi-4 shape: the same phi3 architecture with the quarter rotary and
+    # the explicit sliding window (phi-4-mini carries one).
+    phi4 = dict(phi, sliding_window=8)
+    # mistral-nemo shape: the explicit head_dim + the wide window + theta 1M
+    # (the nested rope_parameters path the parsers must handle).
+    nemo = dict(base_config(), model_type="mistral", head_dim=16)
+    nemo.update({"sliding_window": 12, "rope_theta": 1000000.0})
     mixtral = base_config()
     mixtral.update({
         "num_local_experts": 4,
@@ -102,6 +109,8 @@ def configs() -> dict:
         "mistral1": mistral1,
         "mixtral": mixtral,
         "phi": phi,
+        "phi4": phi4,
+        "mistral_nemo": nemo,
         "qwen3moe": qwen3_moe,
     }
 
