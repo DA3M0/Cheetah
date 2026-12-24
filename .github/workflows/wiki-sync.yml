@@ -1,0 +1,38 @@
+name: Wiki sync
+
+# One-way mechanical mirror: README + docs/ → the repository wiki. The
+# wiki is a VIEW (browsable, searchable, always current) — the source of
+# truth stays in the repository, so the rot argument never applies: no
+# one authors the wiki, it is re-rendered. The private planning ledger
+# never reaches the sync (gitignored, never committed).
+
+on:
+  push:
+    branches: [main]
+    paths: ["docs/**", "README.md", ".github/workflows/wiki-sync.yml", ".github/wiki-sync.sh"]
+  workflow_dispatch:
+
+jobs:
+  sync:
+    name: Mirror docs → wiki
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clone the wiki
+        run: |
+          git clone "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/DA3M0/Cheetah.wiki.git" wiki \
+            || echo "::error::the wiki clone failed — enable Wikis in Settings → Features and save one page to initialize it"
+      - name: Sync the pages
+        run: sh .github/wiki-sync.sh
+      - name: Push the mirror
+        run: |
+          cd wiki
+          git add -A
+          if git diff --cached --quiet; then
+            echo "the wiki is up to date"
+          else
+            git -c user.name=github-actions[bot] \
+                -c user.email=github-actions[bot]@users.noreply.github.com \
+                commit -m "wiki: sync from the repository (${GITHUB_SHA:0:7})"
+            git push
+          fi
