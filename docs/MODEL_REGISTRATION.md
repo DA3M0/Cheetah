@@ -189,3 +189,15 @@ gaps — see PLAN_REDUCTIONS.md P3.4).
 - [ ] `cheetah init` clean; the generation smoke coherent
 - [ ] The logits parity within the tolerance
 - [ ] docs/REGISTRY.md + the CHANGELOG + the issue closed
+
+---
+
+## The parity gate (the HF-reference harness)
+
+Every registration's validation now includes the HF-reference parity:
+add the architecture to `parity/hf_reference_fixture.py`'s config map,
+generate the tiny fixture, wire the parity test (the mistral/qwen2
+modules are the templates), and assert 1e-4 against the committed
+PyTorch reference. The full contract — the precision policy, the
+envelopes, and what the harness has caught — lives in
+[PARITY.md](PARITY.md).

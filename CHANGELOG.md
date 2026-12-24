@@ -5,6 +5,19 @@ releases.
 
 ## Unreleased
 
+- The HF-reference parity harness lands (P3.3's
+  test-infrastructure-first rule) and its first run catches a real bug:
+  transformers ≥ 5 nests the rope settings under
+  `rope_parameters.rope_theta` (the flat field disappears) — cheetah's
+  config parsers missed the nested field and fell back to the family
+  constants (the mistral family's 10k default masked it; the qwen2
+  family's 1M default exposed it as a rope deviation from row 1, where
+  the rope first rotates). Fixed in both config parsers. The parity
+  outcome: the mistral and qwen2 forwards are verified against the
+  PyTorch reference at **~2.4e-7** (≈ 2 ulps of fp32 — the theoretical
+  floor for two independent implementations) as permanent gates; the
+  KV-Q8 quantization error is documented as the by-design envelope
+  (5e-3 sample). See docs/PARITY.md.
 - The installer grows the platform/instruction-set detection ahead of the
   heterogeneous arrivals: the aarch64 path is structured end to end (the
   Rust dist triple, the portable scalar build, and a forward probe that

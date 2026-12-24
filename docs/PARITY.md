@@ -1,0 +1,70 @@
+# The HF-reference parity harness
+
+The cross-implementation fidelity contract: cheetah's forwards are
+verified against **PyTorch reference logits** on tiny random-weight
+checkpoints, per architecture, at the highest available precision. This
+is the P3.3 "test-infrastructure precedes the tested" rule in its
+landed form — the harness exists before every registration that relies
+on it.
+
+## The components
+
+| Piece | Role |
+|-------|------|
+| `parity/hf_reference_fixture.py` | The generator: builds a TINY random-weight checkpoint per architecture (fixed seed 42, torch fp32, eager attention), saves it in the cheetah-preparable layout, and dumps the **all-position** reference logits (raw f32 LE, `[rows, vocab]`). |
+| `parity/fixtures/<arch>/` | The committed fixtures: `config.json` + `model.safetensors` + `reference.logits` + `reference.meta.json` — kilobytes, versioned with the code. |
+| The Rust parity tests (`*_hf_parity` modules) | Load the committed fixture through the **real native loader** (init → prepare → OpsToolbox), forward the same token stream, and chase the reference within the asserted tolerance — **no python needed** in any test lane. |
+
+## Usage
+
+```sh
+# Regenerate one architecture's fixture (torch + transformers required;
+# transformers ≥ 5 with the Qwen3-MoE classes for the moe target)
+python parity/hf_reference_fixture.py mistral
+# → parity/fixtures/mistral/{config,model.safetensors,reference.logits,...}
+```
+
+The generator is deterministic (seed 42): re-running reproduces the
+weights and the reference bit-for-bit, so a committed fixture is stable
+across machines.
+
+## The precision contract
+
+- The parity tests call `OpsToolbox::force_kv_f32()` (test-gated): the
+  HF reference runs the fp32 KV cache, so the contract is
+  cross-implementation fidelity at the **highest** precision. The KV Q8
+  quantization (the default) carries its own ~0.4%-of-row-max error —
+  by design, with its own envelope sample (`mistral1_hf_parity`, the
+  5e-3 assert).
+- The asserted tolerance is **1e-4**; the measured reality is
+  **~2.4e-7** (≈ 2 ulps of fp32 — the theoretical floor for two
+  independent implementations).
+- The known by-design deviations and their envelopes live here, not in
+  silent tolerance creep: a tolerance change without a written reason
+  is a bug.
+
+## What the harness has caught
+
+1. **The KV Q8 quantization error** (by design): the first parity run's
+   1.8e-3 deviation bisected to the KV cache's default Q8 mode — the
+   half-step error ≈ 0.4% of the row max, confirmed by the 1-layer
+   fixture on the default mode vs the f32-KV collapse to 1e-7.
+2. **The transformers ≥ 5 `rope_theta` nesting** (a real bug, fixed):
+   transformers ≥ 5 nests the rope settings under
+   `rope_parameters.rope_theta` (the flat field disappears). Cheetah's
+   config parsers missed the nested field and fell back to the family
+   constants — the mistral family's 10k default coinciding with the
+   transformers-4-era exports masked the bug for mistral entirely, while
+   the qwen2 family's 1M default exposed it (row 0 exact — rope at
+   position 0 is identity — row 1+ deviating, the rope fingerprint).
+   Fixed in both config parsers (the native resolution + the vulkan
+   transformer config); every model exported by transformers ≥ 5 would
+   have silently run the wrong rope.
+
+## Extending the harness
+
+Every new registration (and every new architecture) ships its parity
+fixture the same way: add the arch to the generator's config map,
+generate, wire the test (the mistral/qwen2 modules are the templates),
+assert 1e-4. The fixture generator runs on the dev machine; the
+committed artifacts keep every CI lane python-free.

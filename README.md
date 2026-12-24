@@ -487,6 +487,7 @@ The documentation lives in two forms with one source: the [wiki](https://github.
 - [docs/REGISTRY.md](docs/REGISTRY.md) — the model resolution layer: architecture → chat template / backend capability / family constants, backend selection, and how to add an architecture, family, or backend.
 - [docs/MCP.md](docs/MCP.md) — MCP, both directions: the built-in `POST /mcp` server endpoint, client configuration, the agentic loop, streaming hold-back, and testing.
 - [docs/REDUCTIONS_VALIDATION.md](docs/REDUCTIONS_VALIDATION.md) — reduction operators vs the PyTorch reference: fixture method, deviation tables (max/argmax bit-exact; sum/mean at f32 rounding noise), and reproduction steps.
+- [docs/PARITY.md](docs/PARITY.md) — the HF-reference parity harness: the tiny-fixture generator, the committed references, the precision contract (2.4e-7 measured vs PyTorch), and the envelopes.
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — cheetah vs llama.cpp: the benchmark protocol, the ratio tables (the CPU/Vulkan/memory-limits), and the findings ledger.
 - [docs/CAPABILITIES.md](docs/CAPABILITIES.md) — the capability-feature system: the per-domain architecture (image today; audio/video as the 2.0 lanes) and the policy.
 - [docs/MODEL_REGISTRATION.md](docs/MODEL_REGISTRATION.md) — registering a model family, step by step: the shape classification, the three registration tiers, the fused-checkpoint handling, and the validation workflow.
