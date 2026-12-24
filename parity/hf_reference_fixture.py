@@ -88,6 +88,10 @@ def configs() -> dict:
         "moe_intermediate_size": MOE_INTERMEDIATE,
     })
     qwen3_moe = base_config()
+    # The real Qwen3-MoE config carries NO flat `intermediate_size` — only
+    # `moe_intermediate_size` (the dense field's absence lets the config
+    # resolution fall through to the expert gate rows).
+    qwen3_moe.pop("intermediate_size", None)
     qwen3_moe.update({
         "num_local_experts": 8,
         "num_experts_per_tok": 2,

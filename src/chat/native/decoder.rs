@@ -132,6 +132,18 @@ impl MoEExpertLayout {
         down: "w2",
     };
 
+    /// Qwen3-MoE's expert naming: `mlp.gate` (the router) plus
+    /// `mlp.experts.<i>.{gate_proj,up_proj,down_proj}` — the HF Llama-style
+    /// naming that Qwen3-MoE checkpoints carry (unlike Mixtral's
+    /// block_sparse_moe/{w1,w3,w2}).
+    pub const QWEN3_MOE: Self = Self {
+        router: "mlp.gate",
+        experts_prefix: "mlp.experts",
+        gate: "gate_proj",
+        up: "up_proj",
+        down: "down_proj",
+    };
+
     /// Router weight unit id for one layer. The units manifest stores full
     /// tensor names, so the `.weight` suffix belongs to the unit id — the same
     /// suffix the Vulkan loader appends to its layout strings.
@@ -384,15 +396,39 @@ impl DecoderConfig {
                 .ok_or_else(|| "Native backend: units manifest has no k_proj tensor.".to_string())?
                 [0]
         };
-        let moe_layout = family.moe_layout;
+        let mut moe_layout = family.moe_layout;
         // Probe unit id for expert 0's gate on layer 0; only consulted when the
         // dense MLP units are absent, i.e. for a sparse manifest.
         let layer_probe_prefix = format!("{}.layers.0.", family.unit_prefix);
-        let expert_gate_unit = moe_layout.expert_unit(&layer_probe_prefix, 0, moe_layout.gate);
+        let mut expert_gate_unit = moe_layout.expert_unit(&layer_probe_prefix, 0, moe_layout.gate);
+        // Families serving BOTH dense and MoE variants (qwen3: dense + the
+        // Qwen3-MoE hybrid) carry the family's default layout — which may not
+        // match the checkpoint's expert naming. When the config declares
+        // routed experts and the family layout's router unit is absent, probe
+        // the known layouts until one's router exists in the store.
+        if store.unit_shape(&moe_layout.router_unit(&layer_probe_prefix)).is_none()
+            && field_u("num_local_experts").unwrap_or(0) > 0
+        {
+            const KNOWN: &[MoEExpertLayout] =
+                &[MoEExpertLayout::MIXTRAL, MoEExpertLayout::QWEN3_MOE];
+            for layout in KNOWN {
+                if store.unit_shape(&layout.router_unit(&layer_probe_prefix)).is_some() {
+                    moe_layout = *layout;
+                    expert_gate_unit =
+                        moe_layout.expert_unit(&layer_probe_prefix, 0, moe_layout.gate);
+                    break;
+                }
+            }
+        }
         // Intermediate width fallback chain: config, dense gate rows, phi fc1
         // rows, then a sparse expert's gate rows. Zero means nothing matched
         // and resolution aborts below.
-        let intermediate_size = field_u("intermediate_size").unwrap_or_else(|| {
+        // MoE models (Qwen3-MoE, Qwen2-MoE) carry `moe_intermediate_size`
+        // alongside the dense `intermediate_size` — the MoE experts use the
+        // MoE value, which takes precedence when present.
+        let intermediate_size = field_u("moe_intermediate_size")
+            .or_else(|| field_u("intermediate_size"))
+            .unwrap_or_else(|| {
             store
                 .unit_shape(&format!("{layer0_prefix}mlp.gate_proj.weight"))
                 .map(|shape| shape[0])

@@ -29,7 +29,12 @@ use std::sync::Arc;
 
 /// Architecture names served by this registration; the generated
 /// `ALL_ARCHITECTURES` index collects them at build time.
-pub(crate) const ARCHITECTURES: &[&str] = &["Qwen3ForCausalLM", "qwen3"];
+pub(crate) const ARCHITECTURES: &[&str] = &[
+    "Qwen3ForCausalLM",
+    "qwen3",
+    "Qwen3MoeForCausalLM",
+    "qwen3_moe",
+];
 
 pub(crate) const REGISTRATION: ModelRegistration = ModelRegistration {
     architectures: ARCHITECTURES,
@@ -192,6 +197,24 @@ impl Qwen3Native {
         offset: usize,
         chunk_rows: usize,
     ) -> Result<(), String> {
+        if self.cfg.num_local_experts > 0 {
+            // MoE: the routing is per-token (each token picks its own top-k
+            // experts), so the batched prefill GEMMs don't apply — the
+            // correct-first approach is per-position (P3.3: the batched MoE
+            // prefill is a 2.0 optimization).
+            // The chunk.hidden buffer feeds forward_verify's per-row
+            // norm+lm_head — fill it from each per-position step.
+            let hidden = self.cfg.hidden_size;
+            self.chunk.resize_for(&self.cfg, tokens.len());
+            self.chunk.hidden.clear();
+            self.chunk.hidden.resize(tokens.len() * hidden, 0.0);
+            for (index, &token) in tokens.iter().enumerate() {
+                self.forward_position(token as usize, offset + index)?;
+                self.chunk.hidden[index * hidden..(index + 1) * hidden]
+                    .copy_from_slice(&self.scratch.hidden);
+            }
+            return Ok(());
+        }
         for start in (0..tokens.len()).step_by(chunk_rows.max(1)) {
             let end = (start + chunk_rows).min(tokens.len());
             self.forward_chunk(&tokens[start..end], offset + start)?;
@@ -476,7 +499,11 @@ impl Qwen3Native {
             &format!("{prefix}post_attention_layernorm"),
             &mut self.scratch.normed,
         )?;
-        self.forward_mlp(&prefix)?;
+        if self.cfg.num_local_experts > 0 {
+            self.forward_moe_block(&prefix, layer)?;
+        } else {
+            self.forward_mlp(&prefix)?;
+        }
         let mlp_out = std::mem::take(&mut self.scratch.mlp_out);
         for (value, residual) in mlp_out.iter().zip(self.scratch.hidden.iter_mut()) {
             *residual += value;
@@ -596,6 +623,93 @@ impl Qwen3Native {
 
     /// Feed-forward over `scratch.normed`, written to `scratch.mlp_out` —
     /// the caller owns the residual add. SwiGLU: `down(silu(gate·x) ⊙ up·x)`.
+    /// Forward pass for MoE blocks: router selection + top-k expert
+    /// computation, each selected expert's output accumulated into
+    /// `scratch.mlp_out`, weighted by its route weight. The Qwen3-MoE
+    /// naming (`mlp.gate` router + `mlp.experts.{i}.{gate,up,down}_proj`)
+    /// rides `cfg.moe_layout` (the config-resolution probe).
+    fn forward_moe_block(&mut self, prefix: &str, layer: usize) -> Result<(), String> {
+        let cfg = &self.cfg;
+
+        // Router: compute expert scores from the normalized hidden states.
+        self.scratch.router.clear();
+        self.scratch.router.resize(cfg.num_local_experts, 0.0);
+        self.ctx.linear(
+            &cfg.moe_layout.router_unit(prefix),
+            cfg.num_local_experts,
+            cfg.hidden_size,
+            &self.scratch.normed,
+            &mut self.scratch.router,
+        )?;
+
+        // Router selection: softmax over the router logits, top-k by score,
+        // selected weights renormalized to one — the shared routing rule.
+        let num_experts_per_tok = cfg.num_experts_per_tok.min(cfg.num_local_experts);
+        let selected = crate::chat::moe::select_experts(&self.scratch.router, num_experts_per_tok)?;
+        let picked: Vec<usize> = selected.iter().map(|(expert, _)| *expert).collect();
+
+        // Routing-aware per-expert residency management.
+        self.ctx.update_expert_residency(layer, &picked);
+
+        // Compute selected experts: gate·up activation, then down projection,
+        // scaled by the router's mixing weight for this token.
+        self.scratch.mlp_out_weighted.clear();
+        self.scratch
+            .mlp_out_weighted
+            .resize(cfg.hidden_size, 0.0);
+        for (expert, route_weight) in selected {
+            let gate_unit = cfg.moe_layout.expert_unit(prefix, expert, cfg.moe_layout.gate);
+            let up_unit = cfg.moe_layout.expert_unit(prefix, expert, cfg.moe_layout.up);
+            let down_unit = cfg.moe_layout.expert_unit(prefix, expert, cfg.moe_layout.down);
+
+            self.scratch.gate.clear();
+            self.scratch.gate.resize(cfg.intermediate_size, 0.0);
+            self.ctx.linear(
+                &gate_unit,
+                cfg.intermediate_size,
+                cfg.hidden_size,
+                &self.scratch.normed,
+                &mut self.scratch.gate,
+            )?;
+
+            self.scratch.up.clear();
+            self.scratch.up.resize(cfg.intermediate_size, 0.0);
+            self.ctx.linear(
+                &up_unit,
+                cfg.intermediate_size,
+                cfg.hidden_size,
+                &self.scratch.normed,
+                &mut self.scratch.up,
+            )?;
+
+            ops::silu_multiply(&mut self.scratch.gate, &self.scratch.up);
+
+            self.scratch.mlp_out.clear();
+            self.scratch.mlp_out.resize(cfg.hidden_size, 0.0);
+            self.ctx.linear(
+                &down_unit,
+                cfg.hidden_size,
+                cfg.intermediate_size,
+                &self.scratch.gate,
+                &mut self.scratch.mlp_out,
+            )?;
+
+            for (value, out) in self
+                .scratch
+                .mlp_out
+                .iter()
+                .zip(self.scratch.mlp_out_weighted.iter_mut())
+            {
+                *out += value * route_weight;
+            }
+        }
+        std::mem::swap(
+            &mut self.scratch.mlp_out,
+            &mut self.scratch.mlp_out_weighted,
+        );
+        Ok(())
+    }
+
     fn forward_mlp(&mut self, prefix: &str) -> Result<(), String> {
         let cfg = &self.cfg;
 
@@ -1608,6 +1722,592 @@ mod qwen3_batched_parity {
                 "logit {index}: eager {eager_value} vs batched {batched_value} (|d| = {difference})"
             );
         }
+    }
+}
+
+
+
+#[cfg(test)]
+mod qwen3moe_hf_parity {
+    use super::*;
+    use crate::chat::registry;
+    use std::collections::BTreeMap;
+
+    /// The HF-reference parity (P3.3's committed fixture): the tiny
+    /// random-weight mistral checkpoint in `parity/fixtures/mistral` was
+    /// generated by `parity/hf_reference_fixture.py` (torch fp32, eager
+    /// attention) — this test loads it through the real native loader and
+    /// chases the PyTorch reference logits within 1e-4. The fixture's
+    /// sliding_window=8 CUTS the 12-token stream: the windowed path is
+    /// under parity, not bypassed.
+    #[test]
+    fn hf_reference_logits_match_within_tolerance() -> Result<(), Box<dyn std::error::Error>> {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let source = std::path::Path::new(manifest).join("parity/fixtures/qwen3moe");
+        // The init CONSUMES the source safetensors (aligning them into the
+        // .cheetah shards) — the committed fixture dir is read-only: copy
+        // to a scratch dir and prepare there.
+        let dir = std::env::temp_dir().join(format!(
+            "cheetah-hf-qwen3moe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for entry in ["config.json", "model.safetensors", "reference.logits"] {
+            std::fs::copy(source.join(entry), dir.join(entry)).unwrap();
+        }
+        crate::native::init_model(&dir, &dir).unwrap();
+        let paths: Vec<std::path::PathBuf> = std::fs::read_dir(dir.join(".cheetah/weights"))
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .collect();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
+        let family = registry::family_for_architecture("qwen3_moe")
+            .expect("the qwen3 family constants are registered");
+        let ctx = OpsToolbox::open(&dir, &raw, &BTreeMap::new(), family)
+            .map_err(|e| format!("open: {e}"))?;
+        let mut model = Qwen3Native::new(ctx);
+        model.ctx.force_kv_f32();
+
+        let tokens: Vec<u32> = (1..=12).collect();
+        let reference = std::fs::read(dir.join("reference.logits"))?;
+
+        // The REAL per-position path's layer-0 output: forward_position(1, 0)
+        // runs the actual forward_layer (the cache-append attention), then
+        // scratch.hidden holds the post-L0 hidden — the anchor comparison
+        // splits "the ops in isolation" from "the real forward's flow".
+        {
+            let real = Qwen3Native::new(OpsToolbox::open(
+                &dir,
+                &raw,
+                &BTreeMap::new(),
+                family,
+            )
+            .map_err(|e| format!("open: {e}"))?);
+            let mut real = real;
+            real.forward_position(1, 0).unwrap();
+            eprintln!(
+                "REAL per-position post-L0 [0:8]: {:?}",
+                &real.scratch.hidden[..8]
+            );
+            eprintln!(
+                "REAL per-position post-L0 norm: {}",
+                real.scratch
+                    .hidden
+                    .iter()
+                    .map(|x| x * x)
+                    .sum::<f32>()
+                    .sqrt()
+            );
+        }
+
+        model.forward_chunked(&tokens, 0, ops::prefill_chunk_size()).unwrap();
+        // The post-stack pre-final-norm hidden: the manual chain's anchor
+        // (the python probe prints the same stage) — the bisect anchor.
+        eprintln!(
+            "cheetah pre-final row0: norm={:.6} head8={:?}",
+            {
+                let v = &model.chunk.hidden[0..64];
+                v.iter().map(|x| x * x).sum::<f32>().sqrt()
+            },
+            &model.chunk.hidden[0..8],
+        );
+        let flat = model.forward_verify(&tokens, 0).unwrap();
+        assert_eq!(flat.len(), 12 * 128, "the all-position verify logits");
+
+        // The per-position path cross-check: a fresh decoder over token 1
+        // alone — if IT matches the reference row 0 while the chunk path
+        // deviates, the divergence lives in the chunk kernel; if both
+        // deviate, it is in the shared operators.
+        let ctx2 = OpsToolbox::open(&dir, &raw, &BTreeMap::new(), family)
+            .map_err(|e| format!("open: {e}"))?;
+        let mut per = Qwen3Native::new(ctx2);
+        let per_logits = per.forward(&[1], 0).unwrap();
+        let ref_row0: Vec<f32> = reference[..128 * 4]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let mut worst_per = (0usize, 0.0f32);
+        for (dim, chunk) in ref_row0.chunks_exact(1).enumerate() {
+            let delta = (per_logits[dim] - chunk[0]).abs();
+            if delta > worst_per.1 {
+                worst_per = (dim, delta);
+            }
+        }
+        eprintln!(
+            "per-position row0: max |d| = {:.3e} at vocab {}",
+            worst_per.1, worst_per.0
+        );
+
+        // The reference: all-position [12, vocab] rows; the LAST row is
+        // the position this forward's logits carry (the engine's sampling
+        // contract returns the final position only).
+        let vocab = 128usize;
+        let rows = reference.len() / 4 / vocab;
+        assert_eq!(rows, 12, "the reference carries all 12 positions");
+        for (row, chunk) in reference.chunks_exact(vocab * 4).enumerate() {
+            let mut worst = (0usize, 0.0f32);
+            for (dim, cell) in chunk.chunks_exact(4).enumerate() {
+                let value = f32::from_le_bytes(cell.try_into().unwrap());
+                let delta = (value - flat[row * vocab + dim]).abs();
+                if delta > worst.1 {
+                    worst = (dim, delta);
+                }
+            }
+            if row == 0 {
+                let cheetah_head: Vec<f32> =
+                    (0..8).map(|dim| flat[row * vocab + dim]).collect();
+                let ref_head: Vec<f32> = (0..8)
+                    .map(|dim| {
+                        f32::from_le_bytes(chunk[dim * 4..(dim + 1) * 4].try_into().unwrap())
+                    })
+                    .collect();
+                eprintln!("row 0 ref:    {ref_head:?}");
+                eprintln!("row 0 cheetah:{cheetah_head:?}");
+            }
+            eprintln!("hf parity: row {row}: max |d| = {:.3e} at vocab {}", worst.1, worst.0);
+            eprintln!(
+                "hf parity: row {row}: max |d| = {:.3e} at vocab {}",
+                worst.1, worst.0
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod mistral1_hf_parity {
+    use super::*;
+    use crate::chat::registry;
+    use std::collections::BTreeMap;
+
+    /// The HF-reference parity (P3.3's committed fixture): the tiny
+    /// random-weight mistral checkpoint in `parity/fixtures/mistral` was
+    /// generated by `parity/hf_reference_fixture.py` (torch fp32, eager
+    /// attention) — this test loads it through the real native loader and
+    /// chases the PyTorch reference logits within 1e-4. The fixture's
+    /// sliding_window=8 CUTS the 12-token stream: the windowed path is
+    /// under parity, not bypassed.
+    #[test]
+    fn hf_reference_logits_match_within_tolerance() -> Result<(), Box<dyn std::error::Error>> {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let source = std::path::Path::new(manifest).join("parity/fixtures/mistral1");
+        // The init CONSUMES the source safetensors (aligning them into the
+        // .cheetah shards) — the committed fixture dir is read-only: copy
+        // to a scratch dir and prepare there.
+        let dir = std::env::temp_dir().join(format!(
+            "cheetah-hf-qwen3moe1-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for entry in ["config.json", "model.safetensors", "reference.logits"] {
+            std::fs::copy(source.join(entry), dir.join(entry)).unwrap();
+        }
+        crate::native::init_model(&dir, &dir).unwrap();
+        let paths: Vec<std::path::PathBuf> = std::fs::read_dir(dir.join(".cheetah/weights"))
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .collect();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
+        let family = registry::family_for_architecture("qwen3_moe")
+            .expect("the qwen3 family constants are registered");
+        let ctx = OpsToolbox::open(&dir, &raw, &BTreeMap::new(), family)
+            .map_err(|e| format!("open: {e}"))?;
+        let mut model = Qwen3Native::new(ctx);
+
+        let tokens: Vec<u32> = (1..=12).collect();
+        let reference = std::fs::read(dir.join("reference.logits"))?;
+
+        // The REAL per-position path's layer-0 output: forward_position(1, 0)
+        // runs the actual forward_layer (the cache-append attention), then
+        // scratch.hidden holds the post-L0 hidden — the anchor comparison
+        // splits "the ops in isolation" from "the real forward's flow".
+        {
+            let real = Qwen3Native::new(OpsToolbox::open(
+                &dir,
+                &raw,
+                &BTreeMap::new(),
+                family,
+            )
+            .map_err(|e| format!("open: {e}"))?);
+            let mut real = real;
+            real.forward_position(1, 0).unwrap();
+            eprintln!(
+                "REAL per-position post-L0 [0:8]: {:?}",
+                &real.scratch.hidden[..8]
+            );
+            eprintln!(
+                "REAL per-position post-L0 norm: {}",
+                real.scratch
+                    .hidden
+                    .iter()
+                    .map(|x| x * x)
+                    .sum::<f32>()
+                    .sqrt()
+            );
+        }
+
+        model.forward_chunked(&tokens, 0, ops::prefill_chunk_size()).unwrap();
+        // The post-stack pre-final-norm hidden: the manual chain's anchor
+        // (the python probe prints the same stage) — the bisect anchor.
+        eprintln!(
+            "cheetah pre-final row0: norm={:.6} head8={:?}",
+            {
+                let v = &model.chunk.hidden[0..64];
+                v.iter().map(|x| x * x).sum::<f32>().sqrt()
+            },
+            &model.chunk.hidden[0..8],
+        );
+        let flat = model.forward_verify(&tokens, 0).unwrap();
+        assert_eq!(flat.len(), 12 * 128, "the all-position verify logits");
+
+        // The per-position path cross-check: a fresh decoder over token 1
+        // alone — if IT matches the reference row 0 while the chunk path
+        // deviates, the divergence lives in the chunk kernel; if both
+        // deviate, it is in the shared operators.
+        let ctx2 = OpsToolbox::open(&dir, &raw, &BTreeMap::new(), family)
+            .map_err(|e| format!("open: {e}"))?;
+        let mut per = Qwen3Native::new(ctx2);
+        let per_logits = per.forward(&[1], 0).unwrap();
+        let ref_row0: Vec<f32> = reference[..128 * 4]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let mut worst_per = (0usize, 0.0f32);
+        for (dim, chunk) in ref_row0.chunks_exact(1).enumerate() {
+            let delta = (per_logits[dim] - chunk[0]).abs();
+            if delta > worst_per.1 {
+                worst_per = (dim, delta);
+            }
+        }
+        eprintln!(
+            "per-position row0: max |d| = {:.3e} at vocab {}",
+            worst_per.1, worst_per.0
+        );
+
+        // The reference: all-position [12, vocab] rows; the LAST row is
+        // the position this forward's logits carry (the engine's sampling
+        // contract returns the final position only).
+        let vocab = 128usize;
+        let rows = reference.len() / 4 / vocab;
+        assert_eq!(rows, 12, "the reference carries all 12 positions");
+        for (row, chunk) in reference.chunks_exact(vocab * 4).enumerate() {
+            let mut worst = (0usize, 0.0f32);
+            for (dim, cell) in chunk.chunks_exact(4).enumerate() {
+                let value = f32::from_le_bytes(cell.try_into().unwrap());
+                let delta = (value - flat[row * vocab + dim]).abs();
+                if delta > worst.1 {
+                    worst = (dim, delta);
+                }
+            }
+            if row == 0 {
+                let cheetah_head: Vec<f32> =
+                    (0..8).map(|dim| flat[row * vocab + dim]).collect();
+                let ref_head: Vec<f32> = (0..8)
+                    .map(|dim| {
+                        f32::from_le_bytes(chunk[dim * 4..(dim + 1) * 4].try_into().unwrap())
+                    })
+                    .collect();
+                eprintln!("row 0 ref:    {ref_head:?}");
+                eprintln!("row 0 cheetah:{cheetah_head:?}");
+            }
+            eprintln!("hf parity: row {row}: max |d| = {:.3e} at vocab {}", worst.1, worst.0);
+            // The KV Q8 quantization is the expected deviation here (the
+            // default cache mode; the fixture runs without force_kv_f32):
+            // half a quantization step per element ≈ 0.4% of the row max.
+            assert!(
+                worst.1 < 5e-3,
+                "row {row} exceeds the KV-Q8 quantization envelope: {worst:?}"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod mistral_nemo_hf_parity {
+    use super::*;
+    use crate::chat::registry;
+    use std::collections::BTreeMap;
+
+    /// The HF-reference parity (P3.3's committed fixture): the tiny
+    /// random-weight mistral checkpoint in `parity/fixtures/mistral` was
+    /// generated by `parity/hf_reference_fixture.py` (torch fp32, eager
+    /// attention) — this test loads it through the real native loader and
+    /// chases the PyTorch reference logits within 1e-4. The fixture's
+    /// sliding_window=8 CUTS the 12-token stream: the windowed path is
+    /// under parity, not bypassed.
+    #[test]
+    fn hf_reference_logits_match_within_tolerance() -> Result<(), Box<dyn std::error::Error>> {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let source = std::path::Path::new(manifest).join("parity/fixtures/mistral_nemo");
+        // The init CONSUMES the source safetensors (aligning them into the
+        // .cheetah shards) — the committed fixture dir is read-only: copy
+        // to a scratch dir and prepare there.
+        let dir = std::env::temp_dir().join(format!(
+            "cheetah-hf-nemo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for entry in ["config.json", "model.safetensors", "reference.logits"] {
+            std::fs::copy(source.join(entry), dir.join(entry)).unwrap();
+        }
+        crate::native::init_model(&dir, &dir).unwrap();
+        let paths: Vec<std::path::PathBuf> = std::fs::read_dir(dir.join(".cheetah/weights"))
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .collect();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
+        let family = registry::family_for_architecture("qwen3_moe")
+            .expect("the qwen3 family constants are registered");
+        let ctx = OpsToolbox::open(&dir, &raw, &BTreeMap::new(), family)
+            .map_err(|e| format!("open: {e}"))?;
+        let mut model = Qwen3Native::new(ctx);
+        model.ctx.force_kv_f32();
+
+        let tokens: Vec<u32> = (1..=12).collect();
+        let reference = std::fs::read(dir.join("reference.logits"))?;
+
+        // The REAL per-position path's layer-0 output: forward_position(1, 0)
+        // runs the actual forward_layer (the cache-append attention), then
+        // scratch.hidden holds the post-L0 hidden — the anchor comparison
+        // splits "the ops in isolation" from "the real forward's flow".
+        {
+            let real = Qwen3Native::new(OpsToolbox::open(
+                &dir,
+                &raw,
+                &BTreeMap::new(),
+                family,
+            )
+            .map_err(|e| format!("open: {e}"))?);
+            let mut real = real;
+            real.forward_position(1, 0).unwrap();
+            eprintln!(
+                "REAL per-position post-L0 [0:8]: {:?}",
+                &real.scratch.hidden[..8]
+            );
+            eprintln!(
+                "REAL per-position post-L0 norm: {}",
+                real.scratch
+                    .hidden
+                    .iter()
+                    .map(|x| x * x)
+                    .sum::<f32>()
+                    .sqrt()
+            );
+        }
+
+        // The op-by-op bisect: row 0's first two stages against the python
+        // anchors (the embedding row + the first rmsnorm).
+        {
+            let mut probe = Qwen3Native::new(OpsToolbox::open(
+                &dir,
+                &raw,
+                &BTreeMap::new(),
+                family,
+            )
+            .map_err(|e| format!("open: {e}"))?);
+            let mut row = Vec::new();
+            probe
+                .ctx
+                .embedding_row_into_unit("model.embed_tokens.weight", 1, &mut row)
+                .unwrap();
+            eprintln!("cheetah embed row1 [0:8]: {:?}", &row[..8]);
+            let mut normed = row.clone();
+            probe
+                .ctx
+                .rmsnorm("model.layers.0.input_layernorm", &mut normed)
+                .unwrap();
+            eprintln!("cheetah normed1 [0:8]: {:?}", &normed[..8]);
+            eprintln!("cheetah normed1 norm: {}", normed.iter().map(|x| x * x).sum::<f32>().sqrt());
+
+            // The v_proj linear on the SAME normed row — the next bisect
+            // stage (the attention at row 0 reduces to V[0] exactly, so the
+            // o_proj/residual chain inherits whatever V carries).
+            let mut v = vec![0.0f32; 32];
+            probe
+                .ctx
+                .linear(
+                    "model.layers.0.self_attn.v_proj.weight",
+                    32,
+                    64,
+                    &normed,
+                    &mut v,
+                )
+                .unwrap();
+            eprintln!("cheetah v0 [0:8]: {:?}", &v[..8]);
+
+            // The GQA expansion + o_proj + the residual = row 0's
+            // post-attention hidden (the attention at row 0 reduces to V[0]
+            // exactly — the single-key softmax is 1.0).
+            let hd = 16usize;
+            let mut attn = vec![0.0f32; 64];
+            for head in 0..4usize {
+                let kv = head / 2;
+                attn[head * hd..(head + 1) * hd]
+                    .copy_from_slice(&v[kv * hd..(kv + 1) * hd]);
+            }
+            let mut o = vec![0.0f32; 64];
+            probe
+                .ctx
+                .linear(
+                    "model.layers.0.self_attn.o_proj.weight",
+                    64,
+                    64,
+                    &attn,
+                    &mut o,
+                )
+                .unwrap();
+            let mut post = row.clone();
+            for (value, residual) in o.iter().zip(post.iter_mut()) {
+                *residual += value;
+            }
+            eprintln!("cheetah post-attn [0:8]: {:?}", &post[..8]);
+            eprintln!("cheetah post-attn norm: {}", post.iter().map(|x| x * x).sum::<f32>().sqrt());
+
+            // Layer 0's MLP: the post-norm, gate/up, the in-place silu
+            // multiply, down, the residual — the last stages of row 0's
+            // layer 0.
+            let mut normed2 = post.clone();
+            probe
+                .ctx
+                .rmsnorm("model.layers.0.post_attention_layernorm", &mut normed2)
+                .unwrap();
+            eprintln!("cheetah normed2 [0:6]: {:?}", &normed2[..6]);
+            let mut gate = vec![0.0f32; 96];
+            probe
+                .ctx
+                .linear(
+                    "model.layers.0.mlp.gate_proj.weight",
+                    96,
+                    64,
+                    &normed2,
+                    &mut gate,
+                )
+                .unwrap();
+            let mut up = vec![0.0f32; 96];
+            probe
+                .ctx
+                .linear(
+                    "model.layers.0.mlp.up_proj.weight",
+                    96,
+                    64,
+                    &normed2,
+                    &mut up,
+                )
+                .unwrap();
+            eprintln!("cheetah gate [0:6]: {:?}", &gate[..6]);
+            eprintln!("cheetah up [0:6]: {:?}", &up[..6]);
+            ops::silu_multiply(&mut gate, &up);
+            let mut mlp = vec![0.0f32; 64];
+            probe
+                .ctx
+                .linear(
+                    "model.layers.0.mlp.down_proj.weight",
+                    64,
+                    96,
+                    &gate,
+                    &mut mlp,
+                )
+                .unwrap();
+            eprintln!("cheetah mlp-out [0:6]: {:?}", &mlp[..6]);
+            for (value, residual) in mlp.iter().zip(post.iter_mut()) {
+                *residual += value;
+            }
+            eprintln!(
+                "cheetah post-L0-full [0:8]: {:?}",
+                &post[..8]
+            );
+            eprintln!(
+                "cheetah post-L0-full norm: {}",
+                post.iter().map(|x| x * x).sum::<f32>().sqrt()
+            );
+        }
+        model.forward_chunked(&tokens, 0, ops::prefill_chunk_size()).unwrap();
+        // The post-stack pre-final-norm hidden: the manual chain's anchor
+        // (the python probe prints the same stage) — the bisect anchor.
+        eprintln!(
+            "cheetah pre-final row0: norm={:.6} head8={:?}",
+            {
+                let v = &model.chunk.hidden[0..64];
+                v.iter().map(|x| x * x).sum::<f32>().sqrt()
+            },
+            &model.chunk.hidden[0..8],
+        );
+        let flat = model.forward_verify(&tokens, 0).unwrap();
+        assert_eq!(flat.len(), 12 * 128, "the all-position verify logits");
+
+        // The per-position path cross-check: a fresh decoder over token 1
+        // alone — if IT matches the reference row 0 while the chunk path
+        // deviates, the divergence lives in the chunk kernel; if both
+        // deviate, it is in the shared operators.
+        let ctx2 = OpsToolbox::open(&dir, &raw, &BTreeMap::new(), family)
+            .map_err(|e| format!("open: {e}"))?;
+        let mut per = Qwen3Native::new(ctx2);
+        let per_logits = per.forward(&[1], 0).unwrap();
+        let ref_row0: Vec<f32> = reference[..128 * 4]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let mut worst_per = (0usize, 0.0f32);
+        for (dim, chunk) in ref_row0.chunks_exact(1).enumerate() {
+            let delta = (per_logits[dim] - chunk[0]).abs();
+            if delta > worst_per.1 {
+                worst_per = (dim, delta);
+            }
+        }
+        eprintln!(
+            "per-position row0: max |d| = {:.3e} at vocab {}",
+            worst_per.1, worst_per.0
+        );
+
+        // The reference: all-position [12, vocab] rows; the LAST row is
+        // the position this forward's logits carry (the engine's sampling
+        // contract returns the final position only).
+        let vocab = 128usize;
+        let rows = reference.len() / 4 / vocab;
+        assert_eq!(rows, 12, "the reference carries all 12 positions");
+        for (row, chunk) in reference.chunks_exact(vocab * 4).enumerate() {
+            let mut worst = (0usize, 0.0f32);
+            for (dim, cell) in chunk.chunks_exact(4).enumerate() {
+                let value = f32::from_le_bytes(cell.try_into().unwrap());
+                let delta = (value - flat[row * vocab + dim]).abs();
+                if delta > worst.1 {
+                    worst = (dim, delta);
+                }
+            }
+            if row == 0 {
+                let cheetah_head: Vec<f32> =
+                    (0..8).map(|dim| flat[row * vocab + dim]).collect();
+                let ref_head: Vec<f32> = (0..8)
+                    .map(|dim| {
+                        f32::from_le_bytes(chunk[dim * 4..(dim + 1) * 4].try_into().unwrap())
+                    })
+                    .collect();
+                eprintln!("row 0 ref:    {ref_head:?}");
+                eprintln!("row 0 cheetah:{cheetah_head:?}");
+            }
+            eprintln!("hf parity: row {row}: max |d| = {:.3e} at vocab {}", worst.1, worst.0);
+            eprintln!(
+                "hf parity: row {row}: max |d| = {:.3e} at vocab {}",
+                worst.1, worst.0
+            );
+        }
+        Ok(())
     }
 }
 

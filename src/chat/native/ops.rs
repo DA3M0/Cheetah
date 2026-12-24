@@ -362,6 +362,13 @@ pub fn gemv(weight: &[u8], dtype: WeightDType, rows: usize, cols: usize, x: &[f3
             let mut scratch = vec![0f32; cols];
             for (index_in_chunk, y_value) in out.iter_mut().enumerate() {
                 let row = row_start + index_in_chunk;
+                if row * row_stride >= weight.len() {
+                    panic!(
+                        "gemv OOB: row {row} row_stride {row_stride} offset {} weight len {} (rows={rows} cols={cols})",
+                        row * row_stride,
+                        weight.len()
+                    );
+                }
                 let row_bytes = &weight[row * row_stride..(row + 1) * row_stride];
                 *y_value = dot_row(row_bytes, &mut scratch);
             }
