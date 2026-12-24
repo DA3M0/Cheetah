@@ -89,10 +89,17 @@ def configs() -> dict:
         "attention_bias": False,
     })
     mistral = base_config()
+    mistral["model_type"] = "mistral"
+    mistral1 = dict(mistral, num_hidden_layers=1)
+    qwen["model_type"] = "qwen2"
+    mixtral["model_type"] = "mixtral"
+    phi["model_type"] = "phi3"
+    qwen3_moe["model_type"] = "qwen3_moe"
     return {
         "qwen2": qwen,
-        "qwen3": qwen,
+        "qwen3": {**qwen, "model_type": "qwen3"},
         "mistral": mistral,
+        "mistral1": mistral1,
         "mixtral": mixtral,
         "phi": phi,
         "qwen3moe": qwen3_moe,

@@ -2750,6 +2750,23 @@ impl Clone for OpsToolbox {
 }
 
 impl OpsToolbox {
+
+    /// Test hook: rebuilds the KV caches in the f32 mode regardless of the
+    /// env-selected default — the cross-implementation (HF reference)
+    /// parity tests run the highest-fidelity configuration; the KV Q8
+    /// quantization carries its own documented error and its own tests.
+    #[cfg(test)]
+    pub(crate) fn force_kv_f32(&mut self) {
+        let kv_heads = self.cfg.kv_heads;
+        let head_dim = self.cfg.head_dim;
+        let num_layers = self.cfg.num_layers;
+        self.kv_k = (0..num_layers)
+            .map(|_| KvCache::new(kv_heads, head_dim, false))
+            .collect();
+        self.kv_v = (0..num_layers)
+            .map(|_| KvCache::new(kv_heads, head_dim, false))
+            .collect();
+    }
     /// Build a toolbox around an already-resolved config and store (test and
     /// fixture path; the loader path uses [`OpsToolbox::open`]). The KV cache
     /// precision follows the `CHEETAH_KV_Q8` selector.

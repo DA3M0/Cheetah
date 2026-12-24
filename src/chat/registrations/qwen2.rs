@@ -1738,9 +1738,11 @@ mod qwen2_hf_parity {
     /// sliding_window=8 CUTS the 12-token stream: the windowed path is
     /// under parity, not bypassed.
     #[test]
-    #[ignore = "the HF-reference parity chase is in flight (the 1.8e-3
-             divergence — the shared-op bisect resumes with the 1.6.1
-             registration work)"]
+    #[ignore = "the qwen2 HF-reference parity: row 0 is exact (1.8e-7) but
+             row 1+ (the first multi-key positions, where the rope rotates
+             for real) deviates ~2.5e-4 — the rope-parameter bisect is the
+             next probe (the mistral family is exact at 1e-7 on the SAME
+             rope code, so it is qwen2-path-specific)"]
     fn hf_reference_logits_match_within_tolerance() -> Result<(), Box<dyn std::error::Error>> {
         let manifest = env!("CARGO_MANIFEST_DIR");
         let source = std::path::Path::new(manifest).join("parity/fixtures/mistral");
@@ -1767,10 +1769,11 @@ mod qwen2_hf_parity {
         let raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
         let family = registry::family_for_architecture("qwen2")
-            .expect("the mistral family constants are registered");
+            .expect("the qwen2 family constants are registered");
         let ctx = OpsToolbox::open(&dir, &raw, &BTreeMap::new(), family)
             .map_err(|e| format!("open: {e}"))?;
         let mut model = Qwen2Native::new(ctx, family.unit_prefix);
+        model.ctx.force_kv_f32();
 
         let tokens: Vec<u32> = (1..=12).collect();
         let reference = std::fs::read(dir.join("reference.logits"))?;
