@@ -1,5 +1,10 @@
 #!/bin/sh
-# cheetah installer: the zero-prerequisite build from source.
+# cheetah installer: the zero-prerequisite build from source. — STATUS: BETA
+#
+# The Linux paths are CI-verified on every push; the macOS branch is
+# structured but not yet verified end to end (the hosted-runner check is
+# pending — report what you hit as an issue); Windows has no installer
+# yet (issue #16).
 #
 # Provisions a minimal Rust toolchain itself (the rustc + cargo + rust-std
 # component tarballs from the official dist — no rustup), detects the CPU

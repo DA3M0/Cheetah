@@ -17,7 +17,11 @@ releases.
   pin moves v1.5.3 → v1.6.0. The CI matrix gains the aarch64 lane (the
   free ubuntu-24.04-arm runner — its first run caught and fixed the
   unconditional is_x86_feature_detected! in has_avx2) and the macOS
-  lane (macos-14, both continue-on-error while they soak).
+  probe (its own dispatch-only workflow after the hosted macos-14
+  label retired and the placement starved). **The installer ships as
+  BETA**: the Linux paths are CI-verified, macOS is
+  structured-but-unverified (the hosted-runner check is pending),
+  Windows is untracked (issue #16).
 
 ## v1.6.0 — the performance cycle opens (2026-12-23)
 
