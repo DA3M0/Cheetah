@@ -29,6 +29,7 @@
 #endif
 #ifndef CHEETAH_DEFAULT_MATMUL_Q4_SPV
 #define CHEETAH_DEFAULT_MATMUL_Q4_SPV "matmul_q4.spv"
+#define CHEETAH_DEFAULT_MATMUL_Q6_SPV "matmul_q6.spv"
 #endif
 #ifndef CHEETAH_DEFAULT_MATMUL_GEMV_F32_SPV
 #define CHEETAH_DEFAULT_MATMUL_GEMV_F32_SPV "matmul_gemv_f32.spv"
@@ -41,6 +42,7 @@
 #endif
 #ifndef CHEETAH_DEFAULT_MATMUL_GEMV_Q4_SPV
 #define CHEETAH_DEFAULT_MATMUL_GEMV_Q4_SPV "matmul_gemv_q4.spv"
+#define CHEETAH_DEFAULT_MATMUL_GEMV_Q6_SPV "matmul_gemv_q6.spv"
 #endif
 #ifndef CHEETAH_DEFAULT_SHARED_OPS_SPV
 #define CHEETAH_DEFAULT_SHARED_OPS_SPV "shared_ops.spv"
@@ -95,7 +97,7 @@ static VkPipeline g_matmul_bf16_pipeline = VK_NULL_HANDLE;
 static VkPipeline g_matmul_gemv_pipeline = VK_NULL_HANDLE;
 static VkPipeline g_matmul_gemv_bf16_pipeline = VK_NULL_HANDLE;
 /* Quantized-format matmul pipelines, indexed by the registered weight-format
- * code (q8 = 4, q4 = 5; codes match the Rust precision registry). */
+ * code (q8 = 4, q4 = 5, q6 = 6; codes match the Rust precision registry). */
 #define CHEETAH_QUANT_PIPELINE_BASE 4U
 #define CHEETAH_QUANT_PIPELINE_SLOTS 8U
 static VkPipeline g_matmul_quant_pipelines[CHEETAH_QUANT_PIPELINE_SLOTS];
@@ -117,6 +119,8 @@ static const struct QuantFormatInfo {
      "CHEETAH_MATMUL_GEMV_Q8_SPV", CHEETAH_DEFAULT_MATMUL_GEMV_Q8_SPV},
     {5U, "CHEETAH_MATMUL_Q4_SPV", CHEETAH_DEFAULT_MATMUL_Q4_SPV,
      "CHEETAH_MATMUL_GEMV_Q4_SPV", CHEETAH_DEFAULT_MATMUL_GEMV_Q4_SPV},
+    {6U, "CHEETAH_MATMUL_Q6_SPV", CHEETAH_DEFAULT_MATMUL_Q6_SPV,
+     "CHEETAH_MATMUL_GEMV_Q6_SPV", CHEETAH_DEFAULT_MATMUL_GEMV_Q6_SPV},
 };
 
 /* ---- CHEETAH_VK_PROFILE: per-substrate dispatch statistics ----
@@ -222,8 +226,8 @@ static VkPipeline *quant_pipeline_slot(uint32_t weight_format) {
 }
 
 /* Format-generic operator bodies (defined below); the per-format entry
- * points — vk_matmul_q8/q4_transposed_checked, cheetah_vulkan_weight_upload_q8/q4
- * and vk_matmul_q8/q4_transposed_resident_checked — are thin wrappers that
+ * points — vk_matmul_q8/q4/q6_transposed_checked, cheetah_vulkan_weight_upload_q8/q4/q6
+ * and vk_matmul_q8/q4/q6_transposed_resident_checked — are thin wrappers that
  * pass the format's weight-format code and row stride. */
 static int vk_matmul_quant_transposed_checked(const float *a,
                                               const uint8_t *quantized,
@@ -3231,6 +3235,17 @@ int vk_matmul_q4_transposed_checked(const float *a, const uint8_t *q4,
         (((uint32_t)k + 1U) / 2U + 3U) / 4U * 4U);
 }
 
+/* Row-major int6 payloads, eight 6-bit codes per 6-byte group
+ * (little-endian bit order), rows padded to a multiple of four bytes so the
+ * shader's u32 word reads stay inside one row (see src/chat/precision/q6.rs
+ * -- the Rust and C layouts must match). */
+int vk_matmul_q6_transposed_checked(const float *a, const uint8_t *q6,
+                                    float *c, int m, int k, int n) {
+    return vk_matmul_quant_transposed_checked(
+        a, q6, c, m, k, n, 6U,
+        (((uint32_t)k + 7U) / 8U * 6U + 3U) / 4U * 4U);
+}
+
 static int vk_matmul_quant_transposed_checked(const float *a,
                                               const uint8_t *quantized,
                                               float *c, int m, int k, int n,
@@ -3481,6 +3496,12 @@ uint64_t cheetah_vulkan_weight_upload_q4(const uint8_t *bytes,
     return cheetah_vulkan_weight_upload_quant(bytes, byte_size, row_bytes, 5U);
 }
 
+uint64_t cheetah_vulkan_weight_upload_q6(const uint8_t *bytes,
+                                         uint64_t byte_size,
+                                         uint32_t row_bytes) {
+    return cheetah_vulkan_weight_upload_quant(bytes, byte_size, row_bytes, 6U);
+}
+
 static uint64_t cheetah_vulkan_weight_upload_quant(const uint8_t *bytes,
                                                    uint64_t byte_size,
                                                    uint32_t row_bytes,
@@ -3679,6 +3700,13 @@ int vk_matmul_q8_transposed_resident_checked(uint64_t weight_handle,
 }
 
 int vk_matmul_q4_transposed_resident_checked(uint64_t weight_handle,
+                                             const float *a, float *c, int m,
+                                             int k, int n) {
+    return vk_matmul_quant_transposed_resident_checked(weight_handle, a, c, m,
+                                                       k, n);
+}
+
+int vk_matmul_q6_transposed_resident_checked(uint64_t weight_handle,
                                              const float *a, float *c, int m,
                                              int k, int n) {
     return vk_matmul_quant_transposed_resident_checked(weight_handle, a, c, m,

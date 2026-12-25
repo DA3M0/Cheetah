@@ -992,6 +992,9 @@ pub mod vulkan {
         // Uploads a q4 buffer (scale head + padded nibble rows).
         fn cheetah_vulkan_weight_upload_q4(bytes: *const u8, byte_size: u64, row_bytes: u32)
         -> u64;
+        // Uploads a q6 buffer (scale head + 4-byte-padded int6 rows).
+        fn cheetah_vulkan_weight_upload_q6(bytes: *const u8, byte_size: u64, row_bytes: u32)
+        -> u64;
         // Releases one resident upload handle.
         fn cheetah_vulkan_weight_release(handle: u64) -> c_int;
         // Resident bf16 matmul reading the uploaded weight in place.
@@ -1021,8 +1024,26 @@ pub mod vulkan {
             k: c_int,
             n: c_int,
         ) -> c_int;
+        // Streaming q6 matmul.
+        fn vk_matmul_q6_transposed_checked(
+            a: *const f32,
+            q6: *const u8,
+            c: *mut f32,
+            m: c_int,
+            k: c_int,
+            n: c_int,
+        ) -> c_int;
         // Resident q4 matmul from the uploaded handle.
         fn vk_matmul_q4_transposed_resident_checked(
+            handle: u64,
+            a: *const f32,
+            c: *mut f32,
+            m: c_int,
+            k: c_int,
+            n: c_int,
+        ) -> c_int;
+        // Resident q6 matmul from the uploaded handle.
+        fn vk_matmul_q6_transposed_resident_checked(
             handle: u64,
             a: *const f32,
             c: *mut f32,
@@ -1647,6 +1668,18 @@ pub mod vulkan {
         if handle == 0 { None } else { Some(handle) }
     }
 
+    /// Upload one q6 quantized weight buffer into the resident bucket; same
+    /// contract as `weight_upload_q4` (f32 scale head + 4-byte-padded int6
+    /// row payloads).
+    pub fn weight_upload_q6(bytes: &[u8], row_bytes: u32) -> Option<u64> {
+        let guard = VULKAN_LOCK.lock();
+        let _guard = guard.unwrap_or_else(|poisoned| poisoned.into_inner());
+        let handle = unsafe {
+            cheetah_vulkan_weight_upload_q6(bytes.as_ptr(), bytes.len() as u64, row_bytes)
+        };
+        if handle == 0 { None } else { Some(handle) }
+    }
+
     /// Release a resident weight bucket (device-local allocation or the
     /// persistent host-coherent one, depending on where it was uploaded).
     pub fn weight_release(handle: u64) {
@@ -1825,6 +1858,59 @@ pub mod vulkan {
         Ok(output)
     }
 
+    /// Host-streaming q6 matmul: C[M,N] = A[M,K] * W^T over the quantized
+    /// buffer (f32 scale head + 4-byte-padded int6 rows); 75% of the q8
+    /// footprint at half its error.
+    pub fn matmul_q6_transposed(
+        a: &[f32],
+        q6: &[u8],
+        _weight_rows: usize,
+        _weight_cols: usize,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<Vec<f32>, String> {
+        if m == 0 || k == 0 || n == 0 {
+            return Err("Vulkan matrix dimensions must be positive.".to_string());
+        }
+        let expected_a = m
+            .checked_mul(k)
+            .ok_or_else(|| "A matrix element count overflows usize.".to_string())?;
+        let row_bytes = (k.div_ceil(8) * 6).div_ceil(4) * 4;
+        let expected_q6 = n * 4 + n * row_bytes;
+        if q6.len() != expected_q6 {
+            return Err(format!(
+                "Vulkan q6 matmul expected {expected_q6} bytes, received {}.",
+                q6.len()
+            ));
+        }
+        let output_len = m
+            .checked_mul(n)
+            .ok_or_else(|| "C matrix element count overflows usize.".to_string())?;
+        if a.len() != expected_a {
+            return Err(format!(
+                "Vulkan q6 matmul expected A length {expected_a}, received {}.",
+                a.len()
+            ));
+        }
+        let mut output = vec![0.0; output_len];
+        let _guard = VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let result = unsafe {
+            vk_matmul_q6_transposed_checked(
+                a.as_ptr(),
+                q6.as_ptr(),
+                output.as_mut_ptr(),
+                m as c_int,
+                k as c_int,
+                n as c_int,
+            )
+        };
+        check_native_result(result, "Vulkan q6 matmul")?;
+        Ok(output)
+    }
+
     /// Ant resident q4 matmul: the quantized weight buffer stays bound on
     /// the GPU; only activations and outputs pass through the pool.
     /// Caller must hold a valid q4 upload handle (weight_upload_q4).
@@ -1837,6 +1923,28 @@ pub mod vulkan {
     ) -> Result<Vec<f32>, String> {
         matmul_common(m, k, n, a.len(), |dims, output| unsafe {
             vk_matmul_q4_transposed_resident_checked(
+                handle,
+                a.as_ptr(),
+                output,
+                dims[0],
+                dims[1],
+                dims[2],
+            )
+        })
+    }
+
+    /// Ant resident q6 matmul: the quantized weight buffer stays bound on
+    /// the GPU; only activations and outputs pass through the pool.
+    /// Caller must hold a valid q6 upload handle (weight_upload_q6).
+    pub fn matmul_q6_transposed_resident(
+        handle: u64,
+        a: &[f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<Vec<f32>, String> {
+        matmul_common(m, k, n, a.len(), |dims, output| unsafe {
+            vk_matmul_q6_transposed_resident_checked(
                 handle,
                 a.as_ptr(),
                 output,

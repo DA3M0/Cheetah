@@ -1,0 +1,60 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer MatrixA {
+    float values[];
+} a;
+
+// Quantized weight buffer: a head of `n` f32 row scales (raw bits) followed
+// by row-major int6 payloads, eight 6-bit codes per 6-byte group
+// (little-endian bit order — code i of a group: bits [i*6, i*6+6) of the
+// group's 48-bit little-endian value), each row padded to a multiple of
+// four bytes so the u32 word reads stay inside one row. The same layout the
+// native `gemv` kernel reads (src/chat/precision/q6.rs).
+layout(set = 0, binding = 1, std430) readonly buffer MatrixQ6 {
+    uint values[];
+} q;
+
+layout(set = 0, binding = 2, std430) writeonly buffer MatrixC {
+    float values[];
+} c;
+
+layout(push_constant) uniform Dimensions {
+    uint m;
+    uint k;
+    uint n;
+    uint row_bytes;
+} dimensions;
+
+float load_q6(uint row, uint column) {
+    float scale = uintBitsToFloat(q.values[row]);
+    // The code's absolute bit offset inside the row's payload: 8 codes per
+    // 6-byte group, 6 bits per lane.
+    uint bit_offset = (column / 8u) * 48u + (column % 8u) * 6u;
+    uint word_base = dimensions.n + row * (dimensions.row_bytes / 4u);
+    uint lo = q.values[word_base + bit_offset / 32u];
+    // A 6-bit code spans into the next word only above shift 26 (26 + 6 >
+    // 32); the row's 4-byte padding guarantees that word exists and the
+    // spanning read never crosses into the next row.
+    uint hi = q.values[word_base + bit_offset / 32u + 1u];
+    uint shift = bit_offset % 32u;
+    uint window = shift <= 26u ? (lo >> shift)
+                               : ((lo >> shift) | (hi << (32u - shift)));
+    uint code = window & 0x3Fu;
+    int quantized = int(code >= 32u ? code - 64u : code); // sign-extend the i6 lane
+    return scale * float(quantized);
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.y;
+    uint column = gl_GlobalInvocationID.x;
+    if (row >= dimensions.m || column >= dimensions.n) {
+        return;
+    }
+    float sum = 0.0;
+    for (uint index = 0; index < dimensions.k; ++index) {
+        sum += a.values[row * dimensions.k + index] * load_q6(column, index);
+    }
+    c.values[row * dimensions.n + column] = sum;
+}

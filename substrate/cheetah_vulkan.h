@@ -122,7 +122,7 @@ VkCommandPool vk_get_compute_command_pool(void);
 #define VKB_PIPELINE_MATMUL_F32 1u    /* 3 slots, 4 u32 push constants */
 #define VKB_PIPELINE_MATMUL_BF16 2u   /* 3 slots, 4 u32 push constants */
 #define VKB_PIPELINE_SHARED 3u        /* shared_ops catalog, 5 slots */
-#define VKB_PIPELINE_MATMUL_QUANT_BASE 4u /* + weight-format code (4=q8, 5=q4) */
+#define VKB_PIPELINE_MATMUL_QUANT_BASE 4u /* + weight-format code (4=q8, 5=q4, 6=q6) */
 
 typedef struct VkBatchSpan {
     void *device;    /* pool pointer for this slot; NULL only for empty slots

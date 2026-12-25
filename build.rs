@@ -38,7 +38,8 @@ const MODEL_REGISTRY: RegistrySpec = RegistrySpec {
     out_file: "model_registry.rs",
     type_name: "ModelRegistration",
     module_suffix: "_registration",
-    implementation_note: "the chat module tree (the registration file itself hosts the family's runtime)",
+    implementation_note:
+        "the chat module tree (the registration file itself hosts the family's runtime)",
     index: Some(("ALL_ARCHITECTURES", "ARCHITECTURES")),
 };
 
@@ -47,7 +48,8 @@ const PRECISION_REGISTRY: RegistrySpec = RegistrySpec {
     out_file: "precision_registry.rs",
     type_name: "PrecisionRegistration",
     module_suffix: "",
-    implementation_note: "this same module (each format file declares its operators and its registration)",
+    implementation_note:
+        "this same module (each format file declares its operators and its registration)",
     index: None,
 };
 
@@ -56,7 +58,8 @@ const OPS_REGISTRY: RegistrySpec = RegistrySpec {
     out_file: "ops_registry.rs",
     type_name: "OpRegistration",
     module_suffix: "",
-    implementation_note: "this same module (each operator file declares its operators and its registration)",
+    implementation_note:
+        "this same module (each operator file declares its operators and its registration)",
     index: None,
 };
 
@@ -76,8 +79,10 @@ fn main() {
     println!("cargo:rerun-if-changed=substrate/shaders/matmul_gemv_bf16.comp");
     println!("cargo:rerun-if-changed=substrate/shaders/matmul_gemv_q8.comp");
     println!("cargo:rerun-if-changed=substrate/shaders/matmul_gemv_q4.comp");
+    println!("cargo:rerun-if-changed=substrate/shaders/matmul_gemv_q6.comp");
     println!("cargo:rerun-if-changed=substrate/shaders/matmul_q8.comp");
     println!("cargo:rerun-if-changed=substrate/shaders/matmul_q4.comp");
+    println!("cargo:rerun-if-changed=substrate/shaders/matmul_q6.comp");
     println!("cargo:rerun-if-changed=substrate/shaders/shared_ops.comp");
     println!("cargo:rerun-if-changed=src/chat");
     println!("cargo:rerun-if-changed=src/chat/registrations");
@@ -240,6 +245,12 @@ fn discover_shaders(directories: &[&Path]) -> Vec<ShaderSource> {
             c_define: Some("CHEETAH_DEFAULT_MATMUL_Q4_SPV"),
         },
         ShaderSource {
+            name: "matmul_q6".into(),
+            source: PathBuf::from("substrate/shaders/matmul_q6.comp"),
+            output: "matmul_q6.spv".into(),
+            c_define: Some("CHEETAH_DEFAULT_MATMUL_Q6_SPV"),
+        },
+        ShaderSource {
             name: "matmul_bf16".into(),
             source: PathBuf::from("substrate/shaders/matmul_bf16.comp"),
             output: "matmul_bf16.spv".into(),
@@ -268,6 +279,12 @@ fn discover_shaders(directories: &[&Path]) -> Vec<ShaderSource> {
             source: PathBuf::from("substrate/shaders/matmul_gemv_q4.comp"),
             output: "matmul_gemv_q4.spv".into(),
             c_define: Some("CHEETAH_DEFAULT_MATMUL_GEMV_Q4_SPV"),
+        },
+        ShaderSource {
+            name: "matmul_gemv_q6".into(),
+            source: PathBuf::from("substrate/shaders/matmul_gemv_q6.comp"),
+            output: "matmul_gemv_q6.spv".into(),
+            c_define: Some("CHEETAH_DEFAULT_MATMUL_GEMV_Q6_SPV"),
         },
         ShaderSource {
             name: "shared_ops".into(),

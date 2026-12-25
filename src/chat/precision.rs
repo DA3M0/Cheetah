@@ -470,6 +470,7 @@ mod tests {
                             "bf16" => 3,
                             "q8" => 4,
                             "q4" => 5,
+                            "q6" => 6,
                             other => panic!("unexpected format {other}"),
                         };
                         assert_eq!(ops.weight_format, expected_format);
@@ -480,6 +481,7 @@ mod tests {
                             "f16" | "bf16" => "CHEETAH_MATMUL_BF16_SPV",
                             "q8" => "CHEETAH_MATMUL_Q8_SPV",
                             "q4" => "CHEETAH_MATMUL_Q4_SPV",
+                            "q6" => "CHEETAH_MATMUL_Q6_SPV",
                             other => panic!("unexpected format {other}"),
                         };
                         assert_eq!(ops.shader_env, expected_shader);

@@ -10,11 +10,14 @@
 //! offset  0                head: rows × 4 B — f32 scale per OUTPUT row
 //!                          (little-endian f32 bits, one word per row)
 //! offset  rows*4           payloads: rows rows of `row_bytes` bytes each,
-//!                          row_bytes = (cols + 7) / 8 * 6 — eight 6-bit
-//!                          codes per 6-byte group, little-endian bit order
-//!                          (code i of a group: bits [i*6, i*6+6) of the
-//!                          group's 48-bit little-endian value), the tail
-//!                          group zero-padded
+//!                          row_bytes = (cols + 7) / 8 * 6 padded to a
+//!                          multiple of four bytes — eight 6-bit codes per
+//!                          6-byte group, little-endian bit order (code i of
+//!                          a group: bits [i*6, i*6+6) of the group's
+//!                          48-bit little-endian value), the tail group
+//!                          zero-padded; the 4-byte row alignment keeps
+//!                          every u32 word index inside one row (the vulkan
+//!                          shader contract)
 //! ```
 //!
 //! Numerics: per-row symmetric quantization — `scale = max|w| / 31`, codes
@@ -91,10 +94,11 @@ impl PrecisionBuffer for Q6Matrix {
         &self.buffer
     }
 
-    /// Padded per-row byte stride of the packed payloads (6-byte aligned:
-    /// one code group per stride unit).
+    /// Padded per-row byte stride of the packed payloads (padded to a
+    /// multiple of four bytes — the alignment the vulkan shader's u32 word
+    /// reads and the C `row_bytes` validation require).
     fn row_bytes(&self) -> usize {
-        (self.cols + 7) / 8 * 6
+        row_stride(self.cols)
     }
 
     /// Dequantized element value: `row_scale * code` (tests and diagnostics).
@@ -107,6 +111,13 @@ impl PrecisionBuffer for Q6Matrix {
         ]);
         scale * self.code(row, col) as f32
     }
+}
+
+/// The padded per-row payload stride: 8 codes per 6-byte group, padded to a
+/// multiple of four bytes — the alignment the vulkan shader's u32 word reads
+/// (and the C `row_bytes` validation) require.
+pub(crate) fn row_stride(cols: usize) -> usize {
+    ((cols + 7) / 8 * 6 + 3) / 4 * 4
 }
 
 /// Row-wise symmetric int6 quantization: scale = max|w| / 31 per row.
@@ -138,7 +149,7 @@ pub(crate) fn quantize(
             values.len()
         ));
     }
-    let row_bytes = (cols + 7) / 8 * 6;
+    let row_bytes = row_stride(cols);
     let mut buffer = vec![0u8; rows * 4 + rows * row_bytes];
     for row in 0..rows {
         let start = row * cols;
@@ -178,37 +189,57 @@ pub(crate) fn quantize(
     }))
 }
 
-/// Upload the quantized buffer into the Ant resident bucket; `None` keeps
-/// the per-step streaming path. The q6 upload rides the vulkan arm's C
-/// entry points (scheduled 1.6.2 with the q6 vulkan kernel work).
+/// Upload the quantized buffer into the Ant resident bucket; `None` keeps the
+/// per-step streaming path (e.g. an oversized upload). `row_bytes` is the
+/// padded per-row stride the resident matmul validates against.
+///
+/// Same contract as `q4::upload`; the C side records format code q6 = 6 in
+/// the resident record and the resident matmul dispatches the q6 pipeline
+/// through the format table.
 #[cfg(feature = "vulkan")]
-pub(crate) fn upload(_buffer: &[u8], _row_bytes: usize) -> Option<u64> {
-    None
+pub(crate) fn upload(buffer: &[u8], row_bytes: usize) -> Option<u64> {
+    cheetah::native::vulkan::weight_upload_q6(buffer, row_bytes as u32)
 }
 
-/// Host-streaming q6 matmul: the vulkan arm rides the q6 shader work
-/// (scheduled 1.6.2) — the CPU-native q6 gemv is the shipping path.
+/// Host-streaming q6 matmul: the whole quantized buffer (scale head + packed
+/// rows) stages in one pass — 75% of the q8 footprint at half its error.
+///
+/// `k` is the reduction width (input features), `n` the output features;
+/// the expected buffer length is `n * 4` scale bytes plus `n * row_stride(k)`
+/// payload bytes — validated here and inside the C entry point. The row
+/// stride is derived from `k` on both sides (`row_stride`), so a Rust/C
+/// drift fails loudly at the length check instead of corrupting reads.
 #[cfg(feature = "vulkan")]
 pub(crate) fn matmul_streaming(
-    _input: &[f32],
-    _buffer: &[u8],
-    _m: usize,
-    _k: usize,
-    _n: usize,
+    input: &[f32],
+    buffer: &[u8],
+    m: usize,
+    k: usize,
+    n: usize,
 ) -> Result<Vec<f32>, String> {
-    Err("the q6 vulkan matmul is scheduled 1.6.2 (the CPU-native q6 path ships first)".into())
+    let row_bytes = row_stride(k);
+    let expected = n * 4 + n * row_bytes;
+    if buffer.len() != expected {
+        return Err(format!(
+            "Vulkan q6 matmul expected {expected} weight bytes, received {}.",
+            buffer.len()
+        ));
+    }
+    cheetah::native::vulkan::matmul_q6_transposed(input, buffer, n, k, m, k, n)
 }
 
-/// Ant resident q6 matmul: scheduled with the vulkan arm (1.6.2).
+/// Ant resident q6 matmul: the quantized weight buffer stays bound on the
+/// GPU behind `handle` (from `upload`); only activations and outputs pass
+/// through the pool.
 #[cfg(feature = "vulkan")]
 pub(crate) fn matmul_resident(
-    _handle: u64,
-    _input: &[f32],
-    _m: usize,
-    _k: usize,
-    _n: usize,
+    handle: u64,
+    input: &[f32],
+    m: usize,
+    k: usize,
+    n: usize,
 ) -> Result<Vec<f32>, String> {
-    Err("the q6 vulkan matmul is scheduled 1.6.2 (the CPU-native q6 path ships first)".into())
+    cheetah::native::vulkan::matmul_q6_transposed_resident(handle, input, m, k, n)
 }
 
 /// `y = W·x` over the quantized buffer: int6 codes × per-row scale, f32
@@ -218,7 +249,7 @@ pub(crate) fn matmul_resident(
 /// code, assemble the 16-bit window spanning its 6 bits from the two
 /// covering bytes, shift, mask, sign-extend.
 pub(crate) fn gemv(weight: &[u8], rows: usize, cols: usize, x: &[f32], y: &mut [f32]) {
-    let row_bytes = (cols + 7) / 8 * 6;
+    let row_bytes = row_stride(cols);
     for (row, y_row) in y.iter_mut().enumerate() {
         let scale = f32::from_le_bytes([
             weight[row * 4],
@@ -274,12 +305,24 @@ mod tests {
                 .map(|index| (index % 17) as f32 - 8.0)
                 .collect();
             let buffer = quantize(&values, rows, cols).unwrap();
-            let row_bytes = (cols + 7) / 8 * 6;
+            let row_bytes = row_stride(cols);
             assert_eq!(buffer.buffer().len(), rows * 4 + rows * row_bytes);
             assert_eq!(buffer.rows(), rows);
             assert_eq!(buffer.cols(), cols);
             assert_eq!(buffer.element_count(), rows * cols);
             assert_eq!(buffer.row_bytes(), row_bytes);
+        }
+    }
+
+    /// The row stride is 4-byte aligned for every width — the shader's u32
+    /// word reads index rows by whole words, and the C `row_bytes` formula
+    /// must agree bit for bit.
+    #[test]
+    fn row_stride_is_word_aligned() {
+        for cols in [1usize, 5, 8, 9, 12, 16, 17, 31, 64, 96, 128] {
+            let stride = row_stride(cols);
+            assert_eq!(stride % 4, 0, "cols {cols}: stride {stride}");
+            assert!(stride >= (cols + 7) / 8 * 6, "cols {cols}");
         }
     }
 
@@ -353,7 +396,9 @@ mod tests {
         let weights: Vec<f32> = (0..rows * cols)
             .map(|i| ((i * 7 + 3) % 23) as f32 / 11.0 - 1.0)
             .collect();
-        let x: Vec<f32> = (0..cols).map(|i| ((i * 5) % 13) as f32 / 7.0 - 0.9).collect();
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i * 5) % 13) as f32 / 7.0 - 0.9)
+            .collect();
         let buffer = quantize(&weights, rows, cols).unwrap();
         let mut y = vec![0.0f32; rows];
         gemv(buffer.buffer(), rows, cols, &x, &mut y);
@@ -392,17 +437,43 @@ pub(crate) const REGISTRATION: PrecisionRegistration = PrecisionRegistration {
 };
 
 /// Backends registered for this format: the native CPU operators
-/// (load-time quantize + int6×scale gemv). The vulkan arm rides the q6
-/// shader work (queued) — the registry supports the single-backend entry,
-/// and a vulkan+q6 selection fails loudly there instead of silently
-/// degrading.
+/// (load-time quantize + int6×scale gemv) and the vulkan arm — the same
+/// streaming/resident matmul + upload contract q8 and q4 carry (the Q6-KV
+/// storage is a separate item behind its coherence gate).
 const fn precision_backends() -> &'static [(&'static str, PrecisionBackend)] {
-    &[(
-        "native",
-        PrecisionBackend::Native(super::NativeOps {
-            quantize: Some(quantize),
-            gemv: gemv,
-            gemm: Some(gemm),
-        }),
-    )]
+    #[cfg(feature = "vulkan")]
+    {
+        &[
+            (
+                "native",
+                PrecisionBackend::Native(super::NativeOps {
+                    quantize: Some(quantize),
+                    gemv: gemv,
+                    gemm: Some(gemm),
+                }),
+            ),
+            (
+                "vulkan",
+                PrecisionBackend::Vulkan(super::VulkanOps {
+                    quantize: Some(quantize),
+                    matmul_streaming: matmul_streaming,
+                    upload: Some(upload),
+                    matmul_resident: Some(matmul_resident),
+                    weight_format: 6,
+                    shader_env: "CHEETAH_MATMUL_Q6_SPV",
+                }),
+            ),
+        ]
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        &[(
+            "native",
+            PrecisionBackend::Native(super::NativeOps {
+                quantize: Some(quantize),
+                gemv: gemv,
+                gemm: Some(gemm),
+            }),
+        )]
+    }
 }

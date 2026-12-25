@@ -7,7 +7,7 @@
 
 use crate::chat::precision::{self, PrecisionBuffer};
 use crate::color::{self, Color};
-use safetensors::{Dtype, SafeTensors, tensor::TensorView};
+use safetensors::{tensor::TensorView, Dtype, SafeTensors};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fs::File;
@@ -637,13 +637,6 @@ mod cross_backend_tests {
 
         for registration in precision::REGISTRY {
             if registration.kind != PrecisionKind::Quantized {
-                continue;
-            }
-            // q6's vulkan arm rides the q6 shader work (queued): the registry
-            // entry is native-only, and the loud-failure contract means the
-            // vulkan+q6 selection errors at the registry — nothing to
-            // cross-verify yet.
-            if registration.id == "q6" {
                 continue;
             }
             let PrecisionBackend::Native(cpu) = registration.loader_for("native").unwrap() else {
