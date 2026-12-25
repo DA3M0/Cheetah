@@ -113,13 +113,16 @@ additively. Nothing in the engine, the registry, or the serving surface
 predetermines their internals — the domain's tower module and declaration
 parameters carry the difference.
 
-Backends join through the same additive act: `vulkan` proved the shape,
-and the 2.0 series adds the `npu` backend feature (Intel OpenVINO /
-Qualcomm QNN behind the same boundary; the first-vendor pick happens at
-2.0 kick-off, on whichever device is on the bench). Like `vulkan`, it is
-feature-gated and the
-default suites stay byte-identical without the hardware; unlike the
-capability domains it changes where math runs, not what the math is for.
+Backends join through the same additive act: `vulkan` proved the shape.
+The `npu` backend is DELAYED INDEFINITELY (2026-12-26, per directive):
+it is the only backend no CI lane can ever reach, the vendor SDKs
+fragment it into n ports (OpenVINO / QNN / CoreML / RKNN — one graph
+format and op set per vendor), and the static-shape deployment graphs
+the toolchains bake fight cheetah's dynamic execution (the speculative
+verify, the prefix cache, the Ant paging). The Ant affinity model keeps
+the {NPU, unified, disk} topology reserved at zero cost — the re-entry
+condition is a real device in the test fleet AND an SDK whose op
+coverage fits dynamic execution.
 
 ## 6. The v1.5 roadmap — executed as planned (shipped 2026-12-19)
 
