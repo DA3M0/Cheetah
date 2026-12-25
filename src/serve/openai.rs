@@ -246,10 +246,10 @@ fn parse_content(content: &Content) -> Result<(String, Vec<Vec<u8>>), ApiError> 
                             let bytes = base64::engine::general_purpose::STANDARD
                                 .decode(payload)
                                 .map_err(|error| {
-                                    ApiError::bad_request(format!(
-                                        "image_url base64 payload is invalid: {error}"
-                                    ))
-                                })?;
+                                ApiError::bad_request(format!(
+                                    "image_url base64 payload is invalid: {error}"
+                                ))
+                            })?;
                             images.push(bytes);
                             joined.push_str("<image>");
                         }
@@ -566,9 +566,7 @@ pub(crate) fn stop_strings(stop: &Option<StopValue>) -> Vec<String> {
 /// The response_format → the constrained-decoding flag: `json_object`
 /// enables the L5 grammar mask; `text` is the default; `json_schema` rides
 /// a later version.
-pub(crate) fn response_format_json(
-    request: &ChatCompletionRequest,
-) -> Result<bool, ApiError> {
+pub(crate) fn response_format_json(request: &ChatCompletionRequest) -> Result<bool, ApiError> {
     match request
         .response_format
         .as_ref()

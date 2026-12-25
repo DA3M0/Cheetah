@@ -206,13 +206,12 @@ fn load_draft_runtime(path: &Path) -> Result<Box<dyn ModelForward>, String> {
         .to_owned();
     match super::registry::backend_loader_for_architecture(&architecture, "native") {
         Some(super::registry::BackendLoader::Native(loader)) => {
-            let family = super::registry::family_for_architecture(&architecture).ok_or_else(
-                || {
+            let family =
+                super::registry::family_for_architecture(&architecture).ok_or_else(|| {
                     format!(
                         "The draft architecture '{architecture}' registers no family parameters."
                     )
-                },
-            )?;
+                })?;
             loader(
                 model_dir,
                 &config_bytes,
@@ -1667,13 +1666,9 @@ impl Engine {
                         .to_string(),
                 );
             }
-            model
-                .forward_verify(&[0], 0)
-                .map_err(|error| {
-                    format!(
-                        "The loaded backend does not support the verification forward: {error}"
-                    )
-                })?;
+            model.forward_verify(&[0], 0).map_err(|error| {
+                format!("The loaded backend does not support the verification forward: {error}")
+            })?;
             model.clear_cache();
         }
         *self
@@ -1984,9 +1979,7 @@ impl Engine {
         let start_idx = prompt
             .iter()
             .position(|token| *token == spec.image_token_id)
-            .ok_or_else(|| {
-                format!("The prompt carries no {} image token.", spec.image_token_id)
-            })?;
+            .ok_or_else(|| format!("The prompt carries no {} image token.", spec.image_token_id))?;
         // Expand the single image token into the declared grid span; the
         // placement's start_idx refers to the expanded stream.
         let mut expanded = Vec::with_capacity(prompt.len() + span - 1);
@@ -2025,14 +2018,7 @@ impl Engine {
         let template_stops: Vec<String> = serde_json::from_str(&params.additional_stops_json)
             .map_err(|error| format!("Failed to parse template stop markers: {error}"))?;
         stops.extend(template_stops);
-        self.generate_inner(
-            prompt,
-            options,
-            &stops,
-            sink,
-            resident_overrides,
-            None,
-        )
+        self.generate_inner(prompt, options, &stops, sink, resident_overrides, None)
     }
 
     /// The core generation loop.
@@ -2198,7 +2184,9 @@ impl Engine {
             if let (Some(grammar), Some(table)) = (grammar.as_mut(), token_texts.as_deref()) {
                 let text = table.get(token as usize).map(String::as_str).unwrap_or("");
                 if !grammar.feed(text) {
-                    return Err("The JSON constraint was violated by the sampled token.".to_string());
+                    return Err(
+                        "The JSON constraint was violated by the sampled token.".to_string()
+                    );
                 }
             }
             if self.eos_token_ids.contains(&token) {
@@ -2369,11 +2357,8 @@ impl Engine {
             let drafted_this_round = drafted.len();
             for (j, drafted_token) in drafted.iter().enumerate() {
                 let row_start = j * vocab;
-                let verified = greedy_token(
-                    &flat[row_start..row_start + vocab],
-                    &history,
-                    options,
-                )?;
+                let verified =
+                    greedy_token(&flat[row_start..row_start + vocab], &history, options)?;
                 if self.eos_token_ids.contains(&verified) {
                     // The target's own terminator: end without emitting it
                     // (the plain loop breaks before pushing an EOS too).
@@ -2391,11 +2376,8 @@ impl Engine {
             }
             if full_match && !hit_eos {
                 let last = span.len() - 1;
-                let bonus = greedy_token(
-                    &flat[last * vocab..(last + 1) * vocab],
-                    &history,
-                    options,
-                )?;
+                let bonus =
+                    greedy_token(&flat[last * vocab..(last + 1) * vocab], &history, options)?;
                 if self.eos_token_ids.contains(&bonus) {
                     finish_reason = FinishReason::Stop;
                     hit_eos = true;
@@ -3776,7 +3758,9 @@ mod speculative_tests {
 
         let plain_engine = Engine::load(&path, None, 512, None).unwrap();
         let mut context = plain_engine.new_context().unwrap();
-        let mut plain_sink = CaptureSink { text: String::new() };
+        let mut plain_sink = CaptureSink {
+            text: String::new(),
+        };
         let plain = plain_engine
             .generate(
                 &mut context,
@@ -3792,7 +3776,9 @@ mod speculative_tests {
         let spec_engine = Engine::load(&path, None, 512, None).unwrap();
         spec_engine.load_draft(&path).unwrap();
         let mut spec_context = spec_engine.new_context().unwrap();
-        let mut spec_sink = CaptureSink { text: String::new() };
+        let mut spec_sink = CaptureSink {
+            text: String::new(),
+        };
         let spec = spec_engine
             .generate(
                 &mut spec_context,
@@ -3854,13 +3840,11 @@ mod speculative_tests {
             .to_owned();
         // The same native loading path Engine::load runs — load_model itself
         // is the Vulkan/fallback entry and always errors for native.
-        let loader = match crate::chat::registry::backend_loader_for_architecture(
-            &architecture,
-            "native",
-        ) {
-            Some(crate::chat::registry::BackendLoader::Native(loader)) => loader,
-            _ => panic!("the probe architecture has no native backend"),
-        };
+        let loader =
+            match crate::chat::registry::backend_loader_for_architecture(&architecture, "native") {
+                Some(crate::chat::registry::BackendLoader::Native(loader)) => loader,
+                _ => panic!("the probe architecture has no native backend"),
+            };
         let family = crate::chat::registry::family_for_architecture(&architecture)
             .expect("the probe architecture registers family parameters");
         let mut model = loader(
@@ -3871,10 +3855,7 @@ mod speculative_tests {
             family,
         )
         .unwrap();
-        let vocab = model
-            .forward(&[1], 0)
-            .unwrap()
-            .len();
+        let vocab = model.forward(&[1], 0).unwrap().len();
 
         // The verify path: a 4-token span through the chunked machinery.
         model.clear_cache();
@@ -3945,18 +3926,27 @@ mod ppl_tests {
 
     #[test]
     fn perplexity_scores_a_learnable_cycle_near_one() {
-        let mut model = MockModel { vocab: 32, last: None };
+        let mut model = MockModel {
+            vocab: 32,
+            last: None,
+        };
         let corpus: Vec<u32> = (0..100).map(|i| (i % 32) as u32).collect();
         let (nll, scored) = perplexity_over(&mut model, &corpus, 16).unwrap();
         // 7 windows over 100 tokens (6 full + 1 short): 100 - 7 priming.
         assert_eq!(scored, 93);
-        assert!(nll < 0.01, "learnable cycle must score near zero NLL: {nll}");
+        assert!(
+            nll < 0.01,
+            "learnable cycle must score near zero NLL: {nll}"
+        );
         assert!((nll.exp() - 1.0).abs() < 0.01);
     }
 
     #[test]
     fn perplexity_scores_a_scrambled_corpus_high() {
-        let mut model = MockModel { vocab: 32, last: None };
+        let mut model = MockModel {
+            vocab: 32,
+            last: None,
+        };
         // +7 steps never coincide with the +1 continuation the mock favors.
         let corpus: Vec<u32> = (0..100).map(|i| ((i * 7) % 32) as u32).collect();
         let (nll, _) = perplexity_over(&mut model, &corpus, 16).unwrap();
@@ -3970,13 +3960,19 @@ mod ppl_tests {
     fn perplexity_is_deterministic_and_covers_window_boundaries() {
         let corpus: Vec<u32> = (0..100).map(|i| ((i * 7) % 32) as u32).collect();
         let run = |v1: u32| -> (f64, usize) {
-            let mut model = MockModel { vocab: 32, last: Some(v1) };
+            let mut model = MockModel {
+                vocab: 32,
+                last: Some(v1),
+            };
             perplexity_over(&mut model, &corpus, 16).unwrap()
         };
         let a = run(3);
         let b = run(3);
         assert_eq!(a, b, "same corpus must score identically");
-        assert!(a.1 >= 90, "a 100-token corpus at window 16 must cross >= 6 windows");
+        assert!(
+            a.1 >= 90,
+            "a 100-token corpus at window 16 must cross >= 6 windows"
+        );
         // The priming state (v1) must not leak: a different priming changes
         // only the first scored token's context, not the reported count.
         let c = run(9);
@@ -3985,7 +3981,10 @@ mod ppl_tests {
 
     #[test]
     fn perplexity_rejects_degenerate_inputs() {
-        let mut model = MockModel { vocab: 32, last: None };
+        let mut model = MockModel {
+            vocab: 32,
+            last: None,
+        };
         assert!(perplexity_over(&mut model, &[1], 16).is_err());
         assert!(perplexity_over(&mut model, &[1, 2, 3], 1).is_err());
     }

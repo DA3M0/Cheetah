@@ -196,12 +196,7 @@ fn start_value(state: &mut State, stack: &mut Vec<Frame>, number: &mut String, c
 }
 
 /// One char-level transition. Returns false on a grammar violation.
-fn step(
-    state: &mut State,
-    stack: &mut Vec<Frame>,
-    number: &mut String,
-    ch: char,
-) -> bool {
+fn step(state: &mut State, stack: &mut Vec<Frame>, number: &mut String, ch: char) -> bool {
     match &*state {
         State::ValueStart => {
             if is_ws(ch) {
@@ -296,40 +291,36 @@ fn step(
             *state = State::InString { key: *key };
             true
         }
-        State::InNumber => {
-            match ch {
-                c if c.is_ascii_digit() => {
-                    number.push(c);
-                    true
-                }
-                '.' if !number.contains('.') && !number.contains(['e', 'E']) => {
-                    number.push('.');
-                    true
-                }
-                'e' | 'E' if !number.contains(['e', 'E']) => {
-                    number.push(ch);
-                    true
-                }
-                '+' | '-'
-                    if number.ends_with('e') || number.ends_with('E') =>
-                {
-                    number.push(ch);
-                    true
-                }
-                _ => {
-                    if !valid_number(number) {
-                        return false;
-                    }
-                    number.clear();
-                    match stack.last() {
-                        Some(Frame::Object) => *state = State::ObjectValueDone,
-                        Some(Frame::Array) => *state = State::ArrayValueDone,
-                        None => *state = State::Done,
-                    }
-                    step(state, stack, number, ch)
-                }
+        State::InNumber => match ch {
+            c if c.is_ascii_digit() => {
+                number.push(c);
+                true
             }
-        }
+            '.' if !number.contains('.') && !number.contains(['e', 'E']) => {
+                number.push('.');
+                true
+            }
+            'e' | 'E' if !number.contains(['e', 'E']) => {
+                number.push(ch);
+                true
+            }
+            '+' | '-' if number.ends_with('e') || number.ends_with('E') => {
+                number.push(ch);
+                true
+            }
+            _ => {
+                if !valid_number(number) {
+                    return false;
+                }
+                number.clear();
+                match stack.last() {
+                    Some(Frame::Object) => *state = State::ObjectValueDone,
+                    Some(Frame::Array) => *state = State::ArrayValueDone,
+                    None => *state = State::Done,
+                }
+                step(state, stack, number, ch)
+            }
+        },
         State::InLiteral { expected } => {
             let expected_chars: Vec<char> = expected.chars().collect();
             if expected_chars.first() == Some(&ch) {
@@ -523,11 +514,7 @@ mod tests {
             grammar.feed(chunk);
         }
         assert!(grammar.is_done());
-        let token_texts = vec![
-            "x".to_string(),
-            "<|im_end|>".to_string(),
-            "{".to_string(),
-        ];
+        let token_texts = vec!["x".to_string(), "<|im_end|>".to_string(), "{".to_string()];
         let stops: std::collections::HashSet<u32> = [1u32].into_iter().collect();
         let mut logits = vec![1.0f32; 3];
         grammar.mask_logits(&mut logits, &token_texts, &stops);

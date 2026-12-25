@@ -86,8 +86,7 @@ fn run(args: Vec<String>) -> Result<(), RunError> {
         "load" | "inspect" => run_inspect_command(&args[1..]),
         "init" | "prepare" => run_init_command(&args[1..]),
         "chat" => {
-            let (path, options, context_options, mcp_options) =
-                cli::parse_chat_args(&args[1..])?;
+            let (path, options, context_options, mcp_options) = cli::parse_chat_args(&args[1..])?;
             run_chat(&path, options, context_options, mcp_options)
         }
         "context" => {
@@ -100,8 +99,7 @@ fn run(args: Vec<String>) -> Result<(), RunError> {
         }
         "ppl" => run_ppl_command(&args[1..]),
         value if !value.starts_with('-') => {
-            let (path, options, context_options, mcp_options) =
-                cli::parse_chat_args(&args)?;
+            let (path, options, context_options, mcp_options) = cli::parse_chat_args(&args)?;
             run_chat(&path, options, context_options, mcp_options)
         }
         other => Err(RunError::usage(format!(
@@ -175,8 +173,10 @@ fn run_init_command(args: &[String]) -> Result<(), RunError> {
         if candidate.contains('/') {
             // Not a local directory but shaped like a Hugging Face repo id —
             // download into the cache, then run the local flow on it.
-            let cache =
-                runtime(crate::hub::download_repo(&candidate, endpoint_override.as_deref()))?;
+            let cache = runtime(crate::hub::download_repo(
+                &candidate,
+                endpoint_override.as_deref(),
+            ))?;
             source = cache;
         }
     }
@@ -291,7 +291,6 @@ fn write_report(path: &Path, report: &str) -> Result<(), RunError> {
         ))
     })
 }
-
 
 /// Entry point for the chat subcommand (and the legacy bare-model form):
 /// resolves Ant settings, restores/creates the conversation archive, and

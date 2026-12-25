@@ -931,15 +931,15 @@ pub mod vulkan {
     use std::sync::Mutex;
 
     static VULKAN_LOCK: Mutex<()> = Mutex::new(());
-/// Substrate lease count: every `initialize()` takes one lease, every
-/// `shutdown()` releases one — the backend is torn down only when the last
-/// lease holder releases. Parallel test threads (and any in-process caller)
-/// therefore never tear the substrate out from under each other; before the
-/// lease protocol, one test's shutdown cleared `g_vulkan.initialized` while
-/// another thread was mid-forward, producing random
-/// "vk_matmul called before successful initialization" failures under
-/// parallel test runs (reported on Intel Arc Pro 140T / Mesa ANV).
-static SUBSTRATE_LEASES: Mutex<usize> = Mutex::new(0);
+    /// Substrate lease count: every `initialize()` takes one lease, every
+    /// `shutdown()` releases one — the backend is torn down only when the last
+    /// lease holder releases. Parallel test threads (and any in-process caller)
+    /// therefore never tear the substrate out from under each other; before the
+    /// lease protocol, one test's shutdown cleared `g_vulkan.initialized` while
+    /// another thread was mid-forward, producing random
+    /// "vk_matmul called before successful initialization" failures under
+    /// parallel test runs (reported on Intel Arc Pro 140T / Mesa ANV).
+    static SUBSTRATE_LEASES: Mutex<usize> = Mutex::new(0);
 
     unsafe extern "C" {
         // Initializes the C Vulkan backend (device selection + memory pool).
@@ -1424,8 +1424,7 @@ static SUBSTRATE_LEASES: Mutex<usize> = Mutex::new(0);
         source: *const c_void,
         bytes: usize,
     ) -> Result<(), String> {
-        let result =
-            unsafe { vk_batch_kv_append(destination, destination_offset, source, bytes) };
+        let result = unsafe { vk_batch_kv_append(destination, destination_offset, source, bytes) };
         check_native_result(result, "Vulkan batch KV append")
     }
 
@@ -1437,9 +1436,7 @@ static SUBSTRATE_LEASES: Mutex<usize> = Mutex::new(0);
         }
         let pointer = unsafe { vk_alloc_vram(bytes) };
         if pointer.is_null() {
-            return Err(
-                "Vulkan pool allocation failed; see the native diagnostic above.".into(),
-            );
+            return Err("Vulkan pool allocation failed; see the native diagnostic above.".into());
         }
         Ok(pointer)
     }
@@ -2405,8 +2402,7 @@ static SUBSTRATE_LEASES: Mutex<usize> = Mutex::new(0);
             assert!((gated[0]).abs() < 1e-6);
             assert!((gated[1] - 3.0 / (1.0 + (-1.0f32).exp())).abs() < 1e-5);
 
-            let (query, keys) =
-                rotary(&[1.0, 0.0], &[1.0, 0.0], 1, 1, 1, 1, 2, 2, &[1.0]).unwrap();
+            let (query, keys) = rotary(&[1.0, 0.0], &[1.0, 0.0], 1, 1, 1, 1, 2, 2, &[1.0]).unwrap();
             assert!((query[0] - 1.0f32.cos()).abs() < 1e-5);
             assert!((query[1] - 1.0f32.sin()).abs() < 1e-5);
             assert!((keys[0] - query[0]).abs() < 1e-6);
@@ -2463,7 +2459,9 @@ mod substrate_lease_tests {
     #[test]
     fn concurrent_leases_keep_the_substrate_up() {
         if std::env::var("CHEETAH_TEST_VULKAN_LEASES").is_err() {
-            eprintln!("skipping (set CHEETAH_TEST_VULKAN_LEASES=1 to run the substrate lease stress test)");
+            eprintln!(
+                "skipping (set CHEETAH_TEST_VULKAN_LEASES=1 to run the substrate lease stress test)"
+            );
             return;
         }
         crate::native::vulkan::initialize().expect("initial lease");
@@ -2515,10 +2513,6 @@ mod substrate_lease_tests {
     }
 }
 
-
-
-
-
 #[cfg(all(test, feature = "vulkan"))]
 mod kv_isolate {
     use crate::native::vulkan;
@@ -2550,7 +2544,10 @@ mod kv_isolate {
             std::ptr::copy_nonoverlapping(values.as_ptr(), a_values.cast::<f32>(), values.len());
         }
         eprintln!("KVISO attention_device");
-        let out = vulkan::attention_device(&query, a_keys, a_values, 1, 0, 1, q_heads, kv_heads, head_dim, 64).unwrap();
+        let out = vulkan::attention_device(
+            &query, a_keys, a_values, 1, 0, 1, q_heads, kv_heads, head_dim, 64,
+        )
+        .unwrap();
         eprintln!("KVISO out[0..2]={:?} (expect ~[-0.43, 0.62])", &out[..2]);
         assert!(out.iter().all(|v| v.is_finite()));
         vulkan::pool_free(a_keys);

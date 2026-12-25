@@ -86,8 +86,7 @@ impl<B: EmbeddingSpliceBackbone + Clone + 'static> ModelForward for MultimodalRu
         let mut placement_index = 0usize;
         let mut token_index = 0usize;
         while token_index < tokens.len() {
-            if placement_index < images.len() && images[placement_index].start_idx == token_index
-            {
+            if placement_index < images.len() && images[placement_index].start_idx == token_index {
                 let placement = &images[placement_index];
                 let count = placement.grid_h * placement.grid_w;
                 if tokens[token_index] != self.spec.image_token_id {

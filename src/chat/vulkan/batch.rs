@@ -33,8 +33,8 @@ pub(crate) fn device_test_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-use crate::chat::precision;
 use super::weights::{Linear, WeightData};
+use crate::chat::precision;
 use crate::native::vulkan as vk;
 
 /// Pipeline codes for [`Batch::dispatch`] (mirror cheetah_vulkan.h).
@@ -124,11 +124,12 @@ impl Span {
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
-
 }
 
 fn ceil_div(numerator: usize, denominator: usize) -> u32 {
-    (numerator.div_ceil(denominator)).try_into().unwrap_or(u32::MAX)
+    (numerator.div_ceil(denominator))
+        .try_into()
+        .unwrap_or(u32::MAX)
 }
 
 /// A recording batch. Dropping it without [`Batch::end`] discards the
@@ -184,11 +185,7 @@ impl Batch {
     }
 
     /// Registers a post-fence device -> host copy of `source`.
-    pub(crate) fn readback(
-        &mut self,
-        source: &Span,
-        host: &mut [f32],
-    ) -> Result<(), String> {
+    pub(crate) fn readback(&mut self, source: &Span, host: &mut [f32]) -> Result<(), String> {
         if host.len() * 4 != source.bytes {
             return Err(format!(
                 "Batch readback length mismatch: span {} bytes, host {} bytes.",
@@ -362,7 +359,12 @@ impl Batch {
                     device: std::ptr::null_mut(),
                     handle: 0,
                     host: weight_ptr.cast_mut(),
-                    bytes: width * if weight_format == WEIGHT_FORMAT_F32 { 4 } else { 2 },
+                    bytes: width
+                        * if weight_format == WEIGHT_FORMAT_F32 {
+                            4
+                        } else {
+                            2
+                        },
                 },
                 Span::empty(),
                 Span::empty(),
@@ -398,7 +400,11 @@ impl Batch {
         if weight_elements != width || bias_elements != width || weight_format != bias_format {
             return Err("Batch LayerNorm weight/bias shapes or dtypes do not match.".into());
         }
-        let element_size = if weight_format == WEIGHT_FORMAT_F32 { 4 } else { 2 };
+        let element_size = if weight_format == WEIGHT_FORMAT_F32 {
+            4
+        } else {
+            2
+        };
         let output = self.alloc_f32(rows * width)?;
         let epsilon_bits = epsilon.to_bits();
         let parameters = [
@@ -445,21 +451,31 @@ impl Batch {
     }
 
     /// Two-operand elementwise shader behind add / silu_mul / gelu_mul.
-    fn elementwise(
-        &mut self,
-        operation: u32,
-        a: &Span,
-        b: &Span,
-    ) -> Result<Span, String> {
+    fn elementwise(&mut self, operation: u32, a: &Span, b: &Span) -> Result<Span, String> {
         if a.bytes != b.bytes || a.bytes % 4 != 0 {
             return Err("Batch elementwise operands must have equal float lengths.".into());
         }
         let output = self.alloc_f32(a.bytes / 4)?;
-        let parameters = [operation, (a.bytes / 4).try_into().unwrap_or(u32::MAX), 0, 0, 0, 0, 0, 0];
+        let parameters = [
+            operation,
+            (a.bytes / 4).try_into().unwrap_or(u32::MAX),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
         self.dispatch(
             PIPELINE_QWEN,
             &parameters,
-            [a.clone(), b.clone(), Span::empty(), Span::empty(), Span::empty()],
+            [
+                a.clone(),
+                b.clone(),
+                Span::empty(),
+                Span::empty(),
+                Span::empty(),
+            ],
             [
                 Span::empty(),
                 Span::empty(),
@@ -721,7 +737,13 @@ impl Batch {
         self.dispatch(
             PIPELINE_QWEN,
             &parameters,
-            [ids_span, table.clone(), Span::empty(), Span::empty(), Span::empty()],
+            [
+                ids_span,
+                table.clone(),
+                Span::empty(),
+                Span::empty(),
+                Span::empty(),
+            ],
             [
                 Span::empty(),
                 Span::empty(),
@@ -747,7 +769,11 @@ impl Batch {
         if bias_elements != period {
             return Err("Batch bias length does not match the period.".into());
         }
-        let element_size = if bias_format == WEIGHT_FORMAT_F32 { 4 } else { 2 };
+        let element_size = if bias_format == WEIGHT_FORMAT_F32 {
+            4
+        } else {
+            2
+        };
         let output = self.alloc_f32(total_count)?;
         let parameters = [
             9u32,
@@ -831,7 +857,13 @@ impl Batch {
                 self.dispatch(
                     PIPELINE_MATMUL_BF16,
                     &parameters,
-                    [input_span, weight_span, Span::empty(), Span::empty(), Span::empty()],
+                    [
+                        input_span,
+                        weight_span,
+                        Span::empty(),
+                        Span::empty(),
+                        Span::empty(),
+                    ],
                     [
                         Span::empty(),
                         Span::empty(),
@@ -859,7 +891,13 @@ impl Batch {
                 self.dispatch(
                     PIPELINE_MATMUL_QUANT_BASE + ops.weight_format,
                     &parameters,
-                    [input_span, weight_span, Span::empty(), Span::empty(), Span::empty()],
+                    [
+                        input_span,
+                        weight_span,
+                        Span::empty(),
+                        Span::empty(),
+                        Span::empty(),
+                    ],
                     [
                         Span::empty(),
                         Span::empty(),
@@ -890,7 +928,9 @@ impl Batch {
         rows: usize,
     ) -> Result<Span, String> {
         match &linear.bias {
-            Some(bias) => self.bias_add(values, bias, rows * linear.output_size, linear.output_size),
+            Some(bias) => {
+                self.bias_add(values, bias, rows * linear.output_size, linear.output_size)
+            }
             None => Ok(values.clone()),
         }
     }

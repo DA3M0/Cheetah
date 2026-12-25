@@ -154,7 +154,7 @@ fn llava_native_loader(
 /// The ultimate cross-check (Part E6): the COMPLETE llava forward — tower →
 /// projector → scatter → qwen2 decoder — against the transformers fp32
 /// reference over the same token stream and image
-/// (parity/llava_full_logits_fixture.py). Env-gated: CHEETAH_TEST_LLAVA=1
+/// (scripts/parity/llava_full_logits_fixture.py). Env-gated: CHEETAH_TEST_LLAVA=1
 /// with the fixture prefix (default /tmp/llava_full) and the prepared model
 /// directory.
 #[cfg(all(test, feature = "image"))]
@@ -165,7 +165,7 @@ mod full_model_parity {
     #[test]
     fn image_forward_matches_transformers_logits() {
         if std::env::var("CHEETAH_TEST_LLAVA").is_err() {
-            eprintln!("SKIP: CHEETAH_TEST_LLAVA not set — generate the fixture with parity/llava_full_logits_fixture.py and prepare the model first");
+            eprintln!("SKIP: CHEETAH_TEST_LLAVA not set — generate the fixture with scripts/parity/llava_full_logits_fixture.py and prepare the model first");
             return;
         }
         // The reference runs f32 KV; the engine's Q8-KV default is a

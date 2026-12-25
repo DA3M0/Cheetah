@@ -122,10 +122,7 @@ impl std::fmt::Display for RunError {
 /// overrides from defaults.
 pub fn parse_chat_args(
     args: &[String],
-) -> Result<
-    (PathBuf, ChatOptions, ContextCliOptions, McpCliOptions),
-    RunError,
-> {
+) -> Result<(PathBuf, ChatOptions, ContextCliOptions, McpCliOptions), RunError> {
     let mut path = None;
     let mut options = ChatOptions::default();
     let mut context = ContextCliOptions::default();
@@ -666,7 +663,6 @@ fn parse_text_option(args: &[String], index: usize, option: &str) -> Result<Stri
         ))
     })
 }
-
 
 /// MCP (`--mcp-server` / `--mcp-config`) options shared by chat and serve.
 /// Raw strings live here; the MCP registry resolves them into live server

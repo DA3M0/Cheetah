@@ -345,7 +345,7 @@ impl DecoderConfig {
             profiles: &[],
             extra_config_json: "",
             max_position_embeddings: None,
-        moe_layout: MoEExpertLayout::MIXTRAL,
+            moe_layout: MoEExpertLayout::MIXTRAL,
             features: DenseFeatures::default(),
         });
 
@@ -353,14 +353,12 @@ impl DecoderConfig {
         // anchors the derived hidden size (columns) and vocabulary (rows) when
         // config.json omits them.
         let embed_unit = format!("{}.embed_tokens.weight", family.unit_prefix);
-        let embed_shape = store
-            .unit_shape(&embed_unit)
-            .ok_or_else(|| {
-                format!(
-                    "Native backend: units manifest has no embedding tensor ({}).",
-                    embed_unit
-                )
-            })?;
+        let embed_shape = store.unit_shape(&embed_unit).ok_or_else(|| {
+            format!(
+                "Native backend: units manifest has no embedding tensor ({}).",
+                embed_unit
+            )
+        })?;
         if embed_shape.len() != 2 {
             return Err("Native backend: unexpected embedding shape in the units manifest.".into());
         }
@@ -406,13 +404,18 @@ impl DecoderConfig {
         // match the checkpoint's expert naming. When the config declares
         // routed experts and the family layout's router unit is absent, probe
         // the known layouts until one's router exists in the store.
-        if store.unit_shape(&moe_layout.router_unit(&layer_probe_prefix)).is_none()
+        if store
+            .unit_shape(&moe_layout.router_unit(&layer_probe_prefix))
+            .is_none()
             && field_u("num_local_experts").unwrap_or(0) > 0
         {
             const KNOWN: &[MoEExpertLayout] =
                 &[MoEExpertLayout::MIXTRAL, MoEExpertLayout::QWEN3_MOE];
             for layout in KNOWN {
-                if store.unit_shape(&layout.router_unit(&layer_probe_prefix)).is_some() {
+                if store
+                    .unit_shape(&layout.router_unit(&layer_probe_prefix))
+                    .is_some()
+                {
                     moe_layout = *layout;
                     expert_gate_unit =
                         moe_layout.expert_unit(&layer_probe_prefix, 0, moe_layout.gate);
@@ -429,21 +432,21 @@ impl DecoderConfig {
         let intermediate_size = field_u("moe_intermediate_size")
             .or_else(|| field_u("intermediate_size"))
             .unwrap_or_else(|| {
-            store
-                .unit_shape(&format!("{layer0_prefix}mlp.gate_proj.weight"))
-                .map(|shape| shape[0])
-                // phi names its MLP projections fc1/fc2; fc1's rows carry the
-                // intermediate size.
-                .or_else(|| {
-                    store
-                        .unit_shape(&format!("{layer0_prefix}mlp.fc1.weight"))
-                        .map(|shape| shape[0])
-                })
-                // Sparse feed-forward: a sparse layer has no `mlp.*` units, so
-                // the first expert's gate row carries the intermediate size.
-                .or_else(|| store.unit_shape(&expert_gate_unit).map(|shape| shape[0]))
-                .unwrap_or(0)
-        });
+                store
+                    .unit_shape(&format!("{layer0_prefix}mlp.gate_proj.weight"))
+                    .map(|shape| shape[0])
+                    // phi names its MLP projections fc1/fc2; fc1's rows carry the
+                    // intermediate size.
+                    .or_else(|| {
+                        store
+                            .unit_shape(&format!("{layer0_prefix}mlp.fc1.weight"))
+                            .map(|shape| shape[0])
+                    })
+                    // Sparse feed-forward: a sparse layer has no `mlp.*` units, so
+                    // the first expert's gate row carries the intermediate size.
+                    .or_else(|| store.unit_shape(&expert_gate_unit).map(|shape| shape[0]))
+                    .unwrap_or(0)
+            });
         if intermediate_size == 0 {
             return Err(
                 "Native backend: cannot resolve the intermediate size from config.json or the units manifest."
@@ -454,8 +457,8 @@ impl DecoderConfig {
         // layer-wide count. Per-token `num_experts_per_tok` is config-only —
         // tensor shapes cannot carry it — so a sparse manifest without it fails
         // loudly instead of silently taking the dense feed-forward path.
-        let num_local_experts =
-            field_u("num_local_experts").unwrap_or_else(|| count_layer_experts(store, &moe_layout, family.unit_prefix));
+        let num_local_experts = field_u("num_local_experts")
+            .unwrap_or_else(|| count_layer_experts(store, &moe_layout, family.unit_prefix));
         let num_experts_per_tok = field_u("num_experts_per_tok").unwrap_or(0);
         if num_local_experts > 0 && num_experts_per_tok == 0 {
             return Err(format!(
@@ -503,7 +506,8 @@ impl DecoderConfig {
                         original_max_position: obj
                             .get("original_max_position_embeddings")
                             .and_then(Value::as_u64)
-                            .unwrap_or(8192) as usize,
+                            .unwrap_or(8192)
+                            as usize,
                     },
                     other => {
                         return Err(format!(
@@ -614,19 +618,19 @@ impl DecoderConfig {
             vocab_size,
             rms_eps: field_f("rms_norm_eps").unwrap_or(family.rms_norm_eps) as f32,
             rope_theta: field_f("rope_theta")
-            .or_else(|| {
-                // transformers ≥ 5 nests the rope settings under
-                // `rope_parameters` (the flat `rope_theta` disappears) — the
-                // absence falls back to the nested field before the family
-                // constant. The mistral family's 10k default coinciding with
-                // the transformers 4-era exports masked this for mistral;
-                // qwen2's 1M default exposed it (the HF-parity bisect,
-                // 2026-12-24).
-                raw.and_then(|value| value.get("rope_parameters"))
-                    .and_then(|rope| rope.get("rope_theta"))
-                    .and_then(Value::as_f64)
-            })
-            .unwrap_or(family.rope_theta) as f32,
+                .or_else(|| {
+                    // transformers ≥ 5 nests the rope settings under
+                    // `rope_parameters` (the flat `rope_theta` disappears) — the
+                    // absence falls back to the nested field before the family
+                    // constant. The mistral family's 10k default coinciding with
+                    // the transformers 4-era exports masked this for mistral;
+                    // qwen2's 1M default exposed it (the HF-parity bisect,
+                    // 2026-12-24).
+                    raw.and_then(|value| value.get("rope_parameters"))
+                        .and_then(|rope| rope.get("rope_theta"))
+                        .and_then(Value::as_f64)
+                })
+                .unwrap_or(family.rope_theta) as f32,
             rope_scaling,
             tie_word_embeddings: field_b("tie_word_embeddings")
                 .unwrap_or(family.tie_word_embeddings),
@@ -1007,7 +1011,7 @@ mod forward_tests {
             layer_types: None,
             num_local_experts: 0,
             num_experts_per_tok: 0,
-        moe_layout: MoEExpertLayout::MIXTRAL,
+            moe_layout: MoEExpertLayout::MIXTRAL,
             features: DenseFeatures::default(),
         }
     }
@@ -1551,7 +1555,7 @@ mod forward_tests {
             layer_types: None,
             num_local_experts: 0,
             num_experts_per_tok: 0,
-        moe_layout: MoEExpertLayout::MIXTRAL,
+            moe_layout: MoEExpertLayout::MIXTRAL,
             features: DenseFeatures {
                 layer_norm: true,
                 parallel_residual: true,
@@ -2054,7 +2058,11 @@ mod forward_tests {
         spec.forward(&[1, 2, 3, 4], 0).unwrap();
         let flat = spec.forward_verify(&[5, 6, 7], 4).unwrap();
         let vocab = flat.len() / 3;
-        assert_eq!(flat.len(), 3 * vocab, "verify 应返回 [n, vocab] 的平铺 logits");
+        assert_eq!(
+            flat.len(),
+            3 * vocab,
+            "verify 应返回 [n, vocab] 的平铺 logits"
+        );
 
         // 逐位置对照：同一上下文，逐 token 前向。
         let mut per = LlamaNative::with_store(cfg, Arc::clone(&fixture.store));
@@ -2338,8 +2346,7 @@ mod forward_tests {
             );
 
             // 非零 offset：前 5 个位置逐位置 prefill 后，其余以 chunk=8 批量续算。
-            let mut prefix_then_chunk =
-                MixtralNative::with_store(cfg, Arc::clone(&fixture.store));
+            let mut prefix_then_chunk = MixtralNative::with_store(cfg, Arc::clone(&fixture.store));
             for (index, &token) in tokens[..5].iter().enumerate() {
                 prefix_then_chunk.forward(&[token], index).unwrap();
             }
@@ -2369,7 +2376,11 @@ mod forward_tests {
         spec.forward(&[1, 2, 3, 4], 0).unwrap();
         let flat = spec.forward_verify(&[5, 6, 7], 4).unwrap();
         let vocab = flat.len() / 3;
-        assert_eq!(flat.len(), 3 * vocab, "verify 应返回 [n, vocab] 的平铺 logits");
+        assert_eq!(
+            flat.len(),
+            3 * vocab,
+            "verify 应返回 [n, vocab] 的平铺 logits"
+        );
 
         // 逐位置对照：同一上下文，逐 token 前向。
         let mut per = make(cfg(), Arc::clone(&fixture.store));
@@ -2552,9 +2563,7 @@ mod forward_tests {
                 let values: Vec<f32> = weight[row * cols * 2..(row + 1) * cols * 2]
                     .chunks_exact(2)
                     .map(|pair| {
-                        f32::from_bits(
-                            (u16::from_le_bytes([pair[0], pair[1]]) as u32) << 16,
-                        )
+                        f32::from_bits((u16::from_le_bytes([pair[0], pair[1]]) as u32) << 16)
                     })
                     .collect();
                 let absmax = values.iter().fold(0f32, |m, v| m.max(v.abs()));
@@ -2695,9 +2704,7 @@ mod forward_tests {
                 .unwrap();
             embeddings.extend_from_slice(&row);
         }
-        let embedded = runtime
-            .forward_embedded_impl(&embeddings, 0, 2)
-            .unwrap();
+        let embedded = runtime.forward_embedded_impl(&embeddings, 0, 2).unwrap();
         assert_eq!(direct, embedded, "the spliced stream must be bit-exact");
     }
 

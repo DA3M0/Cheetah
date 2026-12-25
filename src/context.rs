@@ -597,8 +597,7 @@ pub(crate) fn default_data_directory() -> Result<PathBuf, String> {
             return Ok(PathBuf::from(home).join(".local/share"));
         }
     }
-    Err("Unable to determine the data directory (set XDG_DATA_HOME or HOME)."
-        .to_string())
+    Err("Unable to determine the data directory (set XDG_DATA_HOME or HOME).".to_string())
 }
 
 fn default_context_directory() -> Result<PathBuf, String> {

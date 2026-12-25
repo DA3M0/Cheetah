@@ -233,12 +233,15 @@ impl VulkanTransformerConfig {
             .transpose()
             .map_err(|_| "sliding_window_pattern does not fit usize.".to_string())?
             .unwrap_or(0);
-        let layer_types = raw.get("layer_types").and_then(Value::as_array).map(|entries| {
-            entries
-                .iter()
-                .map(|entry| entry.as_str() != Some("full_attention"))
-                .collect()
-        });
+        let layer_types = raw
+            .get("layer_types")
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| entry.as_str() != Some("full_attention"))
+                    .collect()
+            });
         let activation = match raw.get("hidden_act").and_then(Value::as_str) {
             Some("silu") => Activation::Silu,
             Some("gelu") => Activation::Gelu,
@@ -276,7 +279,8 @@ impl VulkanTransformerConfig {
                         original_max_position: obj
                             .get("original_max_position_embeddings")
                             .and_then(Value::as_u64)
-                            .unwrap_or(8192) as usize,
+                            .unwrap_or(8192)
+                            as usize,
                     },
                     other => {
                         return Err(format!(
@@ -450,9 +454,8 @@ mod tests {
         assert_eq!(config.window_for_layer(5), 0);
 
         // Explicit layer_types override the pattern (true = sliding).
-        raw_pattern["layer_types"] = serde_json::json!(
-            ["sliding_attention", "full_attention", "sliding_attention"]
-        );
+        raw_pattern["layer_types"] =
+            serde_json::json!(["sliding_attention", "full_attention", "sliding_attention"]);
         let config = VulkanTransformerConfig::from_raw(&raw_pattern, features).unwrap();
         assert_eq!(config.window_for_layer(0), 32);
         assert_eq!(config.window_for_layer(1), 0);

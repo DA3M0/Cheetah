@@ -391,8 +391,7 @@ fn compile_vulkan(shaders: &[ShaderSource]) {
             .arg("-o")
             .arg(&output_path)
             .status();
-        match status
-        {
+        match status {
             Ok(status) if status.success() => {
                 compiled.insert(shader.name.clone());
                 if let Some(define) = shader.c_define {

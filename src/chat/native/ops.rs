@@ -586,9 +586,7 @@ fn gemm_row_block_q8(
             ]);
             let codes = unsafe {
                 std::slice::from_raw_parts(
-                    weight[head_bytes + row * row_bytes..]
-                        .as_ptr()
-                        .cast::<i8>(),
+                    weight[head_bytes + row * row_bytes..].as_ptr().cast::<i8>(),
                     cols,
                 )
             };
@@ -611,8 +609,7 @@ fn gemm_row_block_q8(
 fn dot_row_i8_multi(codes: &[i8], x: &[f32], token_start: usize, token_count: usize) -> [f32; 4] {
     #[cfg(target_arch = "x86_64")]
     {
-        if has_avx2()
-        {
+        if has_avx2() {
             // SAFETY: guarded by the runtime feature detection above.
             unsafe {
                 return dot_row_i8_avx2_multi(codes, x, token_start, token_count);
@@ -645,9 +642,21 @@ pub(crate) fn dense_attention_noncausal(
     let tokens = tokens as usize;
     let heads = heads as usize;
     let head_dim = head_dim as usize;
-    assert_eq!(q.len(), tokens * heads * head_dim, "dense attention q width");
-    assert_eq!(k.len(), tokens * heads * head_dim, "dense attention k width");
-    assert_eq!(v.len(), tokens * heads * head_dim, "dense attention v width");
+    assert_eq!(
+        q.len(),
+        tokens * heads * head_dim,
+        "dense attention q width"
+    );
+    assert_eq!(
+        k.len(),
+        tokens * heads * head_dim,
+        "dense attention k width"
+    );
+    assert_eq!(
+        v.len(),
+        tokens * heads * head_dim,
+        "dense attention v width"
+    );
     assert_eq!(
         out.len(),
         tokens * heads * head_dim,
@@ -774,8 +783,7 @@ unsafe fn dot_row_i8_avx2_multi(
         for (index, slot) in totals.iter_mut().enumerate().take(token_count) {
             let token = token_start + index;
             for (code_index, code) in tail_codes.iter().enumerate() {
-                *slot += *code as f32
-                    * x[token * codes.len() + full.len() * 32 + code_index];
+                *slot += *code as f32 * x[token * codes.len() + full.len() * 32 + code_index];
             }
         }
         totals
@@ -798,8 +806,7 @@ fn dot_row_bf16_multi_fused(
 ) {
     #[cfg(target_arch = "x86_64")]
     {
-        if has_avx2()
-        {
+        if has_avx2() {
             // SAFETY: guarded by the runtime feature detection above.
             unsafe {
                 return dot_row_bf16_avx2_multi(row, x, token_start, token_count, out);
@@ -1044,47 +1051,33 @@ unsafe fn dot_i8_f32_avx2(codes: &[i8], x: &[f32]) -> f32 {
 #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 unsafe fn dot_row_bf16_avx512(row: &[u8], x: &[f32]) -> f32 {
     unsafe {
-    use std::arch::x86_64::*;
+        use std::arch::x86_64::*;
 
-    let (full, _tail) = row.as_chunks::<64>(); // 64 bytes = 32 bf16
-    let (mut a0, mut a1) = (_mm512_setzero_ps(), _mm512_setzero_ps());
-    for (index, chunk) in full.iter().enumerate() {
-        let w = _mm512_loadu_si512(chunk.as_ptr() as *const _);
-        let lo = _mm512_castsi512_si256(w);
-        let hi = _mm512_extracti64x4_epi64::<1>(w);
-        let base = index * 32;
-        // Widen each 256-bit half into a 512-bit f32 vector, then FMA it
-        // against ITS OWN aligned 16-element x window — lo pairs with
-        // x[base..base+16], hi with x[base+16..base+32].
-        let f_lo = _mm512_castsi512_ps(_mm512_slli_epi32(
-            _mm512_cvtepu16_epi32(lo),
-            16,
-        ));
-        let f_hi = _mm512_castsi512_ps(_mm512_slli_epi32(
-            _mm512_cvtepu16_epi32(hi),
-            16,
-        ));
-        a0 = _mm512_fmadd_ps(
-            f_lo,
-            _mm512_loadu_ps(x.as_ptr().add(base)),
-            a0,
-        );
-        a1 = _mm512_fmadd_ps(
-            f_hi,
-            _mm512_loadu_ps(x.as_ptr().add(base + 16)),
-            a1,
-        );
-    }
-    let mut total = _mm512_reduce_add_ps(a0) + _mm512_reduce_add_ps(a1);
-    let tail_bytes = &row[full.len() * 64..];
-    let mut index = full.len() * 32;
-    for pair in tail_bytes.chunks(2) {
-        if pair.len() == 2 {
-            total += widen_bf16(pair[0], pair[1]) * x[index];
+        let (full, _tail) = row.as_chunks::<64>(); // 64 bytes = 32 bf16
+        let (mut a0, mut a1) = (_mm512_setzero_ps(), _mm512_setzero_ps());
+        for (index, chunk) in full.iter().enumerate() {
+            let w = _mm512_loadu_si512(chunk.as_ptr() as *const _);
+            let lo = _mm512_castsi512_si256(w);
+            let hi = _mm512_extracti64x4_epi64::<1>(w);
+            let base = index * 32;
+            // Widen each 256-bit half into a 512-bit f32 vector, then FMA it
+            // against ITS OWN aligned 16-element x window — lo pairs with
+            // x[base..base+16], hi with x[base+16..base+32].
+            let f_lo = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(lo), 16));
+            let f_hi = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(hi), 16));
+            a0 = _mm512_fmadd_ps(f_lo, _mm512_loadu_ps(x.as_ptr().add(base)), a0);
+            a1 = _mm512_fmadd_ps(f_hi, _mm512_loadu_ps(x.as_ptr().add(base + 16)), a1);
         }
-        index += 1;
-    }
-    total
+        let mut total = _mm512_reduce_add_ps(a0) + _mm512_reduce_add_ps(a1);
+        let tail_bytes = &row[full.len() * 64..];
+        let mut index = full.len() * 32;
+        for pair in tail_bytes.chunks(2) {
+            if pair.len() == 2 {
+                total += widen_bf16(pair[0], pair[1]) * x[index];
+            }
+            index += 1;
+        }
+        total
     }
 }
 
@@ -1100,37 +1093,37 @@ unsafe fn dot_row_bf16_avx512(row: &[u8], x: &[f32]) -> f32 {
 #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 unsafe fn dot_i8_f32_avx512(codes: &[i8], x: &[f32]) -> f32 {
     unsafe {
-    use std::arch::x86_64::*;
+        use std::arch::x86_64::*;
 
-    let (full, tail) = codes.as_chunks::<64>();
-    let (mut a0, mut a1, mut a2, mut a3) = (
-        _mm512_setzero_ps(),
-        _mm512_setzero_ps(),
-        _mm512_setzero_ps(),
-        _mm512_setzero_ps(),
-    );
-    for (index, chunk) in full.iter().enumerate() {
-        for quarter in 0..4 {
-            let base = index * 64 + quarter * 16;
-            let raw = _mm_loadu_si128(chunk[quarter * 16..].as_ptr() as *const __m128i);
-            let floats = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(raw));
-            let x_vec = _mm512_loadu_ps(x.as_ptr().add(base));
-            match quarter {
-                0 => a0 = _mm512_fmadd_ps(floats, x_vec, a0),
-                1 => a1 = _mm512_fmadd_ps(floats, x_vec, a1),
-                2 => a2 = _mm512_fmadd_ps(floats, x_vec, a2),
-                _ => a3 = _mm512_fmadd_ps(floats, x_vec, a3),
+        let (full, tail) = codes.as_chunks::<64>();
+        let (mut a0, mut a1, mut a2, mut a3) = (
+            _mm512_setzero_ps(),
+            _mm512_setzero_ps(),
+            _mm512_setzero_ps(),
+            _mm512_setzero_ps(),
+        );
+        for (index, chunk) in full.iter().enumerate() {
+            for quarter in 0..4 {
+                let base = index * 64 + quarter * 16;
+                let raw = _mm_loadu_si128(chunk[quarter * 16..].as_ptr() as *const __m128i);
+                let floats = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(raw));
+                let x_vec = _mm512_loadu_ps(x.as_ptr().add(base));
+                match quarter {
+                    0 => a0 = _mm512_fmadd_ps(floats, x_vec, a0),
+                    1 => a1 = _mm512_fmadd_ps(floats, x_vec, a1),
+                    2 => a2 = _mm512_fmadd_ps(floats, x_vec, a2),
+                    _ => a3 = _mm512_fmadd_ps(floats, x_vec, a3),
+                }
             }
         }
-    }
-    let mut sum = _mm512_reduce_add_ps(a0)
-        + _mm512_reduce_add_ps(a1)
-        + _mm512_reduce_add_ps(a2)
-        + _mm512_reduce_add_ps(a3);
-    for (index, code) in tail.iter().enumerate() {
-        sum += *code as f32 * x[full.len() * 64 + index];
-    }
-    sum
+        let mut sum = _mm512_reduce_add_ps(a0)
+            + _mm512_reduce_add_ps(a1)
+            + _mm512_reduce_add_ps(a2)
+            + _mm512_reduce_add_ps(a3);
+        for (index, code) in tail.iter().enumerate() {
+            sum += *code as f32 * x[full.len() * 64 + index];
+        }
+        sum
     }
 }
 
@@ -1147,51 +1140,57 @@ unsafe fn dot_i8_f32_avx512(codes: &[i8], x: &[f32]) -> f32 {
 #[allow(dead_code)]
 unsafe fn dot_i8i8_vnni_avx512(a: &[i8], b: &[i8]) -> f32 {
     unsafe {
-    use std::arch::x86_64::*;
+        use std::arch::x86_64::*;
 
-    let (a_full, _a_tail) = a.as_chunks::<32>();
-    let (b_full, _b_tail) = b.as_chunks::<32>();
-    let mut acc = _mm512_setzero_si512();
-    // vpdpwssd (i16·i16 → i32) instead of vpdpbusd (s8·u8 → i32): the paired
-    // quantization stores BOTH sides as signed int8, and VNNI's byte dot
-    // treats its second operand as unsigned — the i16 domain is the exact
-    // signed route (vpmovsxbw sign-extends each i8 to i16; i8·i8 ≤ 16129 so
-    // the i32 accumulation cannot overflow).
-    for (a_chunk, b_chunk) in a_full.iter().zip(b_full.iter()) {
-        // One widened 32-i16 vector pair per 32-byte chunk: a single dpwssd
-        // covers all 32 codes (16 lanes × 2 products). (A second pass at
-        // +16 bytes re-read codes 16..32 and walked past the chunk — the
-        // bug CI's first hardware run caught.)
-        let a_wide = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
-            a_chunk.as_ptr() as *const __m256i,
-        ));
-        let b_wide = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
-            b_chunk.as_ptr() as *const __m256i,
-        ));
-        acc = _mm512_dpwssd_epi32(acc, a_wide, b_wide);
-    }
-    let q0 = _mm512_extracti32x4_epi32::<0>(acc);
-    let q1 = _mm512_extracti32x4_epi32::<1>(acc);
-    let q2 = _mm512_extracti32x4_epi32::<2>(acc);
-    let q3 = _mm512_extracti32x4_epi32::<3>(acc);
-    let lanes: [i32; 16] = [
-        _mm_extract_epi32::<0>(q0), _mm_extract_epi32::<1>(q0),
-        _mm_extract_epi32::<2>(q0), _mm_extract_epi32::<3>(q0),
-        _mm_extract_epi32::<0>(q1), _mm_extract_epi32::<1>(q1),
-        _mm_extract_epi32::<2>(q1), _mm_extract_epi32::<3>(q1),
-        _mm_extract_epi32::<0>(q2), _mm_extract_epi32::<1>(q2),
-        _mm_extract_epi32::<2>(q2), _mm_extract_epi32::<3>(q2),
-        _mm_extract_epi32::<0>(q3), _mm_extract_epi32::<1>(q3),
-        _mm_extract_epi32::<2>(q3), _mm_extract_epi32::<3>(q3),
-    ];
-    let mut sum = 0i64;
-    for lane in lanes {
-        sum += lane as i64;
-    }
-    for index in (a_full.len() * 32).min(a.len())..a.len() {
-        sum += a[index] as i64 * b[index] as i64;
-    }
-    sum as f32
+        let (a_full, _a_tail) = a.as_chunks::<32>();
+        let (b_full, _b_tail) = b.as_chunks::<32>();
+        let mut acc = _mm512_setzero_si512();
+        // vpdpwssd (i16·i16 → i32) instead of vpdpbusd (s8·u8 → i32): the paired
+        // quantization stores BOTH sides as signed int8, and VNNI's byte dot
+        // treats its second operand as unsigned — the i16 domain is the exact
+        // signed route (vpmovsxbw sign-extends each i8 to i16; i8·i8 ≤ 16129 so
+        // the i32 accumulation cannot overflow).
+        for (a_chunk, b_chunk) in a_full.iter().zip(b_full.iter()) {
+            // One widened 32-i16 vector pair per 32-byte chunk: a single dpwssd
+            // covers all 32 codes (16 lanes × 2 products). (A second pass at
+            // +16 bytes re-read codes 16..32 and walked past the chunk — the
+            // bug CI's first hardware run caught.)
+            let a_wide =
+                _mm512_cvtepi8_epi16(_mm256_loadu_si256(a_chunk.as_ptr() as *const __m256i));
+            let b_wide =
+                _mm512_cvtepi8_epi16(_mm256_loadu_si256(b_chunk.as_ptr() as *const __m256i));
+            acc = _mm512_dpwssd_epi32(acc, a_wide, b_wide);
+        }
+        let q0 = _mm512_extracti32x4_epi32::<0>(acc);
+        let q1 = _mm512_extracti32x4_epi32::<1>(acc);
+        let q2 = _mm512_extracti32x4_epi32::<2>(acc);
+        let q3 = _mm512_extracti32x4_epi32::<3>(acc);
+        let lanes: [i32; 16] = [
+            _mm_extract_epi32::<0>(q0),
+            _mm_extract_epi32::<1>(q0),
+            _mm_extract_epi32::<2>(q0),
+            _mm_extract_epi32::<3>(q0),
+            _mm_extract_epi32::<0>(q1),
+            _mm_extract_epi32::<1>(q1),
+            _mm_extract_epi32::<2>(q1),
+            _mm_extract_epi32::<3>(q1),
+            _mm_extract_epi32::<0>(q2),
+            _mm_extract_epi32::<1>(q2),
+            _mm_extract_epi32::<2>(q2),
+            _mm_extract_epi32::<3>(q2),
+            _mm_extract_epi32::<0>(q3),
+            _mm_extract_epi32::<1>(q3),
+            _mm_extract_epi32::<2>(q3),
+            _mm_extract_epi32::<3>(q3),
+        ];
+        let mut sum = 0i64;
+        for lane in lanes {
+            sum += lane as i64;
+        }
+        for index in (a_full.len() * 32).min(a.len())..a.len() {
+            sum += a[index] as i64 * b[index] as i64;
+        }
+        sum as f32
     }
 }
 
@@ -1207,36 +1206,32 @@ unsafe fn dot_i8i8_vnni_avx512(a: &[i8], b: &[i8]) -> f32 {
 #[allow(dead_code)]
 unsafe fn dot_i8i8_vnni_avx(a: &[i8], b: &[i8]) -> f32 {
     unsafe {
-    use std::arch::x86_64::*;
+        use std::arch::x86_64::*;
 
-    let (a_full, _a_tail) = a.as_chunks::<8>();
-    let (b_full, _b_tail) = b.as_chunks::<8>();
-    let mut acc = _mm_setzero_si128();
-    // Same i16-domain route as the 512-bit kernel (vpdpbusd's second operand
-    // is unsigned; the paired quantization stores signed on both sides).
-    for (a_chunk, b_chunk) in a_full.iter().zip(b_full.iter()) {
-        let a_vec = _mm_cvtepi8_epi16(_mm_loadl_epi64(
-            a_chunk.as_ptr() as *const __m128i,
-        ));
-        let b_vec = _mm_cvtepi8_epi16(_mm_loadl_epi64(
-            b_chunk.as_ptr() as *const __m128i,
-        ));
-        acc = _mm_dpwssd_epi32(acc, a_vec, b_vec);
-    }
-    let lanes: [i32; 4] = [
-        _mm_extract_epi32::<0>(acc),
-        _mm_extract_epi32::<1>(acc),
-        _mm_extract_epi32::<2>(acc),
-        _mm_extract_epi32::<3>(acc),
-    ];
-    let mut sum = 0i64;
-    for lane in lanes {
-        sum += lane as i64;
-    }
-    for index in a_full.len() * 8..a.len() {
-        sum += a[index] as i64 * b[index] as i64;
-    }
-    sum as f32
+        let (a_full, _a_tail) = a.as_chunks::<8>();
+        let (b_full, _b_tail) = b.as_chunks::<8>();
+        let mut acc = _mm_setzero_si128();
+        // Same i16-domain route as the 512-bit kernel (vpdpbusd's second operand
+        // is unsigned; the paired quantization stores signed on both sides).
+        for (a_chunk, b_chunk) in a_full.iter().zip(b_full.iter()) {
+            let a_vec = _mm_cvtepi8_epi16(_mm_loadl_epi64(a_chunk.as_ptr() as *const __m128i));
+            let b_vec = _mm_cvtepi8_epi16(_mm_loadl_epi64(b_chunk.as_ptr() as *const __m128i));
+            acc = _mm_dpwssd_epi32(acc, a_vec, b_vec);
+        }
+        let lanes: [i32; 4] = [
+            _mm_extract_epi32::<0>(acc),
+            _mm_extract_epi32::<1>(acc),
+            _mm_extract_epi32::<2>(acc),
+            _mm_extract_epi32::<3>(acc),
+        ];
+        let mut sum = 0i64;
+        for lane in lanes {
+            sum += lane as i64;
+        }
+        for index in a_full.len() * 8..a.len() {
+            sum += a[index] as i64 * b[index] as i64;
+        }
+        sum as f32
     }
 }
 
@@ -1247,8 +1242,7 @@ fn accumulate_i8_f32(codes: &[i8], weight: f32, out: &mut [f32]) {
     debug_assert_eq!(codes.len(), out.len());
     #[cfg(target_arch = "x86_64")]
     {
-        if has_avx2()
-        {
+        if has_avx2() {
             // SAFETY: guarded by the runtime feature detection above; the
             // slices have equal length, so every load/store stays in bounds.
             unsafe { return accumulate_i8_f32_avx2(codes, weight, out) }
@@ -1293,8 +1287,7 @@ unsafe fn accumulate_i8_f32_avx2(codes: &[i8], weight: f32, out: &mut [f32]) {
 fn dot_q4_codes(row: &[u8], cols: usize, x: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
-        if has_avx2()
-        {
+        if has_avx2() {
             // SAFETY: guarded by the runtime feature detection above; the
             // packed row carries at least ceil(cols/2) bytes.
             unsafe { return dot_q4_codes_avx2(row, cols, x) }
@@ -1488,7 +1481,17 @@ pub fn gemm_q4(weight: &[u8], rows: usize, cols: usize, x: &[f32], n: usize, y: 
             .for_each(|(chunk, out)| {
                 let row_start = chunk * block_rows;
                 let rows_in_block = out.len() / n;
-                gemm_row_block_q4(weight, rows, row_bytes, cols, x, n, row_start, rows_in_block, out);
+                gemm_row_block_q4(
+                    weight,
+                    rows,
+                    row_bytes,
+                    cols,
+                    x,
+                    n,
+                    row_start,
+                    rows_in_block,
+                    out,
+                );
             });
     }
     for index in 0..n {
@@ -1663,11 +1666,7 @@ unsafe fn dot_q4_codes_multi_avx2(
             let token = token_start + index;
             for col in column..cols {
                 let byte = row[col / 2];
-                let nibble = if col % 2 == 0 {
-                    byte & 0x0F
-                } else {
-                    byte >> 4
-                };
+                let nibble = if col % 2 == 0 { byte & 0x0F } else { byte >> 4 };
                 let code = if nibble >= 8 {
                     nibble as i8 - 16
                 } else {
@@ -1862,7 +1861,15 @@ pub fn rope_heads(
     position: usize,
     theta: f32,
 ) {
-    rope_heads_scaled(values, heads, head_dim, rotary_dim, position, theta, &RopeScaling::None);
+    rope_heads_scaled(
+        values,
+        heads,
+        head_dim,
+        rotary_dim,
+        position,
+        theta,
+        &RopeScaling::None,
+    );
 }
 
 /// RoPE with a resolved scaling — the call the family forwards use.
@@ -2145,13 +2152,21 @@ pub fn softmax(scores: &mut [f32]) {
 pub fn reduce_sum(x: &[f32], rows: usize, width: usize, axis: u32, out: &mut [f32]) {
     match axis {
         0 => {
-            assert_eq!(out.len(), rows, "reduce_sum axis 0 needs one output per row");
+            assert_eq!(
+                out.len(),
+                rows,
+                "reduce_sum axis 0 needs one output per row"
+            );
             for (row, value) in out.iter_mut().enumerate() {
                 *value = x[row * width..(row + 1) * width].iter().sum();
             }
         }
         1 => {
-            assert_eq!(out.len(), width, "reduce_sum axis 1 needs one output per column");
+            assert_eq!(
+                out.len(),
+                width,
+                "reduce_sum axis 1 needs one output per column"
+            );
             for value in out.iter_mut() {
                 *value = 0.0;
             }
@@ -2184,7 +2199,11 @@ pub fn reduce_mean(x: &[f32], rows: usize, width: usize, axis: u32, out: &mut [f
 pub fn reduce_max(x: &[f32], rows: usize, width: usize, axis: u32, out: &mut [f32]) {
     match axis {
         0 => {
-            assert_eq!(out.len(), rows, "reduce_max axis 0 needs one output per row");
+            assert_eq!(
+                out.len(),
+                rows,
+                "reduce_max axis 0 needs one output per row"
+            );
             for (row, value) in out.iter_mut().enumerate() {
                 let mut best = f32::NEG_INFINITY;
                 let mut saw_nan = false;
@@ -2201,7 +2220,11 @@ pub fn reduce_max(x: &[f32], rows: usize, width: usize, axis: u32, out: &mut [f3
             }
         }
         1 => {
-            assert_eq!(out.len(), width, "reduce_max axis 1 needs one output per column");
+            assert_eq!(
+                out.len(),
+                width,
+                "reduce_max axis 1 needs one output per column"
+            );
             for value in out.iter_mut() {
                 *value = f32::NEG_INFINITY;
             }
@@ -2435,7 +2458,8 @@ pub(crate) struct QuantState {
     pub(crate) buffers: Arc<Mutex<HashMap<String, Arc<dyn PrecisionBuffer>>>>,
     /// The registered format's batched multi-token matmul (`None` for the
     /// formats that ride their own blocked kernels or have no batched path).
-    pub(crate) gemm: Option<fn(&[u8], rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32])>,
+    pub(crate) gemm:
+        Option<fn(&[u8], rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32])>,
 }
 
 /// Stage-wise debug capture of layer 0's attention at the last input
@@ -2465,9 +2489,9 @@ fn kv_q8_enabled() -> bool {
         ["CHEETAH_KV_Q8", "CHEETAH_KV_QUANT_Q8"]
             .iter()
             .find_map(|variable| {
-                std::env::var(variable).ok().map(|value| {
-                    !(value == "0" || value.eq_ignore_ascii_case("false"))
-                })
+                std::env::var(variable)
+                    .ok()
+                    .map(|value| !(value == "0" || value.eq_ignore_ascii_case("false")))
             })
             .unwrap_or(true)
     })
@@ -2767,7 +2791,6 @@ impl Clone for OpsToolbox {
 }
 
 impl OpsToolbox {
-
     /// Test hook: rebuilds the KV caches in the f32 mode regardless of the
     /// env-selected default — the cross-implementation (HF reference)
     /// parity tests run the highest-fidelity configuration; the KV Q8
@@ -3270,7 +3293,16 @@ impl OpsToolbox {
                 let mut group_out = vec![0f32; head_group * head_dim];
                 match (&keys.storage, &values.storage) {
                     (KvStorage::F32(k), KvStorage::F32(v)) => Self::attention_rows_online_f32(
-                        k, v, window, position, 1, q_heads, kv_heads, head_dim, kv_head, q,
+                        k,
+                        v,
+                        window,
+                        position,
+                        1,
+                        q_heads,
+                        kv_heads,
+                        head_dim,
+                        kv_head,
+                        q,
                         &mut group_out,
                     ),
                     (
@@ -3630,7 +3662,9 @@ impl OpsToolbox {
         let span_start = if window == 0 {
             0
         } else {
-            (offset + 1).saturating_sub(window).min(span_end.saturating_sub(1))
+            (offset + 1)
+                .saturating_sub(window)
+                .min(span_end.saturating_sub(1))
         };
         // The per-row window starts: the row j attends
         // [offset+j+1-window, offset+j].
@@ -3671,8 +3705,8 @@ impl OpsToolbox {
                 };
                 for row in row_lo..row_hi {
                     for h in 0..head_group {
-                        let q_base = row * q_heads * head_dim
-                            + (kv_head * head_group + h) * head_dim;
+                        let q_base =
+                            row * q_heads * head_dim + (kv_head * head_group + h) * head_dim;
                         let score: f32 = k_row
                             .iter()
                             .zip(&q_all[q_base..q_base + head_dim])
@@ -3694,10 +3728,8 @@ impl OpsToolbox {
                 for h in 0..head_group {
                     let idx = row * head_group + h;
                     let s_base = idx * KV_BLOCK + (row_vis_start - block_start);
-                    let visible =
-                        &block_scores[s_base..s_base + (row_vis_end - row_vis_start)];
-                    let block_max =
-                        visible.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let visible = &block_scores[s_base..s_base + (row_vis_end - row_vis_start)];
+                    let block_max = visible.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                     let new_m = m[idx].max(block_max);
                     let rescale = (m[idx] - new_m).exp();
                     if rescale != 1.0 {
@@ -3724,8 +3756,7 @@ impl OpsToolbox {
                 for row in row_lo..row_hi {
                     for h in 0..head_group {
                         let idx = row * head_group + h;
-                        let weight =
-                            (block_scores[idx * KV_BLOCK + gi] - m[idx]).exp();
+                        let weight = (block_scores[idx * KV_BLOCK + gi] - m[idx]).exp();
                         l[idx] += weight;
                         let out_base = idx * head_dim;
                         for (acc_value, v) in
@@ -3785,7 +3816,9 @@ impl OpsToolbox {
         let span_start = if window == 0 {
             0
         } else {
-            (offset + 1).saturating_sub(window).min(span_end.saturating_sub(1))
+            (offset + 1)
+                .saturating_sub(window)
+                .min(span_end.saturating_sub(1))
         };
         let row_starts: Vec<usize> = (0..rows)
             .map(|row| {
@@ -3815,8 +3848,8 @@ impl OpsToolbox {
                 };
                 for row in row_lo..row_hi {
                     for h in 0..head_group {
-                        let q_base = row * q_heads * head_dim
-                            + (kv_head * head_group + h) * head_dim;
+                        let q_base =
+                            row * q_heads * head_dim + (kv_head * head_group + h) * head_dim;
                         let score = dot_i8_f32(
                             &key_codes[code_base..code_base + head_dim],
                             &q_all[q_base..q_base + head_dim],
@@ -3835,10 +3868,8 @@ impl OpsToolbox {
                 for h in 0..head_group {
                     let idx = row * head_group + h;
                     let s_base = idx * KV_BLOCK + (row_vis_start - block_start);
-                    let visible =
-                        &block_scores[s_base..s_base + (row_vis_end - row_vis_start)];
-                    let block_max =
-                        visible.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let visible = &block_scores[s_base..s_base + (row_vis_end - row_vis_start)];
+                    let block_max = visible.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                     let new_m = m[idx].max(block_max);
                     let rescale = (m[idx] - new_m).exp();
                     if rescale != 1.0 {
@@ -3866,8 +3897,7 @@ impl OpsToolbox {
                         // only — the value scale folds into the WEIGHT, never
                         // into `l` (that would make the normalization a
                         // scale-weighted mean).
-                        let exp_term =
-                            (block_scores[idx * KV_BLOCK + gi] - m[idx]).exp();
+                        let exp_term = (block_scores[idx * KV_BLOCK + gi] - m[idx]).exp();
                         l[idx] += exp_term;
                         let weight = exp_term * value_scale;
                         let out_base = idx * head_dim;
@@ -4205,9 +4235,7 @@ mod avx512_kernels {
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|pair| {
-                    f32::from_bits((u16::from_le_bytes([pair[0], pair[1]]) as u32) << 16)
-                })
+                .map(|pair| f32::from_bits((u16::from_le_bytes([pair[0], pair[1]]) as u32) << 16))
                 .collect();
             let expected: f32 = dequant.iter().zip(x.iter()).map(|(w, v)| w * v).sum();
             let got = unsafe { crate::chat::native::ops::test_dot_row_bf16_avx512(&row_bytes, &x) };
@@ -4311,9 +4339,13 @@ mod bench_q8 {
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64", any(feature = "avx-vnni", feature = "avx512-vnni")))]
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    any(feature = "avx-vnni", feature = "avx512-vnni")
+))]
 mod vnni_kernels {
-        /// The VNNI int8×int8 dot vs the scalar reference. Self-gating: runs
+    /// The VNNI int8×int8 dot vs the scalar reference. Self-gating: runs
     /// only where the compiled tier's instructions execute.
     #[test]
     fn dot_i8i8_vnni_matches_scalar() {
@@ -4325,7 +4357,11 @@ mod vnni_kernels {
         for cols in [1usize, 15, 16, 17, 63, 64, 65, 1024] {
             let a: Vec<i8> = (0..cols).map(|i| next(i)).collect();
             let b: Vec<i8> = (0..cols).map(|i| next(i + 1000)).collect();
-            let expected: i64 = a.iter().zip(b.iter()).map(|(x, y)| *x as i64 * *y as i64).sum();
+            let expected: i64 = a
+                .iter()
+                .zip(b.iter())
+                .map(|(x, y)| *x as i64 * *y as i64)
+                .sum();
             #[cfg(feature = "avx512-vnni")]
             {
                 let got = unsafe { crate::chat::native::ops::test_dot_i8i8_vnni_avx512(&a, &b) };
@@ -4338,7 +4374,6 @@ mod vnni_kernels {
             }
         }
     }
-
 }
 #[cfg(test)]
 mod tests {
@@ -4377,7 +4412,6 @@ mod tests {
         let expected = (1.0 - smooth) * base1 / 8.0 + smooth * base1;
         assert!((llama3[1] - expected).abs() < expected.abs() * 1e-6);
     }
-
 
     #[test]
     fn bf16_widening_matches_bit_shift() {
@@ -5090,16 +5124,25 @@ mod attention_bench {
         for _ in 0..rounds {
             for row in 0..chunk_rows {
                 let visible = chunk_offset + row + 1;
-                let q_row =
-                    &q_chunk[row * q_heads * head_dim..(row + 1) * q_heads * head_dim];
+                let q_row = &q_chunk[row * q_heads * head_dim..(row + 1) * q_heads * head_dim];
                 let head_outs: Vec<Vec<f32>> = (0..q_heads)
                     .into_par_iter()
                     .map(|head| {
                         let mut scores = vec![0f32; visible];
                         let mut head_out = vec![0f32; head_dim];
                         OpsToolbox::attention_head_f32(
-                            &keys, &values, q_row, visible, 0, kv_dim, head_group, head_dim,
-                            scale, head, &mut scores, &mut head_out,
+                            &keys,
+                            &values,
+                            q_row,
+                            visible,
+                            0,
+                            kv_dim,
+                            head_group,
+                            head_dim,
+                            scale,
+                            head,
+                            &mut scores,
+                            &mut head_out,
                         );
                         head_out
                     })

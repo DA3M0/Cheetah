@@ -176,7 +176,8 @@ pub(crate) struct NativeOps {
     /// prefill batched path); `None` falls back to the per-token gemv loop.
     /// Wired by the quantized formats (bf16 uses its own blocked kernel in
     /// `native/ops::gemm`).
-    pub(crate) gemm: Option<fn(&[u8], rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32])>,
+    pub(crate) gemm:
+        Option<fn(&[u8], rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32])>,
 }
 
 /// One inference backend implementation for a weight precision. The enum

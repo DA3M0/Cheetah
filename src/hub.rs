@@ -113,7 +113,10 @@ pub(crate) fn list_repo_files(
         if !wanted(&name) {
             continue;
         }
-        let size = sibling.get("size").and_then(|value| value.as_u64()).unwrap_or(0);
+        let size = sibling
+            .get("size")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0);
         let sha256 = sibling
             .get("lfs")
             .and_then(|lfs| lfs.get("oid"))
@@ -122,7 +125,9 @@ pub(crate) fn list_repo_files(
         files.push((name, size, sha256));
     }
     if files.is_empty() {
-        return Err(format!("Repo '{repo}' exposes no downloadable model files."));
+        return Err(format!(
+            "Repo '{repo}' exposes no downloadable model files."
+        ));
     }
     Ok(files)
 }
@@ -146,7 +151,9 @@ fn download_file(
     let partial = dest.with_extension("part");
     let mut offset = 0u64;
     if partial.exists() {
-        offset = std::fs::metadata(&partial).map(|meta| meta.len()).unwrap_or(0);
+        offset = std::fs::metadata(&partial)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
         if size > 0 && offset > size {
             // A stale larger partial cannot be resumed — restart.
             let _ = std::fs::remove_file(&partial);
@@ -184,7 +191,9 @@ fn download_file(
     }
     file.flush()
         .map_err(|error| format!("Hub download flush failed for {name}: {error}"))?;
-    let downloaded = std::fs::metadata(&partial).map(|meta| meta.len()).unwrap_or(0);
+    let downloaded = std::fs::metadata(&partial)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
     if size > 0 && downloaded != size {
         return Err(format!(
             "Hub download of {name} is incomplete: {downloaded}/{size} bytes."
@@ -222,7 +231,10 @@ pub(crate) fn download_repo(
         ));
     }
     let files = list_repo_files(repo, endpoint_override)?;
-    let cache = default_data_directory()?.join("cheetah").join("hub").join(repo);
+    let cache = default_data_directory()?
+        .join("cheetah")
+        .join("hub")
+        .join(repo);
     std::fs::create_dir_all(&cache)
         .map_err(|error| format!("Failed to create the cache directory: {error}"))?;
     for (name, size, sha256) in &files {
@@ -255,7 +267,10 @@ pub(crate) fn download_repo(
         println!(
             "{}",
             crate::color::stdout(
-                &format!("downloaded {name} ({bytes} bytes in {:.1}s)", started.elapsed().as_secs_f64()),
+                &format!(
+                    "downloaded {name} ({bytes} bytes in {:.1}s)",
+                    started.elapsed().as_secs_f64()
+                ),
                 crate::color::Color::Green,
             )
         );
@@ -297,11 +312,7 @@ mod tests {
                 let mut buffer = [0u8; 8192];
                 let read = stream.read(&mut buffer).unwrap_or(0);
                 let request = String::from_utf8_lossy(&buffer[..read]).to_string();
-                let path = request
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or("/")
-                    .to_string();
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
                 let range = request
                     .lines()
                     .find(|line| line.to_ascii_lowercase().starts_with("range:"))
@@ -326,13 +337,13 @@ mod tests {
                             )
                         })
                         .collect();
-                    let body = format!(
-                        r#"{{"siblings": [{}]}}"#,
-                        siblings.join(",")
+                    let body = format!(r#"{{"siblings": [{}]}}"#, siblings.join(","));
+                    head(
+                        "200 OK",
+                        body.as_bytes(),
+                        "Content-Type: application/json\r\n",
                     );
-                    head("200 OK", body.as_bytes(), "Content-Type: application/json\r\n");
-                } else if let Some((_, bytes)) =
-                    files.iter().find(|(name, _)| path.ends_with(name))
+                } else if let Some((_, bytes)) = files.iter().find(|(name, _)| path.ends_with(name))
                 {
                     match range {
                         Some(offset) if offset > 0 => {
@@ -388,8 +399,7 @@ mod tests {
         let _guard = ENV_LOCK.lock().unwrap();
         let repo = "org/resume-model";
         let payload: &[u8] = b"0123456789abcdef";
-        let payload_bytes: &'static [u8] =
-            Box::leak(payload.to_vec().into_boxed_slice());
+        let payload_bytes: &'static [u8] = Box::leak(payload.to_vec().into_boxed_slice());
         let files: &'static [(&'static str, &'static [u8])] =
             Box::leak(Box::new([("weights.safetensors", payload_bytes)]));
         let addr = spawn_server(repo, files, 4);
@@ -429,7 +439,8 @@ mod tests {
                 let read = stream.read(&mut buffer).unwrap_or(0);
                 let request = String::from_utf8_lossy(&buffer[..read]).to_string();
                 let mut head = |body: &[u8]| {
-                    let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    let response =
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
                     stream.write_all(response.as_bytes()).unwrap();
                     stream.write_all(body).unwrap();
                 };

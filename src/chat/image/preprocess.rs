@@ -27,8 +27,8 @@ pub(crate) fn preprocess(bytes: &[u8], spec: &ImageTextSpec) -> Result<Vec<f32>,
         for y in 0..size {
             for x in 0..size {
                 let target = channel * plane + y * size + x;
-                out[target] = (rgb.get_pixel(x as u32, y as u32)[channel] as f32 / 255.0 - mean)
-                    / std;
+                out[target] =
+                    (rgb.get_pixel(x as u32, y as u32)[channel] as f32 / 255.0 - mean) / std;
             }
         }
     }

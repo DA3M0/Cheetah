@@ -734,10 +734,8 @@ mod gemv_parity {
         let b_f32: Vec<f32> = (0..n * k)
             .map(|index| ((index % 17) as f32 - 8.0) * 0.31)
             .collect();
-        let gemv =
-            cheetah::native::vulkan::matmul_f32_transposed(&x, &b_f32, 1, k, n).unwrap();
-        let gemm =
-            cheetah::native::vulkan::matmul_f32_transposed(&x2, &b_f32, 2, k, n).unwrap();
+        let gemv = cheetah::native::vulkan::matmul_f32_transposed(&x, &b_f32, 1, k, n).unwrap();
+        let gemm = cheetah::native::vulkan::matmul_f32_transposed(&x2, &b_f32, 2, k, n).unwrap();
         for j in 0..n {
             assert!(
                 (gemv[j] - gemm[j]).abs() <= tolerance,
@@ -750,10 +748,8 @@ mod gemv_parity {
         // bf16: B as bf16 bits.
         let bits = |v: f32| half::bf16::from_f32(v).to_bits();
         let b_bf16: Vec<u16> = b_f32.iter().map(|v| bits(*v)).collect();
-        let gemv =
-            cheetah::native::vulkan::matmul_bf16_transposed(&x, &b_bf16, 1, k, n).unwrap();
-        let gemm =
-            cheetah::native::vulkan::matmul_bf16_transposed(&x2, &b_bf16, 2, k, n).unwrap();
+        let gemv = cheetah::native::vulkan::matmul_bf16_transposed(&x, &b_bf16, 1, k, n).unwrap();
+        let gemm = cheetah::native::vulkan::matmul_bf16_transposed(&x2, &b_bf16, 2, k, n).unwrap();
         for j in 0..n {
             assert!(
                 (gemv[j] - gemm[j]).abs() <= tolerance,
@@ -771,18 +767,22 @@ mod gemv_parity {
             if registration.kind != PrecisionKind::Quantized || registration.id == "q6" {
                 continue;
             }
-            let PrecisionBackend::Native(cpu) = registration.loader_for("native").unwrap()
-            else {
-                panic!("{}: native entry has the wrong loader kind", registration.id);
+            let PrecisionBackend::Native(cpu) = registration.loader_for("native").unwrap() else {
+                panic!(
+                    "{}: native entry has the wrong loader kind",
+                    registration.id
+                );
             };
             let quantize = cpu.quantize.expect("quantized formats must quantize");
             let values: Vec<f32> = (0..n * k)
                 .map(|index| ((index % 19) as f32 - 9.0) * 0.35)
                 .collect();
             let buffer = quantize(&values, n, k).unwrap();
-            let PrecisionBackend::Vulkan(vk) = registration.loader_for("vulkan").unwrap()
-            else {
-                panic!("{}: vulkan entry has the wrong loader kind", registration.id);
+            let PrecisionBackend::Vulkan(vk) = registration.loader_for("vulkan").unwrap() else {
+                panic!(
+                    "{}: vulkan entry has the wrong loader kind",
+                    registration.id
+                );
             };
             let gemv = (vk.matmul_streaming)(&x, buffer.buffer(), 1, k, n).unwrap();
             let gemm = (vk.matmul_streaming)(&x2, buffer.buffer(), 2, k, n).unwrap();

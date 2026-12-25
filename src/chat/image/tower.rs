@@ -17,7 +17,7 @@ use crate::chat::native::ops as native_ops;
 use half::{bf16, f16};
 
 /// Block-boundary parity against a transformers-generated fixture
-/// (parity/llava_tower_fixture.py, fp32 reference). Env-gated
+/// (scripts/parity/llava_tower_fixture.py, fp32 reference). Env-gated
 /// (CHEETAH_IMAGE_FIXTURE=<path>) — the fixture is ~95 MB of local
 /// generated data, not committed.
 #[cfg(test)]
@@ -27,7 +27,9 @@ mod parity {
     #[test]
     fn tower_matches_transformers_fixture() {
         let Ok(path) = std::env::var("CHEETAH_IMAGE_FIXTURE") else {
-            eprintln!("SKIP: CHEETAH_IMAGE_FIXTURE not set — generate the fixture with parity/llava_tower_fixture.py");
+            eprintln!(
+                "SKIP: CHEETAH_IMAGE_FIXTURE not set — generate the fixture with scripts/parity/llava_tower_fixture.py"
+            );
             return;
         };
         let raw = std::fs::read(&path).expect("read fixture");
@@ -98,7 +100,6 @@ mod parity {
         assert!(max_diff < 5e-3, "projector deviation {max_diff}");
     }
 }
-
 
 /// One encoder layer's weights, dequantized to f32 at load (the checkpoint
 /// is fp16; f16→f32 is exact, so the math matches a torch fp32 reference).
@@ -184,7 +185,8 @@ fn gemm_f32(weight: &[f32], rows: usize, cols: usize, x: &[f32], n: usize) -> Ve
     if rows <= block_rows {
         gemm_f32_row_block(weight, cols, x, n, 0, rows, &mut out_t);
     } else {
-        out_t.par_chunks_mut(block_rows * n)
+        out_t
+            .par_chunks_mut(block_rows * n)
             .enumerate()
             .for_each(|(chunk, out)| {
                 let row_start = chunk * block_rows;
@@ -388,10 +390,8 @@ fn rearrange_pixels(pixels: &[f32], image_size: usize, patch: usize) -> Vec<f32>
                             + (row * patch + py) * image_size
                             + col * patch
                             + px;
-                        let target = patch_index * channels * window
-                            + channel * window
-                            + py * patch
-                            + px;
+                        let target =
+                            patch_index * channels * window + channel * window + py * patch + px;
                         out[target] = pixels[source];
                     }
                 }
@@ -478,10 +478,37 @@ impl SiglipTower {
         // 26 pre-LayerNorm blocks over attn.dense.
         for layer in &self.layers {
             let mut normed = x.clone();
-            layer_norm_rows(&mut normed, tokens, self.hidden, &layer.ln1_weight, &layer.ln1_bias);
-            let q = gemm_add_bias(&layer.q_proj, &layer.q_bias, self.hidden, self.hidden, &normed, tokens);
-            let k = gemm_add_bias(&layer.k_proj, &layer.k_bias, self.hidden, self.hidden, &normed, tokens);
-            let v = gemm_add_bias(&layer.v_proj, &layer.v_bias, self.hidden, self.hidden, &normed, tokens);
+            layer_norm_rows(
+                &mut normed,
+                tokens,
+                self.hidden,
+                &layer.ln1_weight,
+                &layer.ln1_bias,
+            );
+            let q = gemm_add_bias(
+                &layer.q_proj,
+                &layer.q_bias,
+                self.hidden,
+                self.hidden,
+                &normed,
+                tokens,
+            );
+            let k = gemm_add_bias(
+                &layer.k_proj,
+                &layer.k_bias,
+                self.hidden,
+                self.hidden,
+                &normed,
+                tokens,
+            );
+            let v = gemm_add_bias(
+                &layer.v_proj,
+                &layer.v_bias,
+                self.hidden,
+                self.hidden,
+                &normed,
+                tokens,
+            );
             let mut attended = vec![0f32; tokens * self.hidden];
             native_ops::dense_attention_noncausal(
                 &q,
@@ -504,10 +531,30 @@ impl SiglipTower {
                 *value += projected_value;
             }
             let mut normed = x.clone();
-            layer_norm_rows(&mut normed, tokens, self.hidden, &layer.ln2_weight, &layer.ln2_bias);
-            let mut hidden_states = gemm_add_bias(&layer.fc1, &layer.fc1_bias, 4304, self.hidden, &normed, tokens);
+            layer_norm_rows(
+                &mut normed,
+                tokens,
+                self.hidden,
+                &layer.ln2_weight,
+                &layer.ln2_bias,
+            );
+            let mut hidden_states = gemm_add_bias(
+                &layer.fc1,
+                &layer.fc1_bias,
+                4304,
+                self.hidden,
+                &normed,
+                tokens,
+            );
             native_ops::gelu(&mut hidden_states);
-            let mlp = gemm_add_bias(&layer.fc2, &layer.fc2_bias, self.hidden, 4304, &hidden_states, tokens);
+            let mlp = gemm_add_bias(
+                &layer.fc2,
+                &layer.fc2_bias,
+                self.hidden,
+                4304,
+                &hidden_states,
+                tokens,
+            );
             for (value, mlp_value) in x.iter_mut().zip(&mlp) {
                 *value += mlp_value;
             }
@@ -534,7 +581,14 @@ impl SiglipTower {
             tokens,
         );
         native_ops::gelu(&mut hidden);
-        gemm_add_bias(&self.linear_2, &self.linear_2_bias, 896, 896, &hidden, tokens)
+        gemm_add_bias(
+            &self.linear_2,
+            &self.linear_2_bias,
+            896,
+            896,
+            &hidden,
+            tokens,
+        )
     }
 }
 

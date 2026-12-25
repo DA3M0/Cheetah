@@ -206,7 +206,6 @@ pub fn ant_swap_fit(
     }
 }
 
-
 /// Rust handle over the C Ant manager (`cheetah_memory.c`).
 ///
 /// The handle owns no Rust-side state beyond the cached [`AntSettings`];
@@ -400,7 +399,6 @@ impl Ant {
         Ok(settings)
     }
 
-
     /// Loads and parses `cheetah_units.json` from the model directory.
     ///
     /// Parsing is lenient: entries without a usable `unit_id` are skipped
@@ -569,7 +567,6 @@ impl Ant {
         plan
     }
 }
-
 
 impl Drop for Ant {
     /// Releases the C manager handle exactly once — the FFI ownership contract between [`Ant`] and `cheetah_ant_delete`.
