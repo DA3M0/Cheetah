@@ -9,7 +9,7 @@
 //! exceed the hidden width, so the vocab-bound validation fires before any
 //! sampling could touch the pooled vector.
 
-use super::qwen_registration::{qwen_family, Qwen2Native};
+use super::qwen_registration::{qwen_family, QwenNative};
 use super::templates::qwen;
 use super::{AntTierControl, BackendLoader, ChatTemplate, ModelForward, ModelRegistration, Modality};
 use crate::chat::registry::{KvSnapshot, ModelFamily};
@@ -35,7 +35,7 @@ pub(crate) const REGISTRATION: ModelRegistration = ModelRegistration {
 /// The embedding runtime: the qwen2 decoder in mean-pooling mode.
 #[derive(Clone)]
 struct Qwen2EmbeddingNative {
-    qwen: Qwen2Native,
+    qwen: QwenNative,
 }
 
 impl ModelForward for Qwen2EmbeddingNative {
@@ -78,7 +78,7 @@ fn qwen2_embedding_native_loader(
 ) -> Result<Box<dyn ModelForward>, String> {
     let ctx = crate::chat::native::ops::OpsToolbox::open(model_dir, raw_config, plan, family)?;
     Ok(Box::new(Qwen2EmbeddingNative {
-        qwen: Qwen2Native::new(ctx, family.unit_prefix),
+        qwen: QwenNative::new(ctx, family.unit_prefix),
     }))
 }
 

@@ -9,7 +9,7 @@
 //! get a clean "backend not compiled in" — never a silent fallback.
 
 use super::qwen_registration::qwen_family;
-use super::qwen_registration::Qwen2Native;
+use super::qwen_registration::QwenNative;
 
 /// The architecture names this registration serves (the generated
 /// ALL_ARCHITECTURES index reads this per registration).
@@ -93,7 +93,7 @@ fn llava_text_loader(
         plan,
         family,
     )?;
-    Ok(Box::new(Qwen2Native::new(ctx, family.unit_prefix)))
+    Ok(Box::new(QwenNative::new(ctx, family.unit_prefix)))
 }
 
 /// Flattens the fused llava config: `text_config` (the Qwen2 backbone's own
@@ -144,7 +144,7 @@ fn llava_native_loader(
         })
     });
     Ok(Box::new(crate::chat::image::runtime::MultimodalRuntime::new(
-        Qwen2Native::new(ctx, family.unit_prefix),
+        QwenNative::new(ctx, family.unit_prefix),
         tower,
         SPEC,
     )))

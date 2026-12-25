@@ -688,8 +688,8 @@ mod forward_tests {
     use crate::chat::native::ops;
     use crate::chat::native::store::Tier;
     use crate::chat::phi_registration::PhiNative;
-    use crate::chat::qwen_registration::Qwen2Native;
-    use crate::chat::qwen_registration::Qwen3Native;
+    use crate::chat::qwen_registration::QwenNative;
+
     use crate::chat::registry::ModelForward;
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -2194,11 +2194,11 @@ mod forward_tests {
         let tokens: Vec<u32> = (0..53u32).map(|i| (i * 7 + 3) % 32).collect();
 
         // 批量路径：chunk=16（尾块 5）一次 prefill。
-        let mut batched = Qwen2Native::with_store(cfg.clone(), Arc::clone(&fixture.store));
+        let mut batched = QwenNative::with_store(cfg.clone(), Arc::clone(&fixture.store));
         let logits_batched = batched.forward_with_chunk(&tokens, 0, 16).unwrap();
 
         // 逐位置基准：同一台 decoder 上单 token forward 累积 KV。
-        let mut per_position = Qwen2Native::with_store(cfg.clone(), Arc::clone(&fixture.store));
+        let mut per_position = QwenNative::with_store(cfg.clone(), Arc::clone(&fixture.store));
         let mut logits_per_position = Vec::new();
         for (index, &token) in tokens.iter().enumerate() {
             logits_per_position = per_position.forward(&[token], index).unwrap();
@@ -2211,8 +2211,7 @@ mod forward_tests {
 
         // 非零 offset：前 5 个位置逐位置 prefill 后，其余以 chunk=8 批量续算，
         // 最终 logits 必须与全量逐位置一致。
-        let mut prefix_then_chunk =
-            Qwen2Native::with_store(cfg.clone(), Arc::clone(&fixture.store));
+        let mut prefix_then_chunk = QwenNative::with_store(cfg.clone(), Arc::clone(&fixture.store));
         for (index, &token) in tokens[..5].iter().enumerate() {
             prefix_then_chunk.forward(&[token], index).unwrap();
         }
@@ -2281,7 +2280,7 @@ mod forward_tests {
         let fixture = Fixture::new("qwen3_chunk", FeedForward::Dense, true);
         assert_chunked_prefill_matches_per_position(
             &fixture,
-            |cfg, store| Box::new(Qwen3Native::with_store(cfg, store)),
+            |cfg, store| Box::new(QwenNative::with_store(cfg, store)),
             || dense_config(0),
         );
     }
@@ -2661,7 +2660,7 @@ mod forward_tests {
     #[test]
     fn mean_pooling_is_deterministic_and_order_sensitive() {
         let fixture = Fixture::new("mean_pool", FeedForward::Dense, true);
-        let mut runtime = crate::chat::qwen_registration::Qwen2Native::with_store(
+        let mut runtime = crate::chat::qwen_registration::QwenNative::with_store(
             dense_config(0),
             Arc::clone(&fixture.store),
         );
@@ -2688,7 +2687,7 @@ mod forward_tests {
     #[test]
     fn forward_embedded_matches_token_forward_bit_exact() {
         let fixture = Fixture::new("embedded_splice", FeedForward::Dense, true);
-        let mut runtime = crate::chat::qwen_registration::Qwen2Native::with_store(
+        let mut runtime = crate::chat::qwen_registration::QwenNative::with_store(
             dense_config(0),
             Arc::clone(&fixture.store),
         );

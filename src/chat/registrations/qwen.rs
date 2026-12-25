@@ -98,781 +98,6 @@ pub(crate) const fn qwen_family() -> ModelFamily {
 // Native forward assembly.
 // ---------------------------------------------------------------------------
 
-/// The qwen2 family's native runtime: a sequential-residual decoder over the
-/// mmap-backed weight store. Same block shape as the llama baseline with the
-/// family's own constants (tied head, attention biases, theta 1e6).
-#[derive(Clone)]
-pub(crate) struct Qwen2Native {
-    /// Resolved hyper-parameters (config → units manifest → family constants).
-    pub(crate) cfg: DecoderConfig,
-    /// Shared operators + inference state (store, caches, Ant plumbing).
-    pub(crate) ctx: OpsToolbox,
-    /// Reusable activation buffers (preallocated at capacity).
-    pub(crate) scratch: Scratch,
-    /// Chunked-prefill activation buffers (`[rows, width]` stacks).
-    pub(crate) chunk: ChunkScratch,
-    /// The family's unit-name prefix (`"model"`, or a fused-checkpoint
-    /// namespace like `"language_model.model"` for the llava splice) — every
-    /// runtime unit lookup composes through this instead of hardcoding.
-    pub(crate) unit_prefix: &'static str,
-    /// The composed embedding-table and final-norm unit ids (leaked statics
-    /// built from the prefix at construction — one allocation per load).
-    pub(crate) embed_unit: &'static str,
-    pub(crate) norm_unit: &'static str,
-}
-
-impl Qwen2Native {
-    /// Fixture/test constructor around an already-resolved config and store.
-    #[cfg(test)]
-    pub(crate) fn with_store(cfg: DecoderConfig, store: Arc<MmapWeightStore>) -> Self {
-        Self::with_store_prefixed(cfg, store, "model")
-    }
-
-    /// The test constructor with an explicit unit prefix (the fused-
-    /// checkpoint namespace path).
-    #[cfg(test)]
-    pub(crate) fn with_store_prefixed(
-        cfg: DecoderConfig,
-        store: Arc<MmapWeightStore>,
-        unit_prefix: &'static str,
-    ) -> Self {
-        let ctx = OpsToolbox::with_store(cfg.clone(), store);
-        let embed_unit: &'static str =
-            Box::leak(format!("{unit_prefix}.embed_tokens.weight").into_boxed_str());
-        let norm_unit: &'static str =
-            Box::leak(format!("{unit_prefix}.norm").into_boxed_str());
-        Self {
-            scratch: Scratch::new(&cfg),
-            chunk: ChunkScratch::new(),
-            cfg,
-            ctx,
-            unit_prefix,
-            embed_unit,
-            norm_unit,
-        }
-    }
-
-    /// Loader-path constructor: the toolbox already carries the resolved
-    /// config and the installed Ant residency plan. `pub(crate)`: the llava
-    /// registration composes the image-text runtime around this decoder.
-    pub(crate) fn new(ctx: OpsToolbox, unit_prefix: &'static str) -> Self {
-        let cfg = ctx.cfg.clone();
-        let embed_unit: &'static str =
-            Box::leak(format!("{unit_prefix}.embed_tokens.weight").into_boxed_str());
-        let norm_unit: &'static str =
-            Box::leak(format!("{unit_prefix}.norm").into_boxed_str());
-        Self {
-            scratch: Scratch::new(&cfg),
-            chunk: ChunkScratch::new(),
-            cfg,
-            ctx,
-            unit_prefix,
-            embed_unit,
-            norm_unit,
-        }
-    }
-
-    /// Run the full forward for tokens starting at `offset`; returns the
-    /// logits of the final position only (matching the engine's sampling
-    /// contract). Single tokens (decode steps) run the per-position path;
-    /// longer batches (prefill) split into chunked batched-GEMM passes.
-    fn run_forward(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
-        self.forward_with_chunk(tokens, offset, ops::prefill_chunk_size())
-    }
-
-    /// [`Self::run_forward`] with an explicit chunk size — tests force
-    /// `chunk_rows = 1` as the per-position reference.
-    pub(crate) fn forward_with_chunk(
-        &mut self,
-        tokens: &[u32],
-        offset: usize,
-        chunk_rows: usize,
-    ) -> Result<Vec<f32>, String> {
-        self.ctx.validate_tokens(tokens)?;
-        // Reserve the KV span for the whole prefill up front: growth into
-        // reserved capacity instead of doubling copies mid-prefill.
-        self.ctx.reserve_kv(offset + tokens.len());
-        if tokens.len() == 1 {
-            self.forward_position(tokens[0] as usize, offset)?;
-        } else {
-            self.forward_chunked(tokens, offset, chunk_rows)?;
-        }
-        self.lm_head()
-    }
-
-    /// Qwen2 ties the lm head to the embedding table; the untied branch reads
-    /// a separate `lm_head.weight` tensor instead. Ant: layer 0's bucket also
-    /// holds the embedding / final norm, whose pages lm_head just swept; the
-    /// disk-tier ones drop now and re-fault from the OS page cache.
-    fn lm_head(&mut self) -> Result<Vec<f32>, String> {
-        let head_unit = if self.cfg.tie_word_embeddings {
-            self.embed_unit
-        } else {
-            "lm_head.weight"
-        };
-        self.ctx
-            .lm_head_into(head_unit, &self.scratch.hidden, &mut self.scratch.logits)?;
-        self.ctx.drop_disk_units_of_layer(0);
-        Ok(std::mem::take(&mut self.scratch.logits))
-    }
-
-    /// One token position: embedding row lookup, then every layer, then the
-    /// final norm.
-    fn forward_position(&mut self, token: usize, position: usize) -> Result<(), String> {
-        self.ctx
-            .embedding_row_into_unit(self.embed_unit, token, &mut self.scratch.hidden)?;
-        for layer in 0..self.cfg.num_layers {
-            self.forward_layer(layer, position)?;
-            // Ant: release this layer's disk-tier pages right away so the
-            // transient footprint stays near one layer, not the whole model.
-            self.ctx.drop_disk_units_of_layer(layer as i32);
-        }
-        self.ctx.rmsnorm(self.norm_unit, &mut self.scratch.hidden)?;
-        Ok(())
-    }
-
-    /// Chunked prefill: splits `tokens` into `chunk_rows`-sized batches and
-    /// processes each through [`Self::forward_chunk`]. The projections run as
-    /// batched GEMMs (the per-token path is a GEMV per token, re-streaming
-    /// every weight once per position); norms, rope, KV append and attention
-    /// stay per-row, which keeps the result bit-exact against the
-    /// per-position path.
-    pub(crate) fn forward_chunked(
-        &mut self,
-        tokens: &[u32],
-        offset: usize,
-        chunk_rows: usize,
-    ) -> Result<(), String> {
-        for start in (0..tokens.len()).step_by(chunk_rows.max(1)) {
-            let end = (start + chunk_rows).min(tokens.len());
-            self.forward_chunk(&tokens[start..end], offset + start)?;
-        }
-        Ok(())
-    }
-
-    /// One chunk of prefill positions as batched GEMMs, ending with the final
-    /// norm of the last position (the only one whose logits the caller reads).
-    fn forward_chunk(&mut self, tokens: &[u32], offset: usize) -> Result<(), String> {
-        let rows = tokens.len();
-        self.chunk.resize_for(&self.cfg, rows);
-        // Stack the embedding rows into `chunk.hidden` = [rows, hidden].
-        self.chunk.hidden.clear();
-        let mut row = std::mem::take(&mut self.scratch.hidden);
-        for &token in tokens {
-            self.ctx.embedding_row_into_unit(self.embed_unit, token as usize, &mut row)?;
-            self.chunk.hidden.extend_from_slice(&row);
-        }
-        self.scratch.hidden = row;
-        self.run_chunk_layers(offset, rows)
-    }
-
-    /// The layer stack + final norm over whatever `chunk.hidden` currently
-    /// holds — the shared tail of the token-stacked and embedding-spliced
-    /// chunk paths.
-    fn run_chunk_layers(&mut self, offset: usize, rows: usize) -> Result<(), String> {
-        let hidden = self.cfg.hidden_size;
-        for layer in 0..self.cfg.num_layers {
-            self.forward_layer_chunk(layer, offset, rows)?;
-            // Ant: same per-layer page release as the per-position path.
-            self.ctx.drop_disk_units_of_layer(layer as i32);
-        }
-        // Only the final position feeds the LM head: norm its residual row
-        // into `scratch.hidden` (the caller's logits input).
-        let last_row_start = (rows - 1) * hidden;
-        self.scratch.hidden.clear();
-        self.scratch
-            .hidden
-            .extend_from_slice(&self.chunk.hidden[last_row_start..last_row_start + hidden]);
-        self.ctx.rmsnorm(self.norm_unit, &mut self.scratch.hidden)?;
-        Ok(())
-    }
-
-    /// The image-text splice point (Part E1.2): run the decoder over a
-    /// precomputed embedding stream — text tokens' embedding rows with the
-    /// projected vision features scattered into the image-token spans.
-    /// Same KV/lm-head contract as [`Self::forward_with_chunk`]; positions
-    /// stay sequential (image tokens take their stream positions).
-    /// The embedding-model forward: the layers + the final norm over EVERY
-    /// position, then the sequence mean via the `reduce.mean` catalog
-    /// operator — the sentence vector (no lm head, no logits).
-    pub(crate) fn forward_mean_pooled(
-        &mut self,
-        tokens: &[u32],
-        offset: usize,
-    ) -> Result<Vec<f32>, String> {
-        self.ctx.validate_tokens(tokens)?;
-        self.ctx.reserve_kv(offset + tokens.len());
-        let rows = tokens.len();
-        let hidden = self.cfg.hidden_size;
-        self.chunk.resize_for(&self.cfg, rows);
-        self.chunk.hidden.clear();
-        let mut row = std::mem::take(&mut self.scratch.hidden);
-        for &token in tokens {
-            self.ctx
-                .embedding_row_into_unit(self.embed_unit, token as usize, &mut row)?;
-            self.chunk.hidden.extend_from_slice(&row);
-        }
-        self.scratch.hidden = row;
-        for layer in 0..self.cfg.num_layers {
-            self.forward_layer_chunk(layer, offset, rows)?;
-            self.ctx.drop_disk_units_of_layer(layer as i32);
-        }
-        // The final norm over EVERY position (the lm head is not consulted;
-        // the embedding replaces the logits entirely).
-        for row_index in 0..rows {
-            let base = row_index * hidden;
-            let normed = &mut self.chunk.hidden[base..base + hidden];
-            self.ctx.rmsnorm(self.norm_unit, normed)?;
-        }
-        // The sequence mean: axis 1 of the [rows, hidden] buffer — the
-        // `reduce.mean` catalog operator (op 18, parity-tested).
-        let mut pooled = vec![0f32; hidden];
-        match crate::chat::ops::native_op_for("reduce.mean") {
-            Some(crate::chat::ops::NativeOp::Reduce(reduce_mean)) => {
-                reduce_mean(&self.chunk.hidden, rows as u32, hidden as u32, 1, &mut pooled);
-            }
-            other => {
-                return Err(format!(
-                    "reduce.mean should be a Reduce operator, got {other:?}"
-                ))
-            }
-        }
-        Ok(pooled)
-    }
-
-    #[cfg(any(feature = "image", test))]
-    pub(crate) fn forward_embedded_impl(
-        &mut self,
-        embeddings: &[f32],
-        offset: usize,
-        chunk_rows: usize,
-    ) -> Result<Vec<f32>, String> {
-        assert_eq!(
-            embeddings.len() % self.cfg.hidden_size,
-            0,
-            "embedded stream must be a multiple of the hidden width"
-        );
-        self.ctx.reserve_kv(offset + embeddings.len() / self.cfg.hidden_size);
-        for start in (0..embeddings.len() / self.cfg.hidden_size).step_by(chunk_rows.max(1)) {
-            let rows = (chunk_rows.max(1)).min(embeddings.len() / self.cfg.hidden_size - start);
-            self.chunk.resize_for(&self.cfg, rows);
-            self.chunk.hidden.clear();
-            self.chunk.hidden.extend_from_slice(
-                &embeddings[start * self.cfg.hidden_size..(start + rows) * self.cfg.hidden_size],
-            );
-            self.run_chunk_layers(offset + start, rows)?;
-        }
-        self.lm_head()
-    }
-
-    /// One decoder layer over a whole chunk: input norm per row → batched
-    /// q/k/v GEMM → per-row rope + KV append + attention → batched o_proj →
-    /// residual → post-attention norm per row → batched gate/up/down GEMMs →
-    /// per-row SwiGLU → residual.
-    fn forward_layer_chunk(
-        &mut self,
-        layer: usize,
-        offset: usize,
-        rows: usize,
-    ) -> Result<(), String> {
-        let cfg = &self.cfg;
-        let q_dim = cfg.q_heads * cfg.head_dim;
-        let kv_dim = cfg.kv_heads * cfg.head_dim;
-        let hidden = cfg.hidden_size;
-        let intermediate = cfg.intermediate_size;
-        let prefix = format!("{}.layers.{layer}.", self.unit_prefix);
-
-        // Input norm per row.
-        self.chunk.normed.clear();
-        self.chunk.normed.resize(rows * hidden, 0.0);
-        for row in 0..rows {
-            let range = row * hidden..(row + 1) * hidden;
-            self.chunk.normed[range.clone()].copy_from_slice(&self.chunk.hidden[range.clone()]);
-            self.ctx.rmsnorm(
-                &format!("{prefix}input_layernorm"),
-                &mut self.chunk.normed[range],
-            )?;
-        }
-
-        // Q/K/V projections as batched GEMMs, then the (unit-optional)
-        // biases per row.
-        self.chunk.q.clear();
-        self.chunk.q.resize(rows * q_dim, 0.0);
-        self.ctx.linear_batch(
-            &format!("{prefix}self_attn.q_proj.weight"),
-            q_dim,
-            hidden,
-            &self.chunk.normed,
-            &mut self.chunk.q,
-        )?;
-        self.chunk.k.clear();
-        self.chunk.k.resize(rows * kv_dim, 0.0);
-        self.ctx.linear_batch(
-            &format!("{prefix}self_attn.k_proj.weight"),
-            kv_dim,
-            hidden,
-            &self.chunk.normed,
-            &mut self.chunk.k,
-        )?;
-        self.chunk.v.clear();
-        self.chunk.v.resize(rows * kv_dim, 0.0);
-        self.ctx.linear_batch(
-            &format!("{prefix}self_attn.v_proj.weight"),
-            kv_dim,
-            hidden,
-            &self.chunk.normed,
-            &mut self.chunk.v,
-        )?;
-        for row in 0..rows {
-            self.ctx.add_bias(
-                &mut self.chunk.q[row * q_dim..(row + 1) * q_dim],
-                &format!("{prefix}self_attn.q_proj"),
-            );
-            self.ctx.add_bias(
-                &mut self.chunk.k[row * kv_dim..(row + 1) * kv_dim],
-                &format!("{prefix}self_attn.k_proj"),
-            );
-            self.ctx.add_bias(
-                &mut self.chunk.v[row * kv_dim..(row + 1) * kv_dim],
-                &format!("{prefix}self_attn.v_proj"),
-            );
-        }
-
-        // Rope all rows (the positions per row), append ALL rows' K/V in row
-        // order — the causal prefix exactly as the per-position path builds
-        // it — then ONE chunk-batched attention over the whole span (the KV
-        // read once for the chunk, not once per row; P1 #3 phase 2). The
-        // online-block kernel with the absolute-aligned blocks keeps the
-        // result bit-exact with the per-position path.
-        self.chunk.attn_out.clear();
-        self.chunk.attn_out.resize(rows * q_dim, 0.0);
-        for row in 0..rows {
-            let position = offset + row;
-            ops::rope_heads_scaled(
-                &mut self.chunk.q[row * q_dim..(row + 1) * q_dim],
-                cfg.q_heads,
-                cfg.head_dim,
-                cfg.rotary_dim,
-                position,
-                cfg.rope_theta,
-            &cfg.rope_scaling,
-            );
-            ops::rope_heads_scaled(
-                &mut self.chunk.k[row * kv_dim..(row + 1) * kv_dim],
-                cfg.kv_heads,
-                cfg.head_dim,
-                cfg.rotary_dim,
-                position,
-                cfg.rope_theta,
-            &cfg.rope_scaling,
-            );
-        }
-        for row in 0..rows {
-            self.ctx.cache_append(
-                layer,
-                &self.chunk.k[row * kv_dim..(row + 1) * kv_dim],
-                &self.chunk.v[row * kv_dim..(row + 1) * kv_dim],
-            );
-        }
-        self.ctx.attention_chunk(
-            layer,
-            offset,
-            rows,
-            &self.chunk.q,
-            &mut self.chunk.attn_out,
-        );
-
-        // Output projection as a batched GEMM (plus the o_proj bias), then the
-        // residual add.
-        self.chunk.attn_projected.clear();
-        self.chunk.attn_projected.resize(rows * hidden, 0.0);
-        self.ctx.linear_batch(
-            &format!("{prefix}self_attn.o_proj.weight"),
-            hidden,
-            q_dim,
-            &self.chunk.attn_out,
-            &mut self.chunk.attn_projected,
-        )?;
-        for row in 0..rows {
-            self.ctx.add_bias(
-                &mut self.chunk.attn_projected[row * hidden..(row + 1) * hidden],
-                &format!("{prefix}self_attn.o_proj"),
-            );
-        }
-        for (value, residual) in self
-            .chunk
-            .attn_projected
-            .iter()
-            .zip(self.chunk.hidden.iter_mut())
-        {
-            *residual += *value;
-        }
-
-        // Post-attention norm per row.
-        self.chunk.normed.clear();
-        self.chunk.normed.resize(rows * hidden, 0.0);
-        for row in 0..rows {
-            let range = row * hidden..(row + 1) * hidden;
-            self.chunk.normed[range.clone()].copy_from_slice(&self.chunk.hidden[range.clone()]);
-            self.ctx.rmsnorm(
-                &format!("{prefix}post_attention_layernorm"),
-                &mut self.chunk.normed[range],
-            )?;
-        }
-
-        // Feed-forward as batched GEMMs: gate/up, per-row SwiGLU, down.
-        self.chunk.gate.clear();
-        self.chunk.gate.resize(rows * intermediate, 0.0);
-        self.ctx.linear_batch(
-            &format!("{prefix}mlp.gate_proj.weight"),
-            intermediate,
-            hidden,
-            &self.chunk.normed,
-            &mut self.chunk.gate,
-        )?;
-        self.chunk.up.clear();
-        self.chunk.up.resize(rows * intermediate, 0.0);
-        self.ctx.linear_batch(
-            &format!("{prefix}mlp.up_proj.weight"),
-            intermediate,
-            hidden,
-            &self.chunk.normed,
-            &mut self.chunk.up,
-        )?;
-        for row in 0..rows {
-            ops::silu_multiply(
-                &mut self.chunk.gate[row * intermediate..(row + 1) * intermediate],
-                &self.chunk.up[row * intermediate..(row + 1) * intermediate],
-            );
-        }
-        self.chunk.mlp_out.clear();
-        self.chunk.mlp_out.resize(rows * hidden, 0.0);
-        self.ctx.linear_batch(
-            &format!("{prefix}mlp.down_proj.weight"),
-            hidden,
-            intermediate,
-            &self.chunk.gate,
-            &mut self.chunk.mlp_out,
-        )?;
-        for (value, residual) in self
-            .chunk
-            .mlp_out
-            .iter()
-            .zip(self.chunk.hidden.iter_mut())
-        {
-            *residual += *value;
-        }
-        Ok(())
-    }
-
-    /// One decoder layer: input norm → attention → residual add →
-    /// post-attention norm → MLP → residual add.
-    fn forward_layer(&mut self, layer: usize, position: usize) -> Result<(), String> {
-        let prefix = format!("{}.layers.{layer}.", self.unit_prefix);
-
-        // Input norm: the attention reads it.
-        self.scratch.normed.clear();
-        self.scratch.normed.extend_from_slice(&self.scratch.hidden);
-        self.ctx
-            .rmsnorm(&format!("{prefix}input_layernorm"), &mut self.scratch.normed)?;
-
-        self.forward_attention(&prefix, layer, position)?;
-
-        // Residual add: hidden += attn_projected.
-        for (value, residual) in self
-            .scratch
-            .attn_projected
-            .iter()
-            .zip(self.scratch.hidden.iter_mut())
-        {
-            *residual += *value;
-        }
-
-        // Post-attention norm, then the feed-forward block, then its residual.
-        self.scratch.normed.clear();
-        self.scratch.normed.extend_from_slice(&self.scratch.hidden);
-        self.ctx.rmsnorm(
-            &format!("{prefix}post_attention_layernorm"),
-            &mut self.scratch.normed,
-        )?;
-        self.forward_mlp(&prefix)?;
-        let mlp_out = std::mem::take(&mut self.scratch.mlp_out);
-        for (value, residual) in mlp_out.iter().zip(self.scratch.hidden.iter_mut()) {
-            *residual += value;
-        }
-        self.scratch.mlp_out = mlp_out;
-        Ok(())
-    }
-
-    /// Attention block over `scratch.normed`, written to
-    /// `scratch.attn_projected` (the caller owns the residual add). Qwen2
-    /// carries q/k/v/o biases — the adds apply when the units exist.
-    fn forward_attention(
-        &mut self,
-        prefix: &str,
-        layer: usize,
-        position: usize,
-    ) -> Result<(), String> {
-        let cfg = &self.cfg;
-        let q_dim = cfg.q_heads * cfg.head_dim;
-        let kv_dim = cfg.kv_heads * cfg.head_dim;
-
-        self.scratch.q.clear();
-        self.scratch.q.resize(q_dim, 0.0);
-        self.ctx.linear(
-            &format!("{prefix}self_attn.q_proj.weight"),
-            q_dim,
-            cfg.hidden_size,
-            &self.scratch.normed,
-            &mut self.scratch.q,
-        )?;
-        self.ctx
-            .add_bias(&mut self.scratch.q, &format!("{prefix}self_attn.q_proj"));
-
-        self.scratch.k.clear();
-        self.scratch.k.resize(kv_dim, 0.0);
-        self.ctx.linear(
-            &format!("{prefix}self_attn.k_proj.weight"),
-            kv_dim,
-            cfg.hidden_size,
-            &self.scratch.normed,
-            &mut self.scratch.k,
-        )?;
-        self.ctx
-            .add_bias(&mut self.scratch.k, &format!("{prefix}self_attn.k_proj"));
-
-        self.scratch.v.clear();
-        self.scratch.v.resize(kv_dim, 0.0);
-        self.ctx.linear(
-            &format!("{prefix}self_attn.v_proj.weight"),
-            kv_dim,
-            cfg.hidden_size,
-            &self.scratch.normed,
-            &mut self.scratch.v,
-        )?;
-        self.ctx
-            .add_bias(&mut self.scratch.v, &format!("{prefix}self_attn.v_proj"));
-
-        // Rotate-half rope over the full head span of every head.
-        ops::rope_heads_scaled(
-            &mut self.scratch.q,
-            cfg.q_heads,
-            cfg.head_dim,
-            cfg.rotary_dim,
-            position,
-            cfg.rope_theta,
-        &cfg.rope_scaling,
-        );
-        ops::rope_heads_scaled(
-            &mut self.scratch.k,
-            cfg.kv_heads,
-            cfg.head_dim,
-            cfg.rotary_dim,
-            position,
-            cfg.rope_theta,
-        &cfg.rope_scaling,
-        );
-
-        if std::env::var("CHEETAH_BISECT").is_ok() {
-            eprintln!(
-                "BISECT q_roped L{layer} p{position} [0:8]: {:?}",
-                &self.scratch.q[..8]
-            );
-            eprintln!(
-                "BISECT k_roped L{layer} p{position} [0:8]: {:?}",
-                &self.scratch.k[..8]
-            );
-        }
-
-        // Append K/V to the cache for this position, then GQA attention over
-        // the visible cached keys (the resolved sliding window applies —
-        // qwen2's `use_sliding_window: false` resolves it to full attention).
-        self.ctx.cache_append(layer, &self.scratch.k, &self.scratch.v);
-        self.scratch.attn_out.clear();
-        self.scratch.attn_out.resize(q_dim, 0.0);
-        self.ctx
-            .attention(layer, position, &self.scratch.q, &mut self.scratch.attn_out);
-
-        // Output projection (plus qwen2's o_proj bias).
-        self.scratch.attn_projected.clear();
-        self.scratch
-            .attn_projected
-            .resize(cfg.hidden_size, 0.0);
-        self.ctx.linear(
-            &format!("{prefix}self_attn.o_proj.weight"),
-            cfg.hidden_size,
-            q_dim,
-            &self.scratch.attn_out,
-            &mut self.scratch.attn_projected,
-        )?;
-        self.ctx
-            .add_bias(&mut self.scratch.attn_projected, &format!("{prefix}self_attn.o_proj"));
-        Ok(())
-    }
-
-    /// Feed-forward over `scratch.normed`, written to `scratch.mlp_out` —
-    /// the caller owns the residual add. SwiGLU: `down(silu(gate·x) ⊙ up·x)`.
-    fn forward_mlp(&mut self, prefix: &str) -> Result<(), String> {
-        let cfg = &self.cfg;
-
-        self.scratch.gate.clear();
-        self.scratch.gate.resize(cfg.intermediate_size, 0.0);
-        self.ctx.linear(
-            &format!("{prefix}mlp.gate_proj.weight"),
-            cfg.intermediate_size,
-            cfg.hidden_size,
-            &self.scratch.normed,
-            &mut self.scratch.gate,
-        )?;
-
-        self.scratch.up.clear();
-        self.scratch.up.resize(cfg.intermediate_size, 0.0);
-        self.ctx.linear(
-            &format!("{prefix}mlp.up_proj.weight"),
-            cfg.intermediate_size,
-            cfg.hidden_size,
-            &self.scratch.normed,
-            &mut self.scratch.up,
-        )?;
-
-        ops::silu_multiply(&mut self.scratch.gate, &self.scratch.up);
-
-        self.scratch.mlp_out.clear();
-        self.scratch.mlp_out.resize(cfg.hidden_size, 0.0);
-        self.ctx.linear(
-            &format!("{prefix}mlp.down_proj.weight"),
-            cfg.hidden_size,
-            cfg.intermediate_size,
-            &self.scratch.gate,
-            &mut self.scratch.mlp_out,
-        )?;
-        Ok(())
-    }
-}
-
-impl ModelForward for Qwen2Native {
-/// Runs the Qwen2 forward pass over `tokens` starting at absolute
-/// position `offset` and returns the final-position logits — the
-/// backend-agnostic [`ModelForward`] entry delegating to `run_forward`.
-    fn forward(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
-        self.run_forward(tokens, offset)
-    }
-
-/// Clears the toolbox KV caches between generations.
-    fn clear_cache(&mut self) {
-        self.ctx.clear_kv();
-    }
-
-    /// Captures the toolbox KV state for cross-generation prefix reuse.
-    fn kv_snapshot(&self) -> Option<KvSnapshot> {
-        Some(self.ctx.kv_snapshot())
-    }
-
-    /// Restores a cached prefix into the (freshly cleared) toolbox KV —
-    /// native caches restore in their own storage mode (f32 or Q8), so a
-    /// prefix captured by the same runtime restores bit-exact.
-    fn restore_kv_prefix(&mut self, snapshot: &KvSnapshot, positions: usize) -> bool {
-        self.ctx.restore_kv_prefix(snapshot, positions);
-        true
-    }
-
-    /// The speculative-decoding rollback (the toolbox truncates in place;
-    /// capacity is kept, and re-appending the dropped span is bit-equivalent
-    /// to a fresh append).
-    fn kv_truncate(&mut self, positions: usize) -> bool {
-        self.ctx.kv_truncate(positions);
-        true
-    }
-
-    /// The speculative-verification forward (L6): the drafted span runs
-    /// through the chunked path exactly as a prefill does (documented
-    /// bit-exact with the per-position path), then EVERY position's
-    /// post-norm logits come back, flattened `[n, vocab]`. The per-row cost
-    /// is one rmsnorm + one lm_head sweep; the span's KV rows all append
-    /// (the caller truncates to the accepted prefix). The span is always a
-    /// draft length (≤ the speculative k, single digits) — one chunk, so
-    /// `chunk.hidden` holds every row.
-    fn forward_verify(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
-        if tokens.len() == 1 {
-            return self.forward(tokens, offset);
-        }
-        self.ctx.validate_tokens(tokens)?;
-        self.ctx.reserve_kv(offset + tokens.len());
-        self.forward_chunked(tokens, offset, crate::chat::native::ops::prefill_chunk_size())?;
-        let hidden = self.cfg.hidden_size;
-        let head_unit = if self.cfg.tie_word_embeddings {
-            self.embed_unit
-        } else {
-            "lm_head.weight"
-        };
-        let mut all = Vec::with_capacity(tokens.len() * self.cfg.vocab_size);
-        let mut logits = std::mem::take(&mut self.scratch.logits);
-        for row in 0..tokens.len() {
-            self.scratch.hidden.clear();
-            self.scratch
-                .hidden
-                .extend_from_slice(&self.chunk.hidden[row * hidden..(row + 1) * hidden]);
-            self.ctx.rmsnorm(self.norm_unit, &mut self.scratch.hidden)?;
-            logits.clear();
-            logits.resize(self.cfg.vocab_size, 0.0);
-            self.ctx
-                .lm_head_into(head_unit, &self.scratch.hidden, &mut logits)?;
-            all.extend_from_slice(&logits);
-        }
-        self.scratch.logits = logits;
-        self.ctx.drop_disk_units_of_layer(0);
-        Ok(all)
-    }
-
-/// Reports the constant backend label `"native-cpu"`.
-    fn device_name(&self) -> &'static str {
-        "native-cpu"
-    }
-
-/// Exposes the family runtime for Ant page-level tier transitions — the
-/// native backend owns mmap-backed weights, so its tiers act on real pages.
-    fn as_ant_tier_control(&mut self) -> Option<&mut dyn AntTierControl> {
-        Some(self)
-    }
-}
-
-#[cfg(feature = "image")]
-impl crate::chat::image::runtime::EmbeddingSpliceBackbone for Qwen2Native {
-    fn hidden_size(&self) -> usize {
-        self.cfg.hidden_size
-    }
-
-    fn forward_embedded(
-        &mut self,
-        embeddings: &[f32],
-        offset: usize,
-        chunk_rows: usize,
-    ) -> Result<Vec<f32>, String> {
-        self.forward_embedded_impl(embeddings, offset, chunk_rows)
-    }
-
-    fn embedding_row_into(&mut self, token: usize, out: &mut [f32]) -> Result<(), String> {
-        let mut owned = out.to_vec();
-        self.ctx
-            .embedding_row_into_unit(self.embed_unit, token, &mut owned)?;
-        out.copy_from_slice(&owned);
-        Ok(())
-    }
-}
-
-impl AntTierControl for Qwen2Native {
-/// Ant page-in: faults one unit's pages back into the resident set; the
-/// bool reports whether the units manifest knows the unit.
-    fn page_in_unit(&mut self, unit_id: &str, _tier: i32) -> bool {
-        self.ctx.page_in_unit(unit_id)
-    }
-
-/// Ant evict: drops one unit's pages to the disk tier; the bool reports
-/// whether the units manifest knows the unit.
-    fn evict_unit(&mut self, unit_id: &str) -> bool {
-        self.ctx.evict_unit(unit_id)
-    }
-}
 
 /// Native backend loader for this registration: dispatches on the config's
 /// `model_type` (config data, not a family branch) to the generation's
@@ -895,7 +120,7 @@ fn qwen_native_loader(
         return qwen3_native_loader(model_dir, _config_bytes, raw_config, plan, family);
     }
     let ctx = OpsToolbox::open(model_dir, raw_config, plan, family)?;
-    Ok(Box::new(Qwen2Native::new(ctx, family.unit_prefix)))
+    Ok(Box::new(QwenNative::new(ctx, family.unit_prefix)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1807,7 +1032,7 @@ mod qwen2_hf_parity {
             .expect("the qwen2 family constants are registered");
         let ctx = OpsToolbox::open(&dir, &raw, &BTreeMap::new(), family)
             .map_err(|e| format!("open: {e}"))?;
-        let mut model = Qwen2Native::new(ctx, family.unit_prefix);
+        let mut model = QwenNative::new(ctx, family.unit_prefix);
         model.ctx.force_kv_f32();
         eprintln!(
             "BISECT qwen2 cfg: rotary_dim={} head_dim={} q_heads={} kv_heads={} hidden={} theta={}",
@@ -1825,7 +1050,7 @@ mod qwen2_hf_parity {
         // The op-by-op bisect: row 0's first two stages against the python
         // anchors (the embedding row + the first rmsnorm).
         {
-            let probe = Qwen2Native::new(
+            let probe = QwenNative::new(
                 OpsToolbox::open(
                 &dir,
                 &raw,
@@ -1867,7 +1092,7 @@ mod qwen2_hf_parity {
         // deviate, it is in the shared operators.
         let ctx2 = OpsToolbox::open(&dir, &raw, &BTreeMap::new(), family)
             .map_err(|e| format!("open: {e}"))?;
-        let mut per = Qwen2Native::new(ctx2, family.unit_prefix);
+        let mut per = QwenNative::new(ctx2, family.unit_prefix);
         per.ctx.force_kv_f32();
         per.forward(&[1], 0).unwrap();
         // The second step runs forward_attention at position 1 — the first
@@ -1945,7 +1170,7 @@ mod qwen2_hf_parity {
 /// The qwen3 family's native runtime: the llama-shaped sequential-residual
 /// block with the family's per-head q/k norms.
 #[derive(Clone)]
-pub(crate) struct Qwen3Native {
+pub(crate) struct QwenNative {
     /// Resolved hyper-parameters (config → units manifest → family constants).
     pub(crate) cfg: DecoderConfig,
     /// Shared operators + inference state (store, caches, Ant plumbing).
@@ -1954,30 +1179,65 @@ pub(crate) struct Qwen3Native {
     pub(crate) scratch: Scratch,
     /// Chunked-prefill activation buffers (`[rows, width]` stacks).
     pub(crate) chunk: ChunkScratch,
+    /// The family's unit-name prefix (`"model"`, or a fused-checkpoint
+    /// namespace like `"language_model.model"` for the llava splice) — every
+    /// runtime unit lookup composes through this instead of hardcoding.
+    pub(crate) unit_prefix: &'static str,
+    /// The composed embedding-table and final-norm unit ids (leaked statics
+    /// built from the prefix at construction — one allocation per load).
+    pub(crate) embed_unit: &'static str,
+    pub(crate) norm_unit: &'static str,
 }
 
-impl Qwen3Native {
+impl QwenNative {
     /// Fixture/test constructor around an already-resolved config and store.
     #[cfg(test)]
     pub(crate) fn with_store(cfg: DecoderConfig, store: Arc<MmapWeightStore>) -> Self {
+        Self::with_store_prefixed(cfg, store, "model")
+    }
+
+    /// The test constructor with an explicit unit prefix (the fused-
+    /// checkpoint namespace path).
+    /// The test constructor with an explicit unit prefix (the fused-
+    /// checkpoint namespace path).
+    #[cfg(test)]
+    pub(crate) fn with_store_prefixed(
+        cfg: DecoderConfig,
+        store: Arc<MmapWeightStore>,
+        unit_prefix: &'static str,
+    ) -> Self {
         let ctx = OpsToolbox::with_store(cfg.clone(), store);
+        let embed_unit: &'static str =
+            Box::leak(format!("{unit_prefix}.embed_tokens.weight").into_boxed_str());
+        let norm_unit: &'static str =
+            Box::leak(format!("{unit_prefix}.norm").into_boxed_str());
         Self {
             scratch: Scratch::new(&cfg),
             chunk: ChunkScratch::new(),
             cfg,
             ctx,
+            unit_prefix,
+            embed_unit,
+            norm_unit,
         }
     }
 
     /// Loader-path constructor: the toolbox already carries the resolved
     /// config and the installed Ant residency plan.
-    fn new(ctx: OpsToolbox) -> Self {
+    pub(crate) fn new(ctx: OpsToolbox, unit_prefix: &'static str) -> Self {
         let cfg = ctx.cfg.clone();
+        let embed_unit: &'static str =
+            Box::leak(format!("{unit_prefix}.embed_tokens.weight").into_boxed_str());
+        let norm_unit: &'static str =
+            Box::leak(format!("{unit_prefix}.norm").into_boxed_str());
         Self {
             scratch: Scratch::new(&cfg),
             chunk: ChunkScratch::new(),
             cfg,
             ctx,
+            unit_prefix,
+            embed_unit,
+            norm_unit,
         }
     }
 
@@ -2015,7 +1275,7 @@ impl Qwen3Native {
     /// disk-tier ones drop now and re-fault from the OS page cache.
     fn lm_head(&mut self) -> Result<Vec<f32>, String> {
         let head_unit = if self.cfg.tie_word_embeddings {
-            "model.embed_tokens.weight"
+            self.embed_unit
         } else {
             "lm_head.weight"
         };
@@ -2029,14 +1289,14 @@ impl Qwen3Native {
     /// final norm.
     fn forward_position(&mut self, token: usize, position: usize) -> Result<(), String> {
         self.ctx
-            .embedding_row_into(token, &mut self.scratch.hidden)?;
+            .embedding_row_into_unit(self.embed_unit, token, &mut self.scratch.hidden)?;
         for layer in 0..self.cfg.num_layers {
             self.forward_layer(layer, position)?;
             // Ant: release this layer's disk-tier pages right away so the
             // transient footprint stays near one layer, not the whole model.
             self.ctx.drop_disk_units_of_layer(layer as i32);
         }
-        self.ctx.rmsnorm("model.norm", &mut self.scratch.hidden)?;
+        self.ctx.rmsnorm(self.norm_unit, &mut self.scratch.hidden)?;
         Ok(())
     }
 
@@ -2121,7 +1381,7 @@ impl Qwen3Native {
         let kv_dim = cfg.kv_heads * cfg.head_dim;
         let hidden = cfg.hidden_size;
         let intermediate = cfg.intermediate_size;
-        let prefix = format!("model.layers.{layer}.");
+        let prefix = format!("{}.layers.{layer}.", self.unit_prefix);
 
         // Input norm per row.
         self.chunk.normed.clear();
@@ -2327,7 +1587,7 @@ impl Qwen3Native {
     /// One decoder layer: input norm → attention → residual add →
     /// post-attention norm → MLP → residual add.
     fn forward_layer(&mut self, layer: usize, position: usize) -> Result<(), String> {
-        let prefix = format!("model.layers.{layer}.");
+        let prefix = format!("{}.layers.{layer}.", self.unit_prefix);
 
         // Input norm: the attention reads it.
         self.scratch.normed.clear();
@@ -2601,9 +1861,107 @@ impl Qwen3Native {
         )?;
         Ok(())
     }
+    fn run_chunk_layers(&mut self, offset: usize, rows: usize) -> Result<(), String> {
+        let hidden = self.cfg.hidden_size;
+        for layer in 0..self.cfg.num_layers {
+            self.forward_layer_chunk(layer, offset, rows)?;
+            // Ant: same per-layer page release as the per-position path.
+            self.ctx.drop_disk_units_of_layer(layer as i32);
+        }
+        // Only the final position feeds the LM head: norm its residual row
+        // into `scratch.hidden` (the caller's logits input).
+        let last_row_start = (rows - 1) * hidden;
+        self.scratch.hidden.clear();
+        self.scratch
+            .hidden
+            .extend_from_slice(&self.chunk.hidden[last_row_start..last_row_start + hidden]);
+        self.ctx.rmsnorm(self.norm_unit, &mut self.scratch.hidden)?;
+        Ok(())
+    }
+
+    #[cfg(any(feature = "image", test))]
+    pub(crate) fn forward_embedded_impl(
+        &mut self,
+        embeddings: &[f32],
+        offset: usize,
+        chunk_rows: usize,
+    ) -> Result<Vec<f32>, String> {
+        assert_eq!(
+            embeddings.len() % self.cfg.hidden_size,
+            0,
+            "embedded stream must be a multiple of the hidden width"
+        );
+        self.ctx.reserve_kv(offset + embeddings.len() / self.cfg.hidden_size);
+        for start in (0..embeddings.len() / self.cfg.hidden_size).step_by(chunk_rows.max(1)) {
+            let rows = (chunk_rows.max(1)).min(embeddings.len() / self.cfg.hidden_size - start);
+            self.chunk.resize_for(&self.cfg, rows);
+            self.chunk.hidden.clear();
+            self.chunk.hidden.extend_from_slice(
+                &embeddings[start * self.cfg.hidden_size..(start + rows) * self.cfg.hidden_size],
+            );
+            self.run_chunk_layers(offset + start, rows)?;
+        }
+        self.lm_head()
+    }
+
+    /// The image-text splice point (Part E1.2): run the decoder over a
+    /// precomputed embedding stream — text tokens' embedding rows with the
+    /// projected vision features scattered into the image-token spans.
+    /// Same KV/lm-head contract as [`Self::forward_with_chunk`]; positions
+    /// stay sequential (image tokens take their stream positions).
+    /// The embedding-model forward: the layers + the final norm over EVERY
+    /// position, then the sequence mean via the `reduce.mean` catalog
+    /// operator — the sentence vector (no lm head, no logits).
+    pub(crate) fn forward_mean_pooled(
+        &mut self,
+        tokens: &[u32],
+        offset: usize,
+    ) -> Result<Vec<f32>, String> {
+        self.ctx.validate_tokens(tokens)?;
+        self.ctx.reserve_kv(offset + tokens.len());
+        let rows = tokens.len();
+        let hidden = self.cfg.hidden_size;
+        self.chunk.resize_for(&self.cfg, rows);
+        self.chunk.hidden.clear();
+        let mut row = std::mem::take(&mut self.scratch.hidden);
+        for &token in tokens {
+            self.ctx
+                .embedding_row_into_unit(self.embed_unit, token as usize, &mut row)?;
+            self.chunk.hidden.extend_from_slice(&row);
+        }
+        self.scratch.hidden = row;
+        for layer in 0..self.cfg.num_layers {
+            self.forward_layer_chunk(layer, offset, rows)?;
+            self.ctx.drop_disk_units_of_layer(layer as i32);
+        }
+        // The final norm over EVERY position (the lm head is not consulted;
+        // the embedding replaces the logits entirely).
+        for row_index in 0..rows {
+            let base = row_index * hidden;
+            let normed = &mut self.chunk.hidden[base..base + hidden];
+            self.ctx.rmsnorm(self.norm_unit, normed)?;
+        }
+        // The sequence mean: axis 1 of the [rows, hidden] buffer — the
+        // `reduce.mean` catalog operator (op 18, parity-tested).
+        let mut pooled = vec![0f32; hidden];
+        match crate::chat::ops::native_op_for("reduce.mean") {
+            Some(crate::chat::ops::NativeOp::Reduce(reduce_mean)) => {
+                reduce_mean(&self.chunk.hidden, rows as u32, hidden as u32, 1, &mut pooled);
+            }
+            other => {
+                return Err(format!(
+                    "reduce.mean should be a Reduce operator, got {other:?}"
+                ))
+            }
+        }
+        Ok(pooled)
+    }
 }
 
-impl ModelForward for Qwen3Native {
+    /// The layer stack + final norm over whatever `chunk.hidden` currently
+    /// holds — the shared tail of the token-stacked and embedding-spliced
+    /// chunk paths.
+impl ModelForward for QwenNative {
 /// Runs the Qwen3 forward pass over `tokens` starting at absolute
 /// position `offset` and returns the final-position logits — the
 /// backend-agnostic [`ModelForward`] entry delegating to `run_forward`.
@@ -2654,7 +2012,7 @@ impl ModelForward for Qwen3Native {
         self.forward_chunked(tokens, offset, ops::prefill_chunk_size())?;
         let hidden = self.cfg.hidden_size;
         let head_unit = if self.cfg.tie_word_embeddings {
-            "model.embed_tokens.weight"
+            self.embed_unit
         } else {
             "lm_head.weight"
         };
@@ -2689,7 +2047,7 @@ impl ModelForward for Qwen3Native {
     }
 }
 
-impl AntTierControl for Qwen3Native {
+impl AntTierControl for QwenNative {
 /// Ant page-in: faults one unit's pages back into the resident set; the
 /// bool reports whether the units manifest knows the unit.
     fn page_in_unit(&mut self, unit_id: &str, _tier: i32) -> bool {
@@ -2700,6 +2058,30 @@ impl AntTierControl for Qwen3Native {
 /// whether the units manifest knows the unit.
     fn evict_unit(&mut self, unit_id: &str) -> bool {
         self.ctx.evict_unit(unit_id)
+    }
+}
+
+#[cfg(feature = "image")]
+impl crate::chat::image::runtime::EmbeddingSpliceBackbone for QwenNative {
+    fn hidden_size(&self) -> usize {
+        self.cfg.hidden_size
+    }
+
+    fn forward_embedded(
+        &mut self,
+        embeddings: &[f32],
+        offset: usize,
+        chunk_rows: usize,
+    ) -> Result<Vec<f32>, String> {
+        self.forward_embedded_impl(embeddings, offset, chunk_rows)
+    }
+
+    fn embedding_row_into(&mut self, token: usize, out: &mut [f32]) -> Result<(), String> {
+        let mut owned = out.to_vec();
+        self.ctx
+            .embedding_row_into_unit(self.embed_unit, token, &mut owned)?;
+        out.copy_from_slice(&owned);
+        Ok(())
     }
 }
 
@@ -2714,7 +2096,7 @@ fn qwen3_native_loader(
     family: ModelFamily,
 ) -> Result<Box<dyn ModelForward>, String> {
     let ctx = OpsToolbox::open(model_dir, raw_config, plan, family)?;
-    Ok(Box::new(Qwen3Native::new(ctx)))
+    Ok(Box::new(QwenNative::new(ctx, family.unit_prefix)))
 }
 
 // ---------------------------------------------------------------------------
@@ -3612,7 +2994,7 @@ mod qwen3moe_hf_parity {
             .expect("the qwen3 family constants are registered");
         let ctx = OpsToolbox::open(&dir, &raw, &BTreeMap::new(), family)
             .map_err(|e| format!("open: {e}"))?;
-        let mut model = Qwen3Native::new(ctx);
+        let mut model = QwenNative::new(ctx, "model");
         model.ctx.force_kv_f32();
 
         let tokens: Vec<u32> = (1..=12).collect();
@@ -3623,13 +3005,13 @@ mod qwen3moe_hf_parity {
         // scratch.hidden holds the post-L0 hidden — the anchor comparison
         // splits "the ops in isolation" from "the real forward's flow".
         {
-            let real = Qwen3Native::new(OpsToolbox::open(
+            let real = QwenNative::new(OpsToolbox::open(
                 &dir,
                 &raw,
                 &BTreeMap::new(),
                 family,
             )
-            .map_err(|e| format!("open: {e}"))?);
+            .map_err(|e| format!("open: {e}"))?, "model");
             let mut real = real;
             real.forward_position(1, 0).unwrap();
             eprintln!(
@@ -3667,7 +3049,7 @@ mod qwen3moe_hf_parity {
         // deviate, it is in the shared operators.
         let ctx2 = OpsToolbox::open(&dir, &raw, &BTreeMap::new(), family)
             .map_err(|e| format!("open: {e}"))?;
-        let mut per = Qwen3Native::new(ctx2);
+        let mut per = QwenNative::new(ctx2, "model");
         let per_logits = per.forward(&[1], 0).unwrap();
         let ref_row0: Vec<f32> = reference[..128 * 4]
             .chunks_exact(4)
@@ -3764,7 +3146,7 @@ mod mistral1_hf_parity {
             .expect("the qwen3 family constants are registered");
         let ctx = OpsToolbox::open(&dir, &raw, &BTreeMap::new(), family)
             .map_err(|e| format!("open: {e}"))?;
-        let mut model = Qwen3Native::new(ctx);
+        let mut model = QwenNative::new(ctx, "model");
 
         let tokens: Vec<u32> = (1..=12).collect();
         let reference = std::fs::read(dir.join("reference.logits"))?;
@@ -3774,13 +3156,13 @@ mod mistral1_hf_parity {
         // scratch.hidden holds the post-L0 hidden — the anchor comparison
         // splits "the ops in isolation" from "the real forward's flow".
         {
-            let real = Qwen3Native::new(OpsToolbox::open(
+            let real = QwenNative::new(OpsToolbox::open(
                 &dir,
                 &raw,
                 &BTreeMap::new(),
                 family,
             )
-            .map_err(|e| format!("open: {e}"))?);
+            .map_err(|e| format!("open: {e}"))?, "model");
             let mut real = real;
             real.forward_position(1, 0).unwrap();
             eprintln!(
@@ -3818,7 +3200,7 @@ mod mistral1_hf_parity {
         // deviate, it is in the shared operators.
         let ctx2 = OpsToolbox::open(&dir, &raw, &BTreeMap::new(), family)
             .map_err(|e| format!("open: {e}"))?;
-        let mut per = Qwen3Native::new(ctx2);
+        let mut per = QwenNative::new(ctx2, "model");
         let per_logits = per.forward(&[1], 0).unwrap();
         let ref_row0: Vec<f32> = reference[..128 * 4]
             .chunks_exact(4)
@@ -3918,7 +3300,7 @@ mod mistral_nemo_hf_parity {
             .expect("the qwen3 family constants are registered");
         let ctx = OpsToolbox::open(&dir, &raw, &BTreeMap::new(), family)
             .map_err(|e| format!("open: {e}"))?;
-        let mut model = Qwen3Native::new(ctx);
+        let mut model = QwenNative::new(ctx, "model");
         model.ctx.force_kv_f32();
 
         let tokens: Vec<u32> = (1..=12).collect();
@@ -3929,13 +3311,13 @@ mod mistral_nemo_hf_parity {
         // scratch.hidden holds the post-L0 hidden — the anchor comparison
         // splits "the ops in isolation" from "the real forward's flow".
         {
-            let real = Qwen3Native::new(OpsToolbox::open(
+            let real = QwenNative::new(OpsToolbox::open(
                 &dir,
                 &raw,
                 &BTreeMap::new(),
                 family,
             )
-            .map_err(|e| format!("open: {e}"))?);
+            .map_err(|e| format!("open: {e}"))?, "model");
             let mut real = real;
             real.forward_position(1, 0).unwrap();
             eprintln!(
@@ -3956,13 +3338,13 @@ mod mistral_nemo_hf_parity {
         // The op-by-op bisect: row 0's first two stages against the python
         // anchors (the embedding row + the first rmsnorm).
         {
-            let mut probe = Qwen3Native::new(OpsToolbox::open(
+            let mut probe = QwenNative::new(OpsToolbox::open(
                 &dir,
                 &raw,
                 &BTreeMap::new(),
                 family,
             )
-            .map_err(|e| format!("open: {e}"))?);
+            .map_err(|e| format!("open: {e}"))?, "model");
             let mut row = Vec::new();
             probe
                 .ctx
@@ -4099,7 +3481,7 @@ mod mistral_nemo_hf_parity {
         // deviate, it is in the shared operators.
         let ctx2 = OpsToolbox::open(&dir, &raw, &BTreeMap::new(), family)
             .map_err(|e| format!("open: {e}"))?;
-        let mut per = Qwen3Native::new(ctx2);
+        let mut per = QwenNative::new(ctx2, "model");
         let per_logits = per.forward(&[1], 0).unwrap();
         let ref_row0: Vec<f32> = reference[..128 * 4]
             .chunks_exact(4)
