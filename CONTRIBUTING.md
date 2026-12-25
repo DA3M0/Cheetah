@@ -14,7 +14,10 @@ Bugs and feature plans are tracked as GitHub issues — we file them for
 ourselves too, so the roadmap and the known problems are visible to
 everyone. Plans live in two tiers: the deep design notes are local, the
 issue carries the full self-contained scope (an outsider needs nothing
-else).
+else). Scope note: the current issue set carries the roadmap through the
+2.0 series; the maintainers do not self-file issues beyond it — external
+bug reports are always welcome as issues, and post-2.0 planning lives in
+the developer documentation instead.
 
 ## The contribution ladder
 
