@@ -174,593 +174,16 @@ fn qwen_vulkan_loader(
     raw_config: Value,
     plan: &BTreeMap<String, String>,
 ) -> Result<Box<dyn ModelForward>, String> {
-    if raw_config
+    let is_qwen3 = raw_config
         .get("model_type")
         .and_then(Value::as_str)
-        .is_some_and(|model_type| model_type.starts_with("qwen3"))
-    {
-        return qwen3_vulkan_loader(weight_paths, _config_bytes, raw_config, plan);
-    }
-    let config = qwen2_vulkan_config(&raw_config)?;
-    Ok(Box::new(Qwen2VulkanExecutor::load(weight_paths, &config, plan)?))
-}
-
-// ---------------------------------------------------------------------------
-// The family's own Vulkan executor (Part B Phase 2): the decode graph lives
-// in this registration file. Qwen2's block is the llama baseline shape —
-// RMSNorm → biased split q/k/v → full-span rotate-half rope → GQA attention
-// → o_proj → residual → RMSNorm → gate/up activation/down → residual — with
-// the attention biases captured inside the projections (qwen2 has q/k/v
-// biases, no o_proj bias) and no qk-norm / embedding scale / MoE.
-// ---------------------------------------------------------------------------
-
-#[cfg(feature = "vulkan")]
-use crate::chat::vulkan::batch::{Batch, Span};
-#[cfg(feature = "vulkan")]
-use crate::chat::vulkan::context::{
-    Activation, GpuKvCache, apply_activation, page_linear, validate_sequence,
-};
-#[cfg(feature = "vulkan")]
-use crate::chat::vulkan::transformer::VulkanTransformerConfig;
-#[cfg(feature = "vulkan")]
-use crate::chat::vulkan::weights::{
-    Linear, WeightData, load_weights, take_linear, take_weight, validate_shape,
-};
-
-/// One qwen2 decoder layer on the GPU.
-#[cfg(feature = "vulkan")]
-#[derive(Clone)]
-struct Qwen2VulkanLayer {
-    input_norm: WeightData,
-    post_attention_norm: WeightData,
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
-    o_proj: Linear,
-    gate: Linear,
-    up: Linear,
-    down: Linear,
-    kv: GpuKvCache,
-}
-
-/// The qwen2 family's Vulkan executor.
-#[cfg(feature = "vulkan")]
-#[derive(Clone)]
-pub(crate) struct Qwen2VulkanExecutor {
-    config: VulkanTransformerConfig,
-    embedding: WeightData,
-    layers: Vec<Qwen2VulkanLayer>,
-    final_norm: WeightData,
-    lm_head: WeightData,
-    /// Lazily-uploaded resident copy of the embedding table for the batched
-    /// decode path (see the llama executor's field documentation).
-    embedding_slot: Option<crate::chat::vulkan::weights::VulkanWeightSlot>,
-    /// Lazily-uploaded resident copy of the lm head: without it every Vulkan
-    /// path streams the head from host PER FORWARD — for a real vocabulary
-    /// that is hundreds of MB per decoded token (Qwen3-4B: ~778 MB/token),
-    /// the single largest remaining decode cost.
-    lm_head_slot: Option<crate::chat::vulkan::weights::VulkanWeightSlot>,
-}
-
-#[cfg(feature = "vulkan")]
-impl Qwen2VulkanExecutor {
-    /// Load entry with guaranteed substrate teardown on failure.
-    fn load(
-        paths: &[std::path::PathBuf],
-        config: &VulkanTransformerConfig,
-        plan: &BTreeMap<String, String>,
-    ) -> Result<Self, String> {
-        crate::chat::vulkan::load_with_substrate(|| Self::load_initialized(paths, config, plan))
-    }
-
-    /// The load graph (tied-or-untied lm head per the config; q/k/v biases
-    /// captured per the family's attention-bias feature).
-    fn load_initialized(
-        paths: &[std::path::PathBuf],
-        config: &VulkanTransformerConfig,
-        plan: &BTreeMap<String, String>,
-    ) -> Result<Self, String> {
-        let head_dim = config.head_dim;
-        let kv_size = config.num_key_value_heads * head_dim;
-        let layout = &config.features.layout;
-        let mut weights = load_weights(paths)?;
-        let embedding =
-            take_weight(&mut weights, layout.embedding, &[config.vocab_size, config.hidden_size])?
-                .data;
-        let final_norm = take_weight(&mut weights, layout.final_norm, &[config.hidden_size])?.data;
-        let lm_head = match weights.remove(layout.lm_head) {
-            Some(head) => {
-                validate_shape(
-                    layout.lm_head,
-                    &head.shape,
-                    &[config.vocab_size, config.hidden_size],
-                )?;
-                head.data
-            }
-            None if config.features.tie_word_embeddings => embedding.clone(),
-            None => {
-                return Err(format!(
-                    "Vulkan {} checkpoint is missing tensor '{}'.",
-                    config.features.model_name, layout.lm_head
-                ));
-            }
-        };
-        let mut layers = Vec::with_capacity(config.num_hidden_layers);
-        for index in 0..config.num_hidden_layers {
-            let prefix = format!("{}.{index}", layout.layer_prefix);
-            let input_norm = take_weight(
-                &mut weights,
-                &format!("{prefix}.{}", layout.input_norm),
-                &[config.hidden_size],
-            )?
-            .data;
-            let post_attention_norm = take_weight(
-                &mut weights,
-                &format!("{prefix}.{}", layout.post_attention_norm),
-                &[config.hidden_size],
-            )?
-            .data;
-            let attention = format!("{prefix}.{}", layout.attention_prefix);
-            let gate = take_linear(
-                &mut weights,
-                plan,
-                &format!("{prefix}.{}", layout.dense_gate),
-                config.hidden_size,
-                config.intermediate_size,
-                false,
-            )?;
-            let up = take_linear(
-                &mut weights,
-                plan,
-                &format!("{prefix}.{}", layout.dense_up),
-                config.hidden_size,
-                config.intermediate_size,
-                false,
-            )?;
-            let down = take_linear(
-                &mut weights,
-                plan,
-                &format!("{prefix}.{}", layout.dense_down),
-                config.intermediate_size,
-                config.hidden_size,
-                false,
-            )?;
-            layers.push(Qwen2VulkanLayer {
-                input_norm,
-                post_attention_norm,
-                q_proj: take_linear(
-                    &mut weights,
-                    plan,
-                    &format!("{attention}.{}", layout.q_proj),
-                    config.hidden_size,
-                    config.num_attention_heads * head_dim,
-                    config.features.attention_bias,
-                )?,
-                k_proj: take_linear(
-                    &mut weights,
-                    plan,
-                    &format!("{attention}.{}", layout.k_proj),
-                    config.hidden_size,
-                    kv_size,
-                    config.features.attention_bias,
-                )?,
-                v_proj: take_linear(
-                    &mut weights,
-                    plan,
-                    &format!("{attention}.{}", layout.v_proj),
-                    config.hidden_size,
-                    kv_size,
-                    config.features.attention_bias,
-                )?,
-                o_proj: take_linear(
-                    &mut weights,
-                    plan,
-                    &format!("{attention}.{}", layout.o_proj),
-                    config.num_attention_heads * head_dim,
-                    config.hidden_size,
-                    config.features.attention_output_bias,
-                )?,
-                gate,
-                up,
-                down,
-                kv: GpuKvCache::default(),
-            });
-        }
-                // 1.4: device-resident KV — every layer's cache promotes to pool
-        // buffers when the substrate can serve the first growth block.
-        let kv_heads = config.num_key_value_heads;
-        let head_dim = config.head_dim;
-        for layer in &mut layers {
-            layer.kv.enable_device_storage(kv_heads, head_dim);
-        }
-Ok(Self {
-            config: config.clone(),
-            embedding,
-            layers,
-            final_norm,
-            lm_head,
-            embedding_slot: None,
-            lm_head_slot: None,
-        })
-    }
-
-    /// Per-layer KV reset backing the trait impl.
-    fn clear_cache(&mut self) {
-        for layer in &mut self.layers {
-            layer.kv.clear();
-        }
-    }
-
-    /// Promotes the lm head to the resident bucket (BF16 only — the upload
-    /// operator serves BF16; other precisions keep the streaming path).
-    fn ensure_lm_head_slot(&mut self) {
-        self.lm_head_slot = crate::chat::vulkan::weights::upload_slot("lm_head.weight", &self.lm_head, 0);
-    }
-
-    /// The lm head forward: the resident matmul when the head is promoted
-    /// (no per-forward host upload), the streaming path otherwise.
-    fn lm_head_forward(&self, input: &[f32], rows: usize) -> Result<Vec<f32>, String> {
-        let head = Linear {
-            name: "lm_head".into(),
-            input_size: self.config.hidden_size,
-            output_size: self.config.vocab_size,
-            weight: self.lm_head.clone(),
-            bias: None,
-            slot: self.lm_head_slot.as_ref().map(|slot| {
-                crate::chat::vulkan::weights::VulkanWeightSlot { handle: slot.handle }
-            }),
-        };
-        head.forward(input, rows)
-    }
-
-    /// The qwen2 decode graph: validate, gather embeddings as a shader, then
-    /// per layer the block above; final norm + lm head on the last position.
-    fn forward(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
-        let cached_elements = self
-            .layers
-            .first()
-            .map(|layer| layer.kv.elements())
-            .unwrap_or(0);
-        let sequence = validate_sequence(
-            tokens,
-            offset,
-            self.config.vocab_size,
-            self.config.max_position_embeddings,
-            self.config.num_key_value_heads,
-            self.config.head_dim,
-            cached_elements,
-        )?;
-        self.ensure_lm_head_slot();
-        if sequence <= 64 && self.batched_forward_ready() {
-            return self.forward_batched(tokens, offset, sequence);
-        }
-        let hidden = self.config.hidden_size;
-        // Ant op 8: embedding gather runs as a Vulkan shader (no embedding
-        // scale — qwen2 has none).
-        let (table_ptr, table_format, table_elements) = self.embedding.ffi_parts();
-        let mut activations = cheetah::native::vulkan::embedding_gather(
-            tokens,
-            table_ptr,
-            table_format,
-            table_elements,
-            hidden,
-            false,
-        )?;
-
-        for (layer_index, layer) in self.layers.iter_mut().enumerate() {
-            let residual = activations.clone();
-            let normalized =
-                layer
-                    .input_norm
-                    .rms_norm(&activations, sequence, hidden, self.config.rms_norm_eps)?;
-            let mut query = layer.q_proj.forward(&normalized, sequence)?;
-            let mut keys = layer.k_proj.forward(&normalized, sequence)?;
-            let values = layer.v_proj.forward(&normalized, sequence)?;
-            let rope_freqs = crate::chat::native::ops::scaled_freqs(
-                self.config.rope_theta,
-                self.config.head_dim,
-                &self.config.rope_scaling,
-            );
-            (query, keys) = cheetah::native::vulkan::rotary(
-                &query,
-                &keys,
-                sequence,
-                offset,
-                self.config.num_attention_heads,
-                self.config.num_key_value_heads,
-                self.config.head_dim,
-                self.config.head_dim,
-                &rope_freqs,
-            )?;
-            layer.kv.append_rows(&keys, &values);
-            let attention = layer.kv.attention_eager(
-                &query,
-                sequence,
-                offset,
-                self.config.num_attention_heads,
-                self.config.num_key_value_heads,
-                self.config.head_dim,
-                self.config.window_for_layer(layer_index),
-            )?;
-            let attention = layer.o_proj.forward(&attention, sequence)?;
-            activations = cheetah::native::vulkan::add(&residual, &attention)?;
-
-            let residual = activations.clone();
-            let normalized = layer.post_attention_norm.rms_norm(
-                &activations,
-                sequence,
-                hidden,
-                self.config.rms_norm_eps,
-            )?;
-            let gate = layer.gate.forward(&normalized, sequence)?;
-            let up = layer.up.forward(&normalized, sequence)?;
-            let activated = apply_activation(self.config.activation, &gate, &up)?;
-            let feed_forward = layer.down.forward(&activated, sequence)?;
-            activations = cheetah::native::vulkan::add(&residual, &feed_forward)?;
-        }
-
-        let last = &activations[(sequence - 1) * hidden..sequence * hidden];
-        let normalized = self
-            .final_norm
-            .rms_norm(last, 1, hidden, self.config.rms_norm_eps)?;
-        self.lm_head_forward(&normalized, 1)
-    }
-
-    /// Whether the batched decode path can serve the next forward: every
-    /// layer linear must live in the Ant VRAM bucket with device-resident
-    /// KV promoted, and `CHEETAH_VK_BATCH=0` opts out (the parity harness
-    /// compares the two paths through it).
-    fn batched_forward_ready(&self) -> bool {
-        if std::env::var("CHEETAH_VK_BATCH").is_ok_and(|value| value == "0") {
-            return false;
-        }
-        self.layers.iter().all(|layer| {
-            layer.kv.is_device()
-                && [
-                    &layer.q_proj,
-                    &layer.k_proj,
-                    &layer.v_proj,
-                    &layer.o_proj,
-                    &layer.gate,
-                    &layer.up,
-                    &layer.down,
-                ]
-                .iter()
-                .all(|linear| linear.slot.is_some())
-        })
-    }
-
-    /// The batched forward: one recorded submission per layer — input norm,
-    /// q/k/v projections (+biases), rope, the device-side KV append,
-    /// attention over the persistent buffers, o_proj, both residuals,
-    /// post-norm and the MLP. Only the activations cross a batch boundary;
-    /// the lm head stays eager (its output is the forward result and it
-    /// carries no Ant slot).
-    fn forward_batched(
-        &mut self,
-        tokens: &[u32],
-        offset: usize,
-        sequence: usize,
-    ) -> Result<Vec<f32>, String> {
-        let cfg = &self.config;
-        let hidden = cfg.hidden_size;
-        let q_heads = cfg.num_attention_heads;
-        let kv_heads = cfg.num_key_value_heads;
-        let head_dim = cfg.head_dim;
-        let rms_norm_eps = cfg.rms_norm_eps;
-        let activation = cfg.activation;
-        let rope_freqs =
-            crate::chat::native::ops::scaled_freqs(cfg.rope_theta, head_dim, &cfg.rope_scaling);
-        if self.embedding_slot.is_none() {
-            self.embedding_slot = crate::chat::vulkan::weights::upload_slot(
-                "model.embed_tokens.weight",
-                &self.embedding,
-                0,
-            );
-        }
-        let (table_ptr, table_format, table_elements) = self.embedding.ffi_parts();
-        let table_span = match &self.embedding_slot {
-            Some(slot) => Span::resident(slot.handle),
-            None => {
-                let element_size = if table_format == 0 { 4 } else { 2 };
-                Span::uploaded(table_ptr, table_elements * element_size)
-            }
-        };
-
-        let mut batch = Batch::begin(8)?;
-        let activations = batch.gather(tokens, &table_span, table_format, hidden, false)?;
-        let mut activations_host = vec![0.0f32; sequence * hidden];
-        batch.readback(&activations, &mut activations_host)?;
-        batch.end()?;
-
-        for (layer_index, layer) in self.layers.iter_mut().enumerate() {
-            let mut batch = Batch::begin(24)?;
-            let act = batch.source_from_host(&activations_host)?;
-            let residual = batch.alloc_f32(sequence * hidden)?;
-            batch.copy(&residual, &act)?;
-            let normed = batch.rms_norm(&layer.input_norm, &act, sequence, hidden, rms_norm_eps)?;
-            let q = batch.linear_resident(&layer.q_proj, &normed, sequence)?;
-            let q = batch.linear_bias(&layer.q_proj, &q, sequence)?;
-            let k = batch.linear_resident(&layer.k_proj, &normed, sequence)?;
-            let k = batch.linear_bias(&layer.k_proj, &k, sequence)?;
-            let v = batch.linear_resident(&layer.v_proj, &normed, sequence)?;
-            let v = batch.linear_bias(&layer.v_proj, &v, sequence)?;
-            let (q, k) = batch.rotary(
-                &q,
-                &k,
-                sequence,
-                offset,
-                q_heads,
-                kv_heads,
-                head_dim,
-                head_dim,
-                &rope_freqs,
-            )?;
-            // 1.4: the rotated rows copy straight into the layer's
-            // device-resident KV buffer; no row touches host memory.
-            layer.kv.batch_append(&mut batch, &k, &v)?;
-            let attention = layer.kv.batch_attention(
-                &mut batch,
-                &q,
-                sequence,
-                offset,
-                q_heads,
-                kv_heads,
-                head_dim,
-                cfg.window_for_layer(layer_index),
-            )?;
-            let projected = batch.linear_resident(&layer.o_proj, &attention, sequence)?;
-            let projected = batch.linear_bias(&layer.o_proj, &projected, sequence)?;
-            let activated_input = batch.add(&residual, &projected)?;
-            let mlp_residual = batch.alloc_f32(sequence * hidden)?;
-            batch.copy(&mlp_residual, &activated_input)?;
-            let normed = batch.rms_norm(
-                &layer.post_attention_norm,
-                &activated_input,
-                sequence,
-                hidden,
-                rms_norm_eps,
-            )?;
-            let gate = batch.linear_resident(&layer.gate, &normed, sequence)?;
-            let up = batch.linear_resident(&layer.up, &normed, sequence)?;
-            let activated = match activation {
-                Activation::Silu => batch.silu_mul(&gate, &up)?,
-                Activation::Gelu => batch.gelu_mul(&gate, &up, false)?,
-                Activation::NewGelu => batch.gelu_mul(&gate, &up, true)?,
-            };
-            let feed_forward = batch.linear_resident(&layer.down, &activated, sequence)?;
-            let output = batch.add(&mlp_residual, &feed_forward)?;
-            batch.readback(&output, &mut activations_host)?;
-            batch.end()?;
-        }
-
-        if self.lm_head_slot.is_none() {
-            self.ensure_lm_head_slot();
-        }
-        let last_row = activations_host[(sequence - 1) * hidden..].to_vec();
-        let mut batch = Batch::begin(8)?;
-        let last = batch.source_from_host(&last_row)?;
-        let normalized = batch.rms_norm(&self.final_norm, &last, 1, hidden, rms_norm_eps)?;
-        if self.lm_head_slot.is_some() {
-            // The lm head matmul joins the final submission: the logits are
-            // the only readback — no per-token host upload of the head.
-            let head = Linear {
-                name: "lm_head".into(),
-                input_size: hidden,
-                output_size: self.config.vocab_size,
-                weight: self.lm_head.clone(),
-                bias: None,
-                slot: self.lm_head_slot.as_ref().map(|slot| {
-                    crate::chat::vulkan::weights::VulkanWeightSlot { handle: slot.handle }
-                }),
-            };
-            let logits = batch.linear_resident(&head, &normalized, 1)?;
-            let mut logits_host = vec![0.0f32; self.config.vocab_size];
-            batch.readback(&logits, &mut logits_host)?;
-            batch.end()?;
-            Ok(logits_host)
-        } else {
-            let mut normed_host = vec![0.0f32; hidden];
-            batch.readback(&normalized, &mut normed_host)?;
-            batch.end()?;
-            self.lm_head.linear(&normed_host, 1, hidden, self.config.vocab_size)
-        }
-    }
-
-    /// Ant bucketing: page one weight tensor between the GPU bucket and the
-    /// host-streaming bucket through the shared paging primitive.
-    fn page_weight(&mut self, unit_id: &str, resident: bool) -> bool {
-        let mut handled = false;
-        for layer in &mut self.layers {
-            for linear in [
-                &mut layer.q_proj,
-                &mut layer.k_proj,
-                &mut layer.v_proj,
-                &mut layer.o_proj,
-                &mut layer.gate,
-                &mut layer.up,
-                &mut layer.down,
-            ] {
-                if linear.name != unit_id {
-                    continue;
-                }
-                handled = true;
-                page_linear(linear, resident);
-            }
-        }
-        handled
-    }
-}
-
-#[cfg(feature = "vulkan")]
-impl ModelForward for Qwen2VulkanExecutor {
-    fn forward(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
-        Qwen2VulkanExecutor::forward(self, tokens, offset)
-    }
-
-    fn clear_cache(&mut self) {
-        Qwen2VulkanExecutor::clear_cache(self);
-    }
-
-    fn kv_snapshot(&self) -> Option<KvSnapshot> {
-        // The per-layer device readback — once at a generation boundary,
-        // never per token (the device rows copy to host; the host-mirror
-        // mode clones). The prefix cache activates for the Vulkan backend
-        // with this (the #6 wiring).
-        let mut positions = None;
-        let mut kv_k = Vec::with_capacity(self.layers.len());
-        let mut kv_v = Vec::with_capacity(self.layers.len());
-        for layer in &self.layers {
-            let (keys, values) = layer.kv.readback_rows();
-            positions.get_or_insert(layer.kv.len());
-            kv_k.push(keys);
-            kv_v.push(values);
-        }
-        Some(KvSnapshot {
-            positions: positions.unwrap_or(0),
-            kv_k,
-            kv_v,
-            q8: None,
-        })
-    }
-
-    fn restore_kv_prefix(&mut self, snapshot: &KvSnapshot, positions: usize) -> bool {
-        // The caller has cleared the caches (the engine's restore path);
-        // each layer restores its truncated rows (the device upload with a
-        // growth block, or the host mirror replace). All layers must carry
-        // the snapshot's rows — a short layer fails the restore.
-        let kv_dim = self.config.num_key_value_heads * self.config.head_dim;
-        for (index, layer) in self.layers.iter_mut().enumerate() {
-            let Some(keys) = snapshot.kv_k.get(index) else {
-                return false;
-            };
-            let Some(values) = snapshot.kv_v.get(index) else {
-                return false;
-            };
-            let keep = (positions * kv_dim).min(keys.len());
-            layer.kv.restore_rows(&keys[..keep], &values[..keep.min(values.len())]);
-        }
-        true
-    }
-
-    fn device_name(&self) -> &'static str {
-        "Vulkan"
-    }
-
-    fn as_ant_tier_control(&mut self) -> Option<&mut dyn AntTierControl> {
-        Some(self)
-    }
-}
-
-#[cfg(feature = "vulkan")]
-impl AntTierControl for Qwen2VulkanExecutor {
-    fn page_in_unit(&mut self, unit_id: &str, _tier: i32) -> bool {
-        self.page_weight(unit_id, true)
-    }
-
-    fn evict_unit(&mut self, unit_id: &str) -> bool {
-        self.page_weight(unit_id, false)
-    }
+        .is_some_and(|model_type| model_type.starts_with("qwen3"));
+    let config = if is_qwen3 {
+        qwen3_vulkan_config(&raw_config)?
+    } else {
+        qwen2_vulkan_config(&raw_config)?
+    };
+    Ok(Box::new(QwenVulkanExecutor::load(weight_paths, &config, plan)?))
 }
 
 #[cfg(all(test, feature = "vulkan"))]
@@ -2132,17 +1555,6 @@ fn qwen3_vulkan_config(
 
 /// Vulkan loader for this registration: build the qwen3 family's own
 /// executor (the decode graph below) around the qwen3 feature set.
-#[cfg(feature = "vulkan")]
-fn qwen3_vulkan_loader(
-    weight_paths: &[std::path::PathBuf],
-    _config_bytes: &[u8],
-    raw_config: Value,
-    plan: &BTreeMap<String, String>,
-) -> Result<Box<dyn ModelForward>, String> {
-    let config = qwen3_vulkan_config(&raw_config)?;
-    Ok(Box::new(Qwen3VulkanExecutor::load(weight_paths, &config, plan)?))
-}
-
 // ---------------------------------------------------------------------------
 // The family's own Vulkan executor (Part B Phase 2): the decode graph lives
 // in this registration file. Qwen3's block: RMSNorm → split q/k/v →
@@ -2152,10 +1564,23 @@ fn qwen3_vulkan_loader(
 // no embedding scale, dense feed-forward.
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "vulkan")]
+use crate::chat::vulkan::batch::{Batch, Span};
+#[cfg(feature = "vulkan")]
+use crate::chat::vulkan::context::{
+    Activation, GpuKvCache, apply_activation, page_linear, validate_sequence,
+};
+#[cfg(feature = "vulkan")]
+use crate::chat::vulkan::transformer::VulkanTransformerConfig;
+#[cfg(feature = "vulkan")]
+use crate::chat::vulkan::weights::{
+    Linear, WeightData, load_weights, take_linear, take_weight, validate_shape,
+};
+
 /// One qwen3 decoder layer on the GPU, carrying the per-head q/k norms.
 #[cfg(feature = "vulkan")]
 #[derive(Clone)]
-struct Qwen3VulkanLayer {
+struct QwenVulkanLayer {
     input_norm: WeightData,
     post_attention_norm: WeightData,
     q_norm: Option<WeightData>,
@@ -2173,10 +1598,10 @@ struct Qwen3VulkanLayer {
 /// The qwen3 family's Vulkan executor.
 #[cfg(feature = "vulkan")]
 #[derive(Clone)]
-pub(crate) struct Qwen3VulkanExecutor {
+pub(crate) struct QwenVulkanExecutor {
     config: VulkanTransformerConfig,
     embedding: WeightData,
-    layers: Vec<Qwen3VulkanLayer>,
+    layers: Vec<QwenVulkanLayer>,
     final_norm: WeightData,
     lm_head: WeightData,
     /// Lazily-uploaded resident copy of the embedding table for the batched
@@ -2190,7 +1615,7 @@ pub(crate) struct Qwen3VulkanExecutor {
 }
 
 #[cfg(feature = "vulkan")]
-impl Qwen3VulkanExecutor {
+impl QwenVulkanExecutor {
     /// Load entry with guaranteed substrate teardown on failure.
     fn load(
         paths: &[std::path::PathBuf],
@@ -2248,18 +1673,26 @@ impl Qwen3VulkanExecutor {
             )?
             .data;
             let attention = format!("{prefix}.{}", layout.attention_prefix);
-            let q_norm = take_weight(
-                &mut weights,
-                &format!("{attention}.{}.weight", layout.q_norm),
-                &[head_dim],
-            )?
-            .data;
-            let k_norm = take_weight(
-                &mut weights,
-                &format!("{attention}.{}.weight", layout.k_norm),
-                &[head_dim],
-            )?
-            .data;
+            // The per-head q/k norms are the qwen3 delta: taken only when
+            // the config's feature flag declares them (qwen2 checkpoints
+            // carry no q_norm/k_norm units).
+            let (q_norm, k_norm) = if config.features.qk_norm {
+                let q_norm = take_weight(
+                    &mut weights,
+                    &format!("{attention}.{}.weight", layout.q_norm),
+                    &[head_dim],
+                )?
+                .data;
+                let k_norm = take_weight(
+                    &mut weights,
+                    &format!("{attention}.{}.weight", layout.k_norm),
+                    &[head_dim],
+                )?
+                .data;
+                (Some(q_norm), Some(k_norm))
+            } else {
+                (None, None)
+            };
             let gate = take_linear(
                 &mut weights,
                 plan,
@@ -2284,11 +1717,11 @@ impl Qwen3VulkanExecutor {
                 config.hidden_size,
                 false,
             )?;
-            layers.push(Qwen3VulkanLayer {
+            layers.push(QwenVulkanLayer {
                 input_norm,
                 post_attention_norm,
-                q_norm: Some(q_norm),
-                k_norm: Some(k_norm),
+                q_norm,
+                k_norm,
                 q_proj: take_linear(
                     &mut weights,
                     plan,
@@ -2387,7 +1820,7 @@ Ok(Self {
     /// The qwen3 decode graph: validate, gather embeddings as a shader, then
     /// per layer the block above (per-head q/k norm between projection and
     /// rope); final norm + lm head on the last position.
-    fn forward_impl(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
+    fn forward(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
         let cached_elements = self
             .layers
             .first()
@@ -2691,13 +2124,13 @@ Ok(Self {
 }
 
 #[cfg(feature = "vulkan")]
-impl ModelForward for Qwen3VulkanExecutor {
+impl ModelForward for QwenVulkanExecutor {
     fn forward(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
-        Qwen3VulkanExecutor::forward_impl(self, tokens, offset)
+        QwenVulkanExecutor::forward(self, tokens, offset)
     }
 
     fn clear_cache(&mut self) {
-        Qwen3VulkanExecutor::clear_cache(self);
+        QwenVulkanExecutor::clear_cache(self);
     }
 
     fn device_name(&self) -> &'static str {
@@ -2710,7 +2143,7 @@ impl ModelForward for Qwen3VulkanExecutor {
 }
 
 #[cfg(feature = "vulkan")]
-impl AntTierControl for Qwen3VulkanExecutor {
+impl AntTierControl for QwenVulkanExecutor {
     fn page_in_unit(&mut self, unit_id: &str, _tier: i32) -> bool {
         self.page_weight(unit_id, true)
     }
