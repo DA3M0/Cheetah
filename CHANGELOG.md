@@ -3,12 +3,12 @@
 The user-facing version history. The per-release pages live on the GitHub
 releases.
 
-## Unreleased
+## v1.6.1 — the parity-forged registrations close the 1.6 series (2026-12-25)
 
 - **q6 joins the precision registry**: row-wise int6 (6-bit codes, per-row
   f32 scales, 8 codes per 6-byte group), selector `CHEETAH_QUANT_Q6` — the
   quality tier between q8 and q4. The native quantize + gemv ship; the
-  Vulkan arm is paused (its stubs fail loudly).
+  Vulkan arm is scheduled 1.6.2 (its stubs fail loudly until then).
 - **Qwen3MoE lands**: the qwen3 registration accepts `qwen3_moe` /
   `Qwen3MoeForCausalLM` — the MoE block (router top-k → batched experts)
   rides the new `MoEExpertLayout::QWEN3_MOE` naming; MoE prefill falls
