@@ -64,7 +64,7 @@ const fn model_backends() -> &'static [(&'static str, BackendLoader)] {
     }
     #[cfg(not(feature = "vulkan"))]
     {
-        &[("native", BackendLoader::Native(qwen2_native_loader))]
+        &[("native", BackendLoader::Native(qwen_native_loader))]
     }
 }
 
