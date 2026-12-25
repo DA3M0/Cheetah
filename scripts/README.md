@@ -18,3 +18,14 @@ Further reading: the harness design and tolerance policy live in
 [docs/PARITY.md](../docs/PARITY.md); the registration walkthrough that
 consumes the fixtures lives in
 [docs/MODEL_REGISTRATION.md](../docs/MODEL_REGISTRATION.md).
+
+
+## The fixture-generation environment (maintainer note)
+
+The generators run on the miniconda3 **base** interpreter
+(`/home/benny/miniconda3/bin/python3.14`) whose user-site
+(`~/.local/lib/python3.14/site-packages`) carries **transformers 5.24.1 +
+torch 2.15 (CUDA)**. This is the only environment with transformers ≥ 5 —
+the `qwen3moe` target requires it. Do not treat
+`~/.local/lib/python3.14` as an orphan: it is the fixture env's package
+home (conda list does not show user-site packages).
