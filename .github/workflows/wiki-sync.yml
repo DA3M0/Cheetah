@@ -12,6 +12,9 @@ on:
     paths: ["docs/**", "README.md", ".github/workflows/wiki-sync.yml", ".github/wiki-sync.sh"]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   sync:
     name: Mirror docs → wiki
