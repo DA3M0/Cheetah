@@ -180,14 +180,14 @@ pub(crate) fn quantize(
 
 /// Upload the quantized buffer into the Ant resident bucket; `None` keeps
 /// the per-step streaming path. The q6 upload rides the vulkan arm's C
-/// entry points (queued with the q6 vulkan kernel work).
+/// entry points (scheduled 1.6.2 with the q6 vulkan kernel work).
 #[cfg(feature = "vulkan")]
 pub(crate) fn upload(_buffer: &[u8], _row_bytes: usize) -> Option<u64> {
     None
 }
 
 /// Host-streaming q6 matmul: the vulkan arm rides the q6 shader work
-/// (queued) — the CPU-native q6 gemv is the shipping path.
+/// (scheduled 1.6.2) — the CPU-native q6 gemv is the shipping path.
 #[cfg(feature = "vulkan")]
 pub(crate) fn matmul_streaming(
     _input: &[f32],
@@ -196,10 +196,10 @@ pub(crate) fn matmul_streaming(
     _k: usize,
     _n: usize,
 ) -> Result<Vec<f32>, String> {
-    Err("the q6 vulkan matmul is queued (1.6.1: the CPU-native q6 path ships first)".into())
+    Err("the q6 vulkan matmul is scheduled 1.6.2 (the CPU-native q6 path ships first)".into())
 }
 
-/// Ant resident q6 matmul: queued with the vulkan arm.
+/// Ant resident q6 matmul: scheduled with the vulkan arm (1.6.2).
 #[cfg(feature = "vulkan")]
 pub(crate) fn matmul_resident(
     _handle: u64,
@@ -208,7 +208,7 @@ pub(crate) fn matmul_resident(
     _k: usize,
     _n: usize,
 ) -> Result<Vec<f32>, String> {
-    Err("the q6 vulkan matmul is queued (1.6.1: the CPU-native q6 path ships first)".into())
+    Err("the q6 vulkan matmul is scheduled 1.6.2 (the CPU-native q6 path ships first)".into())
 }
 
 /// `y = W·x` over the quantized buffer: int6 codes × per-row scale, f32
