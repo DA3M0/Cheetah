@@ -11,7 +11,7 @@ on it.
 
 | Piece | Role |
 |-------|------|
-| `parity/hf_reference_fixture.py` | The generator: builds a TINY random-weight checkpoint per architecture (fixed seed 42, torch fp32, eager attention), saves it in the cheetah-preparable layout, and dumps the **all-position** reference logits (raw f32 LE, `[rows, vocab]`). |
+| `scripts/parity/hf_reference_fixture.py` | The generator: builds a TINY random-weight checkpoint per architecture (fixed seed 42, torch fp32, eager attention), saves it in the cheetah-preparable layout, and dumps the **all-position** reference logits (raw f32 LE, `[rows, vocab]`). |
 | `parity/fixtures/<arch>/` | The committed fixtures: `config.json` + `model.safetensors` + `reference.logits` + `reference.meta.json` — kilobytes, versioned with the code. |
 | The Rust parity tests (`*_hf_parity` modules) | Load the committed fixture through the **real native loader** (init → prepare → OpsToolbox), forward the same token stream, and chase the reference within the asserted tolerance — **no python needed** in any test lane. |
 
@@ -20,13 +20,29 @@ on it.
 ```sh
 # Regenerate one architecture's fixture (torch + transformers required;
 # transformers ≥ 5 with the Qwen3-MoE classes for the moe target)
-python parity/hf_reference_fixture.py mistral
+python scripts/parity/hf_reference_fixture.py mistral
 # → parity/fixtures/mistral/{config,model.safetensors,reference.logits,...}
 ```
 
 The generator is deterministic (seed 42): re-running reproduces the
 weights and the reference bit-for-bit, so a committed fixture is stable
 across machines.
+
+## The fixture → gate map
+
+| Fixture | Gate (`*_hf_parity`) | What it guards |
+|---------|----------------------|----------------|
+| `mistral` | `mistral_hf_parity` | the base gate; `sliding_window=8` cuts the 12-token stream so the windowed path is under parity, not bypassed |
+| `mistral1` | `mistral1_hf_parity` | the second mistral config shape (nested `rope_parameters`) |
+| `mistral_nemo` | `mistral_nemo_hf_parity` | the Nemo variant: explicit head_dim, wide sliding window, 1M theta through the nested field |
+| `qwen2` | `qwen2_hf_parity` | the qwen2 family chain — caught the transformers-≥5 nested-`rope_theta` parsing bug |
+| `qwen3moe` | `qwen3moe_hf_parity` | the MoE path: router softmax → top-k → the route-weighted expert mix |
+| `phi4` | `phi4_hf_parity` (ignored) | documents the phi-3/phi-4 executor gap until the topology-true executor lands |
+
+All gates assert 1e-4; the measured reality is ~2.4e-7 (the fp32 floor).
+A new registration inherits the recipe: extend the generator's config map →
+generate → wire the test → converge (see [MODEL_REGISTRATION.md]
+(MODEL_REGISTRATION.md)).
 
 ## The precision contract
 

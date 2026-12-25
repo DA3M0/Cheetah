@@ -25,7 +25,7 @@ The core idea: after `cheetah init`, a model is split into **atomic units**
 |------|---------|----------------------------------------|
 | `VRAM` (0) | hot resident | pages stay faulted in across generation steps |
 | `RAM` (1) | resident | pages stay faulted in across generation steps |
-| `Disk` (2) | cold | pages are dropped with `madvise(MADV_DONTNEED)` and stream back in per step |
+| `Disk` (2) | cold | pages are dropped with `madvise(MADV_DONTNEED)` and stream back in per step (Linux/macOS; on Windows no madvise is wired — the drop is a no-op and disk-tier pages stay resident until OS memory pressure reclaims them) |
 
 On the native backend, tiers act on **real memory pages**, not bookkeeping.
 That is the central design point: a `Disk`-tier unit contributes ~0 resident
@@ -296,12 +296,14 @@ GeGLU) / `PhiNative` (LayerNorm + parallel residual + fused projections).
     immediately;
   - `drop_pages(unit)` / `drop_range(unit, start, len)` —
     `madvise(MADV_DONTNEED)`; the mapping stays valid and re-faults on the
-    next access;
+    next access (no-op on Windows — no madvise there; see §1);
+
   - `drop_disk_units_of_layer(layer)` — called after every layer's step so a
     generation holds only the planned resident bytes (plus one transient
     layer);
-  - `run_lm_head` sweeps the embedding in 16k-row chunks and drops each chunk
-    (the 272 MB embedding is the largest transient).
+  - `lm_head_into` sweeps the head unit (tied → the embedding, untied →
+    `lm_head.weight`) in 16k-row chunks and drops each chunk (the ~272 MB
+    0.5B embedding is the largest transient).
 
 ### 7.2 Forward pipeline (registration-owned, OpsToolbox-driven)
 
@@ -332,8 +334,8 @@ drop_disk_units_of_layer(0)                     // embed/norm bucket
 ```
 
 - **KV cache**: per layer, flattened as
-  `[position * kv_heads * head_dim + index]`. Default storage is f32;
-  The KV cache defaults to signed int8 codes plus one f32 scale per (`CHEETAH_KV_Q8=0` restores f32):
+  `[position * kv_heads * head_dim + index]`. Default storage is signed
+  int8 codes plus one f32 scale per (`CHEETAH_KV_Q8=0` restores f32):
   `(position, kv_head)` (symmetric per-head `max|v|/127`). `cache_append`
   quantizes at append time, so continuation and snapshot/restore stay
   bit-exact within one storage mode; attention expands codes in the score and
@@ -358,6 +360,12 @@ drop_disk_units_of_layer(0)                     // embed/norm bucket
   weight, and per-(layer, expert) residency follows the selection. Unit ids
   carry the full tensor name including the `.weight` suffix
   (`MoEExpertLayout::router_unit` / `expert_unit`).
+- **Speculative + prefix-cache hooks**: the native families implement
+  `kv_snapshot` / `restore_kv_prefix` (bit-exact prefix reuse across
+  generations, the KV stored in its cache mode) and, where the chunk path
+  exists, `kv_truncate` / `forward_verify` — the speculative-decoding
+  rollback plus the batched verify forward, bit-exact with the
+  per-position walk.
 - `forward` returns the final-position logits only (`Vec<f32>`), matching the
   backend-agnostic `ModelForward::forward(&[u32], usize)` boundary.
 
@@ -435,8 +443,12 @@ explicit SIMD at current model sizes.
 
 Quantization lives in the declarative precision registry
 (`src/chat/precision/` — see CODEBASE §3): quantized registrations (`q8` =
-row-wise int8, selector `CHEETAH_QUANT_Q8`; `q4` = row-wise int4, selector
-`CHEETAH_QUANT_Q4`) each declare a full operator table for both backends —
+row-wise int8, selector `CHEETAH_QUANT_Q8`; `q6` = row-wise int6, selector
+`CHEETAH_QUANT_Q6` — the quality tier between q8 and q4, native quantize +
+gemv only, its Vulkan arm paused; `q4` = row-wise int4, selector
+`CHEETAH_QUANT_Q4`) each declare their operator tables (native gemv for
+every format; streaming/resident matmul + upload on Vulkan where the
+format's arm is wired — an unwired arm fails loudly, never silently) —
 load-time `quantize`, streaming and resident matmul plus resident upload on
 Vulkan, and quantize + `gemv_<format>` on the native backend. The C substrate
 is format-generic (`g_quant_formats` table in cheetah_vulkan.c): a new
@@ -539,8 +551,12 @@ bucket to fit the resident tier's bytes.
 
 ### 7.7 Vulkan operator library (shared_ops.comp)
 
-Ten ops dispatched through a single compute shader (`shared_ops.comp`) with
-a push-constant `op` selector:
+The shared compute shader (`substrate/shaders/shared_ops.comp`) dispatches
+ops 0–9 below through a push-constant `op` selector; the catalog has since
+grown past it (ops 10–22: activations, elementwise binops, extra norms,
+the gated-delta step op 17, reductions op 18, the Q8-KV attention pair
+ops 20–21, the sequence-pooling gather op 22) — the catalog's source of
+truth is `src/chat/ops.rs` + `src/chat/ops/`:
 
 | op | Function | Notes |
 |----|----------|-------|
@@ -611,6 +627,17 @@ runs compute shaders only (measured: GT 730M 0.3 tok/s vs 8 tok/s native CPU
 
 ## 9. Testing infrastructure
 
+- **The HF-reference parity gates** (`*_hf_parity` modules): every decoder
+  family's forward is verified against committed PyTorch reference logits
+  (tiny seed-42 checkpoints, all-position logits, ~2.4e-7 measured vs the
+  1e-4 assert) — see [PARITY.md](PARITY.md). This is the harness every new
+  registration inherits; the fixture generators live in `scripts/parity/`.
+- **The decoder.rs forward suites**: gemma/phi full-forward reference math,
+  residency-parity cycles (dense + MoE), sliding-window masking, router
+  mixing, and the bit-exact chunked-prefill / speculative-verify contracts.
+- **The cross-backend precision test** (weights.rs): any newly registered
+  precision format is automatically covered by
+  `quantized_formats_match_across_backends`.
 - **Chat template / stop-marker tests** (`src/chat/registry.rs`,
   `src/chat/mod.rs` tests): instruction prompts for llama / mistral / qwen
   render correctly, stop markers resolve per architecture, and unsupported
@@ -680,6 +707,15 @@ plans keep their small idle either way.
 Ant tiering overhead vs full-resident: ~10 % (page-cache re-faults; per-layer
 `DONTNEED` keeps transients to one layer plus the chunked lm_head sweep).
 
+**Post-1.5 status (2026-12):** the tables above are the 1.2→1.5 history
+(and the cross-engine comparison lives in [BENCHMARKS.md](BENCHMARKS.md)).
+The 1.6 performance line has since moved the attention path (the
+group-blocked kernel: 1.37–1.53× prefill; W1, the Q8-KV device storage +
+W2a, the dot collapse: prefill 2.01×, decode 5.4× measured on the
+floor-bound dGPU, the collapsed dot's kernel-level measurement ~129×) and
+the F16 batched prefill (1.75×). An end-to-end rerun against llama.cpp on
+these kernels has not been taken yet.
+
 Vulkan executor devices (HOST_COHERENT design — weights in host RAM, shaders
 on GPU): GT 730M 0.3 tok/s, Lavapipe and Haswell iGPU verified functionally.
 
@@ -723,20 +759,26 @@ on GPU): GT 730M 0.3 tok/s, Lavapipe and Haswell iGPU verified functionally.
 
 ## 12. Known limitations
 
-- llama3 rope-scaling is not implemented (llama2-style theta only).
+- Rope scaling: linear and llama3 (NTK-by-parts) are implemented on BOTH
+  backends (v1.3.4, the shared `scaled_freqs` table); any other scaling
+  type fails loudly at config resolution.
 - Untied `lm_head` is supported; tied/untied is driven by
   `tie_word_embeddings`.
 - Vulkan inference of real Qwen2-0.5B weights fails at the first matmul
   (`expected A/B lengths 29568/802816, received 29568/896`) — an executor
   B-length derivation bug on that model's tied-embedding config, present
   since before RC4 and unrelated to the registration layer. Synthetic-model
-  Vulkan runs and the native backend are unaffected.
+  Vulkan runs and the native backend are unaffected. (Recorded before the
+  1.3.4 executor rewrite — re-verify on the current per-family executors
+  before relying on either direction.)
 - Chunked prefill (batched-GEMM passes over prompt-token chunks,
   `CHEETAH_PREFILL_CHUNK`) is implemented for every family — each dense
   registration file carries its own `forward_chunked` path, and mixtral's
   chunks the sparse block per picked expert (one batched gate/up/down GEMM
   triple per expert bucket, rows accumulated in score order so the result is
-  bit-exact against the per-position path).
+  bit-exact against the per-position path). The qwen3moe MoE prefill falls
+  back to per-position (correct-first; the batched MoE prefill is a 2.0
+  optimization).
 - Sliding-window attention resolves per layer: `sliding_window_pattern`
   (every Nth layer full attention) and explicit `layer_types` lists are
   supported on both backends.

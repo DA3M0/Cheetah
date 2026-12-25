@@ -227,7 +227,7 @@ each registration file owns its `<family>_vulkan_loader`, building the
 generic transformer executor around the family's feature set — and a family
 with a different block topology hosts its own executor in its registration
 file (phi's executor lives in `registrations/phi.rs`), keeping
-one-family-one-file true on both backends. Keep the executors backend-agnostic (the shared shader library lives in
+one-topology-one-file true on both backends. Keep the executors backend-agnostic (the shared shader library lives in
 `*.comp` at the repo root; shaders are discovered from `src/chat/registrations/` at
 build time).
 

@@ -10,7 +10,7 @@ picture." with the <image> token expanded to 729 copies (the 27×27 grid),
 i.e. exactly the stream cheetah's forward_with_images receives.
 
 Usage:
-  python parity/llava_full_logits_fixture.py [model-dir] [out-prefix]
+  python scripts/parity/llava_full_logits_fixture.py [model-dir] [out-prefix]
 
 Writes <out-prefix>.logits (raw f32 LE, vocab floats) and
 <out-prefix>.meta.json (the token ids, the pixel seed, dims).

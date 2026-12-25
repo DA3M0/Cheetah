@@ -47,9 +47,9 @@ jobs:
             /home/runner/models/llava-ov-0.5b /home/runner/models/llava-ov-0.5b-prepared
       - name: Generate the parity fixtures (transformers fp32 reference)
         run: |
-          python parity/llava_tower_fixture.py \
+          python scripts/parity/llava_tower_fixture.py \
             /home/runner/models/llava-ov-0.5b /tmp/llava_tower_fixture.bin
-          python parity/llava_full_logits_fixture.py \
+          python scripts/parity/llava_full_logits_fixture.py \
             /home/runner/models/llava-ov-0.5b /tmp/llava_full
       - name: Tower block-boundary parity
         run: cargo test --release --features image tower_matches -- --nocapture

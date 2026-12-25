@@ -59,7 +59,7 @@ cheetah/
 │   │   │   └── mod.rs          module glue
 │   │   ├── precision.rs        ★ weight-precision registry: shared types, lookups, typed byte views
 │   │   ├── precision/          ★ one file per format: operators + the format's declarative registration
-│   │   │                       (f32/f16/bf16/q4/q8 → native+vulkan ops; build.rs → generated REGISTRY)
+│   │   │                       (f32/f16/bf16/q6/q4/q8 → native+vulkan ops; build.rs → generated REGISTRY)
 │   │   ├── ops.rs              ★ generic operator catalog: shared types, op codes, lookups, generated REGISTRY
 │   │   ├── ops/                ★ one file per operator family: native fn pointers + Vulkan op entries
 │   │   │   ├── shaders/        custom-shader ops (.comp, shared_ops ABI; build.rs → custom_op_shaders.rs)
@@ -76,7 +76,8 @@ cheetah/
 │   ├── inspect.rs              model inspection (load/inspect command)
 │   ├── color.rs, options.rs    CLI coloring, ChatOptions
 │   └── context.rs              (see above)
-├── parity/                     the transformers-reference fixture generators (the parity tests' data)
+├── parity/                     the committed parity fixtures (tiny checkpoints + reference logits; docs/PARITY.md)
+├── scripts/                    contributor tooling — the parity fixture generators live in scripts/parity/ (scripts/README.md)
 ├── CHANGELOG.md                the user-facing version history (the Unreleased assembly area)
 └── docs/                       developer guides (this directory)
 ```
@@ -209,7 +210,7 @@ run_init_command      src/main.rs:90
 | `DenseFeatures` / `MoEExpertLayout` | decoder.rs | declarative delta/layout tags the resolution probes read |
 | native forward tests | decoder.rs | reference-math + residency-parity suites driving the registration types |
 
-### `src/chat/registrations/` — one family, one file (capability + assembly)
+### `src/chat/registrations/` — one topology, one file (capability + assembly)
 
 | Item | File | Role |
 |------|------|------|
@@ -247,7 +248,7 @@ run_init_command      src/main.rs:90
 | generated `REGISTRY` include | mod.rs | build.rs → `OUT_DIR/model_registry.rs`; the `<family>_registration` modules are children of `chat`, so registration files reach the boundary types via `super::` |
 | `backend_loader_for_architecture` / `vulkan_loader_for_architecture` / `registered_backends` / `family_for_architecture` / `chat_template_for_architecture` / `stop_markers_for_architecture` | registry.rs | lookups derived from the generated `REGISTRY` |
 | `load_model` / `load_model_for_device` | registry.rs | device/backend dispatch (cpu/vulkan) |
-| `<Family>VulkanExecutor` (llama/qwen2/qwen3/mistral/gemma/mixtral/phi) | registrations/<family>.rs | each family's own Vulkan executor (Ant GPU-bucket residency) — one family, one file on both backends; `vulkan/transformer.rs` carries only the config surface |
+| `<Family>VulkanExecutor` (llama/qwen2/qwen3/mistral/gemma/mixtral/phi) | registrations/<family>.rs | each family's own Vulkan executor (Ant GPU-bucket residency) — one topology, one file on both backends; `vulkan/transformer.rs` carries only the config surface |
 | `WeightData` / `Linear` / `take_linear` / resident upload | vulkan/weights.rs | shared weight layer; streaming/resident matmuls dispatch through the precision registry |
 
 ### `src/chat/precision.rs` + `src/chat/precision/` — weight-precision operator registry

@@ -5,6 +5,22 @@ releases.
 
 ## Unreleased
 
+- **q6 joins the precision registry**: row-wise int6 (6-bit codes, per-row
+  f32 scales, 8 codes per 6-byte group), selector `CHEETAH_QUANT_Q6` — the
+  quality tier between q8 and q4. The native quantize + gemv ship; the
+  Vulkan arm is paused (its stubs fail loudly).
+- **Qwen3MoE lands**: the qwen3 registration accepts `qwen3_moe` /
+  `Qwen3MoeForCausalLM` — the MoE block (router top-k → batched experts)
+  rides the new `MoEExpertLayout::QWEN3_MOE` naming; MoE prefill falls
+  back to per-position (correct-first). HF-reference parity green.
+- **mistral_nemo** joins as the mistral config-shape variant (explicit
+  head_dim, wide sliding window, 1M theta through the nested
+  `rope_parameters`) — HF-reference parity green.
+- Contributor tooling moves to `scripts/parity/` (the fixture generators;
+  `parity/` now holds only the committed fixtures), and the parity fixture
+  weights are committed — the HF-parity gates now run on every fresh
+  clone/CI instead of panicking on the missing safetensors.
+
 - The three 1.6.1 operators land (P3.3's frozen list), each with both
   arms per the NATIVE_ONLY discipline: **pool.last** (the sequence
   last-position gather — the pooling op behind the embedding/rerank

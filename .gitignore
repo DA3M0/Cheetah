@@ -1,3 +1,8 @@
 /target
 *.safetensors
+!parity/fixtures/*/model.safetensors
+parity/fixtures/*/generation_config.json
+parity/fixtures/*/cheetah_manifest.json
+parity/fixtures/*/cheetah_units.json
+parity/fixtures/*/.cheetah/
 docs/PLAN_REDUCTIONS.md

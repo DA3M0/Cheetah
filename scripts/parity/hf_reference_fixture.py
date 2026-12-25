@@ -13,7 +13,7 @@ position-dependent drift (rope, the causal masking, the KV layout) —
 not just the final projection.
 
 Usage:
-  python parity/hf_reference_fixture.py <arch> [out-dir]
+  python scripts/parity/hf_reference_fixture.py <arch> [out-dir]
     arch: qwen2 | qwen3 | mistral | mixtral | phi | qwen3moe
   out-dir default: parity/fixtures/<arch>
 

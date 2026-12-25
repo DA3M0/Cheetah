@@ -8,7 +8,7 @@ every block boundary the Rust tower can compare against:
   projector = linear_2(gelu(linear_1(last_hidden_state)))
 
 Usage:
-  python parity/llava_tower_fixture.py [model-dir] [output-file]
+  python scripts/parity/llava_tower_fixture.py [model-dir] [output-file]
 
 Output is a raw little-endian f32 stream:
   u32 image_size, u32 token_count, u32 boundary_count,

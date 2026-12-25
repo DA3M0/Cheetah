@@ -22,12 +22,19 @@ Companion guides: [CODEBASE.md](CODEBASE.md) (repository map),
    below `src/` (`src/chat/registrations/llama.rs`, `src/chat/native/ops.rs`).
    A new subsystem is a new sibling directory or a new file — never a new
    nesting level.
-4. **One family, one file.** Each model family (llama, qwen2, ...) is a
-   single registration file under `src/chat/registrations/` that carries BOTH
-   its declarative capability (architectures, template, stop markers,
-   backends, family constants) AND its forward assembly. Adding a family is
-   adding one file; no core-code edits.
-5. **One format, one file.** Weight precisions (f32/f16/bf16/q4/q8) follow
+4. **One topology, one file.** Each registration file under
+   `src/chat/registrations/` carries BOTH a declarative capability block
+   (architectures, template, stop markers, backends, family constants) AND
+   the forward assembly of exactly one executor topology. Generations whose
+   differences are config-data only — templates, rope scaling, GQA shapes,
+   unit-optional weights, dense-vs-MoE dispatch — share one file (llama2 +
+   llama3, mistral + Mistral-Nemo, qwen3 dense + MoE). Generations with a
+   different residual structure, activation or projection naming get their
+   own file and must not claim each other's architectures (phi-2 vs
+   phi-3/phi-4); a declared architecture the file's topology does not
+   implement is a bug, not a variant. Adding a topology is adding one file;
+   no core-code edits.
+5. **One format, one file.** Weight precisions (f32/f16/bf16/q6/q4/q8) follow
    the same rule under `src/chat/precision/`: operators + registration entry
    in one file; build.rs scans the directory.
 6. **Generated code is never edited.** `OUT_DIR/model_registry.rs` and
@@ -528,7 +535,7 @@ tokenizer consumes; each implements one family's HF chat format.
 | `llama3(messages, system)` | Llama-3 header format: `<\|begin_of_text\|>` + `<\|start_header_id\|>{role}<\|end_header_id\|>` turns closed by `<\|eot_id\|>`. |
 | `phi(messages, system)` | Phi-2 format: `<\|system\|>` / `<\|user\|>` / `<\|assistant\|>` turns closed by `<\|end\|>`, assistant prompt tail. |
 
-### 10.14 `src/chat/registrations/` — one family, one file
+### 10.14 `src/chat/registrations/` — one topology, one file
 
 Each file has the same skeleton; only the family-specific pieces differ.
 `*(family)*` below names the struct each row belongs to.
@@ -559,7 +566,7 @@ Each file has the same skeleton; only the family-specific pieces differ.
 | `<family>_native_loader(dir, bytes, raw, plan, family)` (all 7) | The registration's native entry: `OpsToolbox::open` (store → config resolve → Ant plan install) → family struct → `Box<dyn ModelForward>`. |
 | `<family>_vulkan_config(raw)` (llama/qwen2/qwen3/mistral/gemma/mixtral) | Builds the family's `TransformerFeatures` (biases, qk-norm, head-dim override, norm offsets, MoE counts, tied head) and validates the config for the generic Vulkan executor. |
 | `<family>_vulkan_loader(paths, bytes, raw, plan)` (all 7) | The registration's Vulkan entry: phi builds the dedicated `VulkanPhiExecutor`; the others build the generic transformer executor around their feature set. |
-| phi vulkan executor: `VulkanPhiConfig::parse` / `PhiNorm::forward` / `take_phi_norm` / `PhiLayer` / `VulkanPhiExecutor::load` / `load_initialized` / `forward` (+ trait impls) | phi's dedicated GPU compute graph, hosted in the family file (one family, one file on both backends): biased LayerNorms, parallel residual `x + attn + mlp`, partial rotary, plain `fc1`/`fc2` GELU MLP, split projections with `dense` output; bootstraps the substrate through `load_with_substrate` and dispatches operators through the shared weights layer |
+| phi vulkan executor: `VulkanPhiConfig::parse` / `PhiNorm::forward` / `take_phi_norm` / `PhiLayer` / `VulkanPhiExecutor::load` / `load_initialized` / `forward` (+ trait impls) | phi's dedicated GPU compute graph, hosted in the family file (one topology, one file on both backends): biased LayerNorms, parallel residual `x + attn + mlp`, partial rotary, plain `fc1`/`fc2` GELU MLP, split projections with `dense` output; bootstraps the substrate through `load_with_substrate` and dispatches operators through the shared weights layer |
 | family Vulkan tests *(test)* | Per-family feature assertions: qwen2 bias/tie + dimension rejection, qwen3 dense layout / window disable / rope-scaling rejection / attention bias, gemma norm+embedding defaults, mixtral MoE layout + count rejection. |
 
 ### 10.15 `src/chat/native/ops.rs` — the OpsToolbox (v1.6.0: the attention family rewritten — the rows below are the maintained substance)
@@ -791,7 +798,7 @@ borrows the shared engine instead of loading its own.
 machinery), `transformer.rs` (config surface only), `weights.rs` (weight
 layer + precision dispatch), `ops.rs` (the catalog's Vulkan dispatch). The
 decode graphs live in the registration files — each family owns its
-`<Family>VulkanExecutor` (one family, one file, on both backends); the
+`<Family>VulkanExecutor` (one topology, one file, on both backends); the
 former generic executor was retired in v1.3.4 and phi's dedicated executor
 composes the same shared machinery.
 

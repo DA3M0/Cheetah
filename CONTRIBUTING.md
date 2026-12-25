@@ -44,6 +44,9 @@ cargo build --release
 # Run the full test suite (self-contained; no model downloads)
 cargo test -- --test-threads=4
 
+# Contributor tooling (the parity fixture generators): scripts/parity/ —
+# see scripts/README.md and docs/PARITY.md
+
 # Try it end to end — init auto-configures Ant (writes the preset file),
 # chat needs no flags
 ./target/release/cheetah init <hf-model-dir> /tmp/my-model

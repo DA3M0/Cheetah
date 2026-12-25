@@ -22,7 +22,7 @@
 //! - `weights` — the shared weight layer + precision-registry dispatch
 //!
 //! Phi has no module here: its executor lives in its registration file
-//! (`src/chat/registrations/phi.rs`), the same one-family-one-file rule the
+//! (`src/chat/registrations/phi.rs`), the same one-topology-one-file rule the
 //! native side follows.
 
 #[cfg(feature = "vulkan")]

@@ -184,3 +184,17 @@ runner disk cannot hold their 8G-irrelevant halves.)
   `CHEETAH_QUANT_Q8=1` selects runtime int8);
   operator-level: `cargo test --release bench_prefill_hotspots --
   --ignored --nocapture` (BF16 GEMM vs `gemm_q8` at n=24/256).
+
+
+## 2026-12 addendum — the 1.6 attention line (kernel-level, not a rerun)
+
+The tables above are the v1.5.0 cross-engine baseline and stay as the
+historical reference. The 1.6 cycle moved the attention path AFTER these
+numbers were taken (measured on the GT 730M dGPU, floor-bound): the
+group-blocked attention kernel 1.37–1.53× prefill; W1 (the Q8-KV device
+storage) + W2a (the per-position dot collapse) prefill 2.01×, decode
+5.4× (the collapsed dot's kernel-level measurement ~129×); the F16
+batched prefill 1.75×; speculative decoding v1 landed lossless. A full
+end-to-end rerun against llama.cpp on these kernels has not been taken
+yet — until then, treat the ratios above as the conservative cross-engine
+picture and the 1.6 numbers as the kernel-level deltas.

@@ -137,7 +137,7 @@ is a naming mismatch, visible at init time, not at generation time.
    NaN/inf in the stream.
 3. **The logits parity** (the strong check): generate the reference
    logits from a transformers run of the same tokens (the fixture
-   pattern — see `parity/llava_tower_fixture.py` for the generator
+   pattern — see `scripts/parity/llava_tower_fixture.py` for the generator
    style, the tower block-boundary fixtures for the tolerance
    conventions) and assert `max_diff` within the tolerance. The
    forward-parity suite in `native/decoder.rs` is the pattern for the
@@ -195,7 +195,7 @@ gaps — see PLAN_REDUCTIONS.md P3.4).
 ## The parity gate (the HF-reference harness)
 
 Every registration's validation now includes the HF-reference parity:
-add the architecture to `parity/hf_reference_fixture.py`'s config map,
+add the architecture to `scripts/parity/hf_reference_fixture.py`'s config map,
 generate the tiny fixture, wire the parity test (the mistral/qwen2
 modules are the templates), and assert 1e-4 against the committed
 PyTorch reference. The full contract — the precision policy, the
