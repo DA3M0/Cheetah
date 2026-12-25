@@ -1037,11 +1037,10 @@ protocol-surface stubs).
   `mixtral_vulkan_features_configure_moe_tensor_layout`
   `mixtral_vulkan_features_reject_invalid_expert_counts`
 
-**`src/chat/registrations/qwen2.rs`** (2):
+**`src/chat/registrations/qwen.rs`** (7) — the merged qwen family
+(qwen2 + qwen3 + qwen3_moe, one topology, one file):
   `qwen2_features_include_attention_bias_and_tied_embeddings`
   `qwen2_features_reject_inconsistent_attention_dimensions`
-
-**`src/chat/registrations/qwen3.rs`** (5):
   `qwen3_raw` `qwen3_vulkan_features_configure_dense_tensor_layout`
   `qwen3_vulkan_disables_the_sliding_window_when_the_config_asks`
   `qwen3_vulkan_rejects_scaled_rope` `qwen3_vulkan_honors_a_configured_attention_bias`

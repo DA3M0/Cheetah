@@ -7,7 +7,7 @@
 
 use crate::chat::precision::{self, PrecisionBuffer};
 use crate::color::{self, Color};
-use safetensors::{tensor::TensorView, Dtype, SafeTensors};
+use safetensors::{Dtype, SafeTensors, tensor::TensorView};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fs::File;

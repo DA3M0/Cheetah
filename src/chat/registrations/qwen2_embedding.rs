@@ -9,7 +9,7 @@
 //! exceed the hidden width, so the vocab-bound validation fires before any
 //! sampling could touch the pooled vector.
 
-use super::qwen2_registration::{qwen2_family, Qwen2Native};
+use super::qwen_registration::{qwen_family, Qwen2Native};
 use super::templates::qwen;
 use super::{AntTierControl, BackendLoader, ChatTemplate, ModelForward, ModelRegistration, Modality};
 use crate::chat::registry::{KvSnapshot, ModelFamily};
@@ -28,7 +28,7 @@ pub(crate) const REGISTRATION: ModelRegistration = ModelRegistration {
     },
     stop_markers: &[],
     backends: &[("native", BackendLoader::Native(qwen2_embedding_native_loader))],
-    family: Some(qwen2_family()),
+    family: Some(qwen_family()),
     modality: Modality::TextOnly,
 };
 

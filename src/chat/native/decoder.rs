@@ -688,8 +688,8 @@ mod forward_tests {
     use crate::chat::native::ops;
     use crate::chat::native::store::Tier;
     use crate::chat::phi_registration::PhiNative;
-    use crate::chat::qwen2_registration::Qwen2Native;
-    use crate::chat::qwen3_registration::Qwen3Native;
+    use crate::chat::qwen_registration::Qwen2Native;
+    use crate::chat::qwen_registration::Qwen3Native;
     use crate::chat::registry::ModelForward;
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -2661,7 +2661,7 @@ mod forward_tests {
     #[test]
     fn mean_pooling_is_deterministic_and_order_sensitive() {
         let fixture = Fixture::new("mean_pool", FeedForward::Dense, true);
-        let mut runtime = crate::chat::qwen2_registration::Qwen2Native::with_store(
+        let mut runtime = crate::chat::qwen_registration::Qwen2Native::with_store(
             dense_config(0),
             Arc::clone(&fixture.store),
         );
@@ -2688,7 +2688,7 @@ mod forward_tests {
     #[test]
     fn forward_embedded_matches_token_forward_bit_exact() {
         let fixture = Fixture::new("embedded_splice", FeedForward::Dense, true);
-        let mut runtime = crate::chat::qwen2_registration::Qwen2Native::with_store(
+        let mut runtime = crate::chat::qwen_registration::Qwen2Native::with_store(
             dense_config(0),
             Arc::clone(&fixture.store),
         );

@@ -8,8 +8,8 @@
 //! declaration stays (plain data), the backends table empties, and lookups
 //! get a clean "backend not compiled in" — never a silent fallback.
 
-use super::qwen2_registration::qwen2_family;
-use super::qwen2_registration::Qwen2Native;
+use super::qwen_registration::qwen_family;
+use super::qwen_registration::Qwen2Native;
 
 /// The architecture names this registration serves (the generated
 /// ALL_ARCHITECTURES index reads this per registration).
@@ -26,7 +26,7 @@ use std::path::Path;
 /// side's units live under `language_model.model.` in the LLaVA
 /// checkpoint — one prefix rewrite, everything else verbatim.
 pub(crate) const fn llava_family() -> ModelFamily {
-    let mut family = qwen2_family();
+    let mut family = qwen_family();
     family.unit_prefix = "language_model.model";
     family
 }

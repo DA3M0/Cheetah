@@ -75,7 +75,7 @@ smallest probe to `DecoderConfig::resolve` (Step 3's probe section).
 
 Add `src/chat/registrations/<family>.rs` (copy the closest existing
 file — `llama.rs` is the dense template, `mixtral.rs` the MoE one,
-`qwen3.rs` the newest qwen skeleton). The file has four parts
+`qwen.rs` the newest qwen skeleton (qwen2 + qwen3 + qwen3_moe in one topology-true file)). The file has four parts
 ([REGISTRY.md](REGISTRY.md) §2 is the field-by-field reference):
 
 1. **The declarative constants**: the architecture names answered to,
@@ -163,8 +163,7 @@ is a naming mismatch, visible at init time, not at generation time.
 
 | family file | covers | notes |
 |---|---|---|
-| `qwen2.rs` | Qwen1.5 / Qwen2 / Qwen2.5 / the distills on the qwen arch | the newest full-wired skeleton (the chunk-batched attention, the speculative primitives) |
-| `qwen3.rs` | Qwen3 | the speculative primitives wired |
+| `qwen.rs` | Qwen2 / Qwen3 / Qwen3-MoE (the merged qwen family; the loaders dispatch on the config's model_type) | the newest full-wired skeleton (the chunk-batched attention, the speculative primitives) |
 | `llama.rs` | Llama 2/3.x (the llama3 rope scaling resolved) | the speculative primitives wired; the fixture template |
 | `mistral.rs` | Mistral / Nemo-class | |
 | `mixtral.rs` | Mixtral MoE | the MoE routing + the batched expert template (the Qwen3MoE fusion source) |

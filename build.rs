@@ -38,8 +38,7 @@ const MODEL_REGISTRY: RegistrySpec = RegistrySpec {
     out_file: "model_registry.rs",
     type_name: "ModelRegistration",
     module_suffix: "_registration",
-    implementation_note:
-        "the chat module tree (the registration file itself hosts the family's runtime)",
+    implementation_note: "the chat module tree (the registration file itself hosts the family's runtime)",
     index: Some(("ALL_ARCHITECTURES", "ARCHITECTURES")),
 };
 
@@ -48,8 +47,7 @@ const PRECISION_REGISTRY: RegistrySpec = RegistrySpec {
     out_file: "precision_registry.rs",
     type_name: "PrecisionRegistration",
     module_suffix: "",
-    implementation_note:
-        "this same module (each format file declares its operators and its registration)",
+    implementation_note: "this same module (each format file declares its operators and its registration)",
     index: None,
 };
 
@@ -58,8 +56,7 @@ const OPS_REGISTRY: RegistrySpec = RegistrySpec {
     out_file: "ops_registry.rs",
     type_name: "OpRegistration",
     module_suffix: "",
-    implementation_note:
-        "this same module (each operator file declares its operators and its registration)",
+    implementation_note: "this same module (each operator file declares its operators and its registration)",
     index: None,
 };
 
