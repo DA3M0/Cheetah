@@ -7,8 +7,10 @@ releases.
 
 - **q6 joins the precision registry**: row-wise int6 (6-bit codes, per-row
   f32 scales, 8 codes per 6-byte group), selector `CHEETAH_QUANT_Q6` — the
-  quality tier between q8 and q4. The native quantize + gemv ship; the
-  Vulkan arm is scheduled 1.6.2 (its stubs fail loudly until then).
+  quality tier between q8 and q4. Both arms ship: the native quantize +
+  gemv AND the Vulkan unpack shader + streaming/resident matmul + upload
+  (the q8/q4 contract; the vulkan-vs-native parity verified on device).
+  The Q6-KV storage stays out (its own coherence gate, a later item).
 - **Qwen3MoE lands**: the qwen3 registration accepts `qwen3_moe` /
   `Qwen3MoeForCausalLM` — the MoE block (router top-k → batched experts)
   rides the new `MoEExpertLayout::QWEN3_MOE` naming; MoE prefill falls
@@ -16,6 +18,15 @@ releases.
 - **mistral_nemo** joins as the mistral config-shape variant (explicit
   head_dim, wide sliding window, 1M theta through the nested
   `rope_parameters`) — HF-reference parity green.
+- **The qwen family merges into one file and one executor per backend**:
+  `qwen2.rs` + `qwen3.rs` → `qwen.rs` (one REGISTRATION serving qwen2 /
+  qwen3 / qwen3_moe, one family constant, the loaders dispatching on the
+  config's model_type), then the native executors unify into a single
+  `QwenNative` (the qwen3 logic as the superset; qwen2's unit-prefix
+  machinery and the image-splice methods ride along) and the vulkan
+  executors into a single `QwenVulkanExecutor` (the q/k norms gate on the
+  config's feature flag). Net −1,400 lines; every HF-parity, bit-exact
+  and device-parity gate green throughout.
 - Contributor tooling moves to `scripts/parity/` (the fixture generators;
   `parity/` now holds only the committed fixtures), and the parity fixture
   weights are committed — the HF-parity gates now run on every fresh
