@@ -75,7 +75,7 @@ smallest probe to `DecoderConfig::resolve` (Step 3's probe section).
 
 Add `src/chat/registrations/<family>.rs` (copy the closest existing
 file — `llama.rs` is the dense template, `mixtral.rs` the MoE one,
-`qwen.rs` the newest qwen skeleton (qwen2 + qwen3 + qwen3_moe in one topology-true file)). The file has four parts
+`qwen.rs` the newest qwen skeleton (qwen2 + qwen3 + qwen3_moe in one topology-true file)). The skeleton with STEP markers: [family_template.rs](family_template.rs); the operator menu: [TOOLBOX.md](TOOLBOX.md). The file has four parts
 ([REGISTRY.md](REGISTRY.md) §2 is the field-by-field reference):
 
 1. **The declarative constants**: the architecture names answered to,
