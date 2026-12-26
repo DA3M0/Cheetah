@@ -167,6 +167,16 @@ pub(crate) trait ModelForward: ModelForwardClone + Send {
         let _ = (tokens, offset);
         Err("this backend does not support the speculative verification forward".to_string())
     }
+    /// The pre-final-norm hidden state of the LAST position — the draft
+    /// head's input (2.0). The default: unsupported (the draft head needs
+    /// a native executor that implements it).
+    fn forward_last_hidden(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
+        let _ = (tokens, offset);
+        Err(
+            "this backend does not expose the last hidden state (the draft head needs a native executor that implements it)"
+                .to_string(),
+        )
+    }
     /// Ant: real tier transitions on backends that own mmap-backed weights
     /// (the native CPU backend); host-resident backends report None.
     fn as_ant_tier_control(&mut self) -> Option<&mut dyn AntTierControl> {

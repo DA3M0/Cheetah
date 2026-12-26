@@ -680,16 +680,66 @@ impl QwenNative {
         offset: usize,
         chunk_rows: usize,
     ) -> Result<Vec<f32>, String> {
+        self.run_stack(tokens, offset, chunk_rows)?;
+        self.ctx.rmsnorm(self.norm_unit, &mut self.scratch.hidden)?;
+        self.lm_head()
+    }
+
+    /// The pre-final-norm hidden state of the LAST position — the draft
+    /// head's input (2.0): the layer stack runs (the KV accumulates), then
+    /// the last position's residual returns WITHOUT the final norm (the
+    /// head's own pipeline applies it before the target's lm_head).
+    pub(crate) fn forward_last_hidden(
+        &mut self,
+        tokens: &[u32],
+        offset: usize,
+        chunk_rows: usize,
+    ) -> Result<Vec<f32>, String> {
+        self.run_stack(tokens, offset, chunk_rows)?;
+        Ok(self.scratch.hidden.clone())
+    }
+
+    /// The layer stack: embeddings, every layer (with the per-layer Ant
+    /// page release), leaving the LAST chunk's residual rows in
+    /// `chunk.hidden` — the final norm and the lm head are the callers'.
+    fn run_stack(
+        &mut self,
+        tokens: &[u32],
+        offset: usize,
+        chunk_rows: usize,
+    ) -> Result<(), String> {
         self.ctx.validate_tokens(tokens)?;
         // Reserve the KV span for the whole prefill up front: growth into
         // reserved capacity instead of doubling copies mid-prefill.
         self.ctx.reserve_kv(offset + tokens.len());
         if tokens.len() == 1 {
-            self.forward_position(tokens[0] as usize, offset)?;
+            self.forward_position_no_norm(tokens[0] as usize, offset)?;
         } else {
             self.forward_chunked(tokens, offset, chunk_rows)?;
+            // The chunked arm leaves the rows in `chunk.hidden` — lift the
+            // last position's residual to `scratch.hidden` so BOTH arms end
+            // with the same contract: the pre-norm residual in
+            // `scratch.hidden`.
+            let hidden = self.cfg.hidden_size;
+            let last_row_start = self.chunk.hidden.len() - hidden;
+            self.scratch.hidden.clear();
+            self.scratch
+                .hidden
+                .extend_from_slice(&self.chunk.hidden[last_row_start..]);
         }
-        self.lm_head()
+        Ok(())
+    }
+
+    /// [`Self::forward_position`] WITHOUT the final norm — the stack
+    /// variant's per-position arm (the norm is the callers').
+    fn forward_position_no_norm(&mut self, token: usize, position: usize) -> Result<(), String> {
+        self.ctx
+            .embedding_row_into_unit(self.embed_unit, token, &mut self.scratch.hidden)?;
+        for layer in 0..self.cfg.num_layers {
+            self.forward_layer(layer, position)?;
+            self.ctx.drop_disk_units_of_layer(layer as i32);
+        }
+        Ok(())
     }
 
     /// Qwen3 ties the lm head to the embedding table; the untied branch reads
@@ -711,14 +761,7 @@ impl QwenNative {
     /// One token position: embedding row lookup, then every layer, then the
     /// final norm.
     fn forward_position(&mut self, token: usize, position: usize) -> Result<(), String> {
-        self.ctx
-            .embedding_row_into_unit(self.embed_unit, token, &mut self.scratch.hidden)?;
-        for layer in 0..self.cfg.num_layers {
-            self.forward_layer(layer, position)?;
-            // Ant: release this layer's disk-tier pages right away so the
-            // transient footprint stays near one layer, not the whole model.
-            self.ctx.drop_disk_units_of_layer(layer as i32);
-        }
+        self.forward_position_no_norm(token, position)?;
         self.ctx.rmsnorm(self.norm_unit, &mut self.scratch.hidden)?;
         Ok(())
     }
@@ -764,7 +807,6 @@ impl QwenNative {
     /// norm of the last position (the only one whose logits the caller reads).
     fn forward_chunk(&mut self, tokens: &[u32], offset: usize) -> Result<(), String> {
         let rows = tokens.len();
-        let hidden = self.cfg.hidden_size;
         self.chunk.resize_for(&self.cfg, rows);
         // Stack the embedding rows into `chunk.hidden` = [rows, hidden].
         self.chunk.hidden.clear();
@@ -779,14 +821,8 @@ impl QwenNative {
             // Ant: same per-layer page release as the per-position path.
             self.ctx.drop_disk_units_of_layer(layer as i32);
         }
-        // Only the final position feeds the LM head: norm its residual row
-        // into `scratch.hidden` (the caller's logits input).
-        let last_row_start = (rows - 1) * hidden;
-        self.scratch.hidden.clear();
-        self.scratch
-            .hidden
-            .extend_from_slice(&self.chunk.hidden[last_row_start..last_row_start + hidden]);
-        self.ctx.rmsnorm("model.norm", &mut self.scratch.hidden)?;
+        // The final norm is the CALLERS' (forward_with_chunk norms before
+        // the lm head; forward_last_hidden returns the residual raw).
         Ok(())
     }
 
@@ -1390,6 +1426,18 @@ impl ModelForward for QwenNative {
 /// backend-agnostic [`ModelForward`] entry delegating to `run_forward`.
     fn forward(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
         self.run_forward(tokens, offset)
+    }
+
+    /// The draft head's input: the pre-final-norm hidden of the last
+    /// position (2.0).
+    fn forward_last_hidden(
+        &mut self,
+        tokens: &[u32],
+        offset: usize,
+    ) -> Result<Vec<f32>, String> {
+        // The trait entry resolves to the INHERENT method of the same name —
+        // disambiguate through the type-qualified call.
+        QwenNative::forward_last_hidden(self, tokens, offset, ops::prefill_chunk_size())
     }
 
 /// Clears the toolbox KV caches between generations.

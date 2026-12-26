@@ -2192,6 +2192,46 @@ mod forward_tests {
     /// bit-identical (the lossless contract at the toolbox level). Both
     /// dispatch tails covered: the per-token `linear` and the chunked
     /// `linear_batch`.
+    /// The hidden-state exposure (2.0, the draft head's input): the
+    /// pre-final-norm hidden of the last position, followed by the SAME
+    /// final norm + lm head the forward runs, reproduces the forward's
+    /// logits BIT FOR BIT — the exposure is a pure window into the stack,
+    /// changing nothing about the original forward.
+    #[test]
+    fn last_hidden_exposure_reproduces_the_forward_logits_bit_exact() {
+        let fixture = Fixture::new("last_hidden_exposure", FeedForward::Dense, true);
+        let cfg = dense_config(0);
+        let tokens: [u32; 3] = [3, 11, 7];
+
+        let mut native = QwenNative::with_store(cfg.clone(), Arc::clone(&fixture.store));
+        let logits = native.forward(&tokens, 0).unwrap();
+
+        // The exposure: the pre-norm residual of the last position...
+        use crate::chat::native::ops;
+        let hidden = native
+            .forward_last_hidden(&tokens, 0, ops::prefill_chunk_size())
+            .unwrap();
+        assert_eq!(hidden.len(), cfg.hidden_size);
+        // ...the SAME final norm...
+        native.ctx.rmsnorm("model.norm", &mut hidden.clone());
+        let mut normed = hidden.clone();
+        native.ctx.rmsnorm("model.norm", &mut normed);
+        // ...and the SAME lm head (qwen ties it to the embedding table).
+        native
+            .ctx
+            .lm_head_into(
+                "model.embed_tokens.weight",
+                &normed,
+                &mut native.scratch.logits,
+            )
+            .unwrap();
+        let reproduced = std::mem::take(&mut native.scratch.logits);
+        assert_eq!(
+            reproduced, logits,
+            "the exposure must reproduce the forward bit for bit"
+        );
+    }
+
     #[test]
     fn lora_adapter_changes_the_forward_and_zero_adapter_is_lossless() {
         let fixture = Fixture::new("lora_adapter", FeedForward::Dense, true);
