@@ -22,6 +22,12 @@ on:
       epochs:
         description: "The training epochs"
         default: "2"
+      runner:
+        description: "The runner label: ubuntu-latest (free, slower) or mac (self-hosted, MPS, much faster)"
+        default: "ubuntu-latest"
+      device:
+        description: "The torch device: cpu or mps"
+        default: "cpu"
 
 permissions:
   contents: write
@@ -29,7 +35,7 @@ permissions:
 jobs:
   train:
     name: Train the draft head
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 330
     steps:
       - uses: actions/checkout@v4
@@ -38,8 +44,13 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install the harness dependencies (CPU torch)
-        run: pip install torch --index-url https://download.pytorch.org/whl/cpu && pip install transformers safetensors
+      - name: Install the harness dependencies
+        run: |
+          if [ "${{ inputs.device }}" = "mps" ]; then
+            pip install torch transformers safetensors
+          else
+            pip install torch --index-url https://download.pytorch.org/whl/cpu && pip install transformers safetensors
+          fi
 
       - name: Fetch the corpus (the self-designed set from cheetah-corpora)
         run: |
@@ -60,6 +71,7 @@ jobs:
             --target "${{ inputs.target }}" \
             --corpus corpus.txt \
             --output head/ \
+            --device "${{ inputs.device }}" \
             --epochs "${{ inputs.epochs }}" \
             $ARGS
 
