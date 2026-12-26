@@ -45,8 +45,12 @@ pub enum ContextCommand {
 /// Cheetah serve settings for model selection, listener, and authentication.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServeOptions {
-    /// Model name, model directory, or Safetensors weight path.
+    /// Model name, model directory, or Safetensors weight path — the
+    /// PRIMARY tenant (the default route).
     pub model: String,
+    /// Additional tenants for the multi-model serve (2.0): each loads with
+    /// an Ant budget reduced by the earlier tenants' planned residents.
+    pub extra_models: Vec<String>,
     /// Directory searched when resolving a model by name.
     pub model_dir: PathBuf,
     /// Bind address; defaults to loopback so the server is not exposed
@@ -68,6 +72,7 @@ impl Default for ServeOptions {
     /// safest out-of-the-box posture.
     fn default() -> Self {
         Self {
+            extra_models: Vec::new(),
             model: String::new(),
             model_dir: PathBuf::from("."),
             host: "127.0.0.1".to_string(),
@@ -309,6 +314,21 @@ pub fn parse_serve_args(
     // but never both at once.
     while index < args.len() {
         match args[index].as_str() {
+            "--extra-model" => {
+                index += 1;
+                let value = args.get(index).ok_or_else(|| {
+                    RunError::usage("--extra-model requires a model name or path.")
+                })?;
+                if value.is_empty() {
+                    return Err(RunError::usage("--extra-model cannot be empty."));
+                }
+                if serve.extra_models.len() >= 7 {
+                    return Err(RunError::usage(
+                        "At most 7 extra models can be served alongside the primary.",
+                    ));
+                }
+                serve.extra_models.push(value.clone());
+            }
             "--model" => {
                 index += 1;
                 let value = args
@@ -1071,6 +1091,20 @@ mod tests {
         assert_eq!(serve.model_dir, PathBuf::from("./models"));
         assert_eq!(serve.port, 9000);
         assert_eq!(options, ChatOptions::default());
+    }
+
+    #[test]
+    fn serve_parses_extra_model_tenants() {
+        let (serve, _, _) = parse_serve_args(&args(&[
+            "primary",
+            "--extra-model",
+            "secondary",
+            "--extra-model",
+            "tertiary",
+        ]))
+        .unwrap();
+        assert_eq!(serve.model, "primary");
+        assert_eq!(serve.extra_models, vec!["secondary", "tertiary"]);
     }
 
     #[test]

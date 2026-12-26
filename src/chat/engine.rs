@@ -1257,6 +1257,13 @@ impl Engine {
 
     /// Ant: whether current runtime residency (VRAM + RAM occupancy tracked by
     /// the Phase 3 bookkeeping) stays within the configured budget.
+    /// The planned resident bytes (VRAM + RAM) — the multi-tenant serve
+    /// admission reduces the next tenant's budgets by this sum so the
+    /// residents' total can never exceed the machine budget.
+    pub fn ant_resident_bytes(&self) -> u64 {
+        self.ant_resident_bytes
+    }
+
     pub fn ant_within_budget(&self) -> bool {
         let state = self.ant_lock_runtime();
         state.vram_used_bytes.saturating_add(state.ram_used_bytes) <= self.ant_budget_bytes

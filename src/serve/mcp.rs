@@ -42,7 +42,10 @@ impl<'a> McpServeState<'a> {
     /// Builds the request state from the shared server state.
     pub(crate) fn new(state: &'a super::http::ServerState, ticket: QueueTicket) -> Self {
         Self {
-            engine: &state.engine,
+            // v0: MCP tool calls route to the default tenant (the first
+            // --model); the MCP protocol's per-request model selection is a
+            // later refinement.
+            engine: &state.engines[&state.model_id],
             default_options: &state.default_options,
             mcp: state.mcp.as_ref(),
             ticket: Some(ticket),

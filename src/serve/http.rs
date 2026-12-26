@@ -12,6 +12,7 @@ use axum::response::Response;
 use bytes::Bytes;
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,8 +26,13 @@ const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(4);
 const BODY_LIMIT: usize = usize::MAX;
 
 pub(crate) struct ServerState {
-    pub(crate) engine: Arc<Engine>,
+    /// The tenants by model id: the multi-model serve (2.0) loads one
+    /// engine per declared model; a single --model yields exactly one
+    /// tenant and every behavior is unchanged.
+    pub(crate) engines: HashMap<String, Arc<Engine>>,
     pub(crate) default_options: ChatOptions,
+    /// The default tenant (the first --model): requests without an
+    /// explicit model field route here.
     pub(crate) model_id: String,
     pub(crate) api_key: Option<String>,
     pub(crate) generation_queue: Arc<super::queue::FifoQueue>,
@@ -34,6 +40,42 @@ pub(crate) struct ServerState {
     /// Connected MCP servers (`None` when none are configured): their tools
     /// join every chat request and their calls execute in the agentic loop.
     pub(crate) mcp: Option<Arc<crate::mcp::McpRegistry>>,
+}
+
+impl ServerState {
+    /// Route a request to its tenant engine: an absent/empty model field
+    /// goes to the default tenant (the first --model); a name must match a
+    /// loaded tenant exactly, erroring with the available list. Returns
+    /// the engine and the tenant id (the response `model` field's value).
+    pub(crate) fn route(
+        &self,
+        model: Option<&str>,
+    ) -> Result<(&Arc<Engine>, String), (StatusCode, String)> {
+        let name = match model {
+            Some(name) if !name.is_empty() => name.to_owned(),
+            _ => {
+                let engine = self
+                    .engines
+                    .get(&self.model_id)
+                    .expect("the default tenant is always loaded");
+                return Ok((engine, self.model_id.clone()));
+            }
+        };
+        match self.engines.get(name.as_str()) {
+            Some(engine) => Ok((engine, name)),
+            None => {
+                let mut available: Vec<&str> = self.engines.keys().map(String::as_str).collect();
+                available.sort_unstable();
+                Err((
+                    StatusCode::NOT_FOUND,
+                    format!(
+                        "Model '{name}' does not exist; the loaded models are: {}.",
+                        available.join(", ")
+                    ),
+                ))
+            }
+        }
+    }
 }
 
 /// Whether an incoming request is a generation endpoint (POST
@@ -99,15 +141,17 @@ pub(crate) async fn handle_any(state: Arc<ServerState>, request: Request) -> Res
             json_response(StatusCode::OK, body)
         }
         Ok(RouteEnum::GetModel(id)) => {
-            if id == state.model_id {
-                let body = single_model_string(&state);
+            if state.engines.contains_key(&id) {
+                let body = single_model_string(&state, &id);
                 json_response(StatusCode::OK, body)
             } else {
+                let mut available: Vec<&str> = state.engines.keys().map(String::as_str).collect();
+                available.sort_unstable();
                 error_response(
                     404,
                     &format!(
-                        "Model '{id}' does not exist; the loaded model is '{}'.",
-                        state.model_id
+                        "Model '{id}' does not exist; the loaded models are: {}.",
+                        available.join(", ")
                     ),
                 )
             }
@@ -287,24 +331,30 @@ fn health_body() -> String {
     r#"{"status":"ok"}"#.to_string()
 }
 
-/// Serializes the OpenAI `/v1/models` list (the single loaded model).
+/// Serializes the OpenAI `/v1/models` list over ALL loaded tenants.
 fn model_list_string(state: &ServerState) -> String {
-    let list = ModelList {
-        object: "list",
-        data: vec![ModelEntry {
-            id: state.model_id.clone(),
+    let mut ids: Vec<&String> = state.engines.keys().collect();
+    ids.sort();
+    let data = ids
+        .iter()
+        .map(|id| ModelEntry {
+            id: (*id).clone(),
             object: "model",
             created: state.created,
             owned_by: "cheetah",
-        }],
+        })
+        .collect();
+    let list = ModelList {
+        object: "list",
+        data,
     };
     serde_json::to_string(&list).unwrap_or_default()
 }
 
-/// Serializes the `/v1/models/{id}` entry for the loaded model.
-fn single_model_string(state: &ServerState) -> String {
+/// Serializes the `/v1/models/{id}` entry for one tenant.
+fn single_model_string(state: &ServerState, id: &str) -> String {
     let entry = ModelEntry {
-        id: state.model_id.clone(),
+        id: id.to_owned(),
         object: "model",
         created: state.created,
         owned_by: "cheetah",
@@ -338,9 +388,10 @@ async fn handle_chat_completions(
             return error_response(400, &format!("Request body is not valid JSON: {error}"));
         }
     };
-    if let Err(error) = ensure_model_matches(&api_request.model, &state.model_id) {
-        return error_response(error.status, &error.message);
-    }
+    let (engine, model_id) = match state.route(Some(api_request.model.as_str())) {
+        Ok((engine, model_id)) => (Arc::clone(engine), model_id),
+        Err((status, message)) => return error_response(status.as_u16(), &message),
+    };
     let mut tool_choice = match resolve_tool_choice(&api_request.tools, &api_request.tool_choice) {
         Ok(choice) => choice,
         Err(error) => return error_response(error.status, &error.message),
@@ -385,11 +436,7 @@ async fn handle_chat_completions(
         .clone()
         .or_else(|| state.default_options.system.clone());
     let stop = stop_strings(&api_request.stop);
-    let model = if api_request.model.is_empty() {
-        state.model_id.clone()
-    } else {
-        api_request.model.clone()
-    };
+    let model = model_id.to_owned();
     let completion_id = completion_id();
     let created = openai::now_unix();
 
@@ -410,6 +457,7 @@ async fn handle_chat_completions(
             ResolvedToolChoice::Required | ResolvedToolChoice::Named(_) => ToolChoice::Required,
         };
         let gen_state = Arc::clone(&state);
+        let gen_engine = Arc::clone(&engine);
         let requested_tools = tools.clone();
         let generation_input = ToolChatInput {
             messages_json,
@@ -437,7 +485,13 @@ async fn handle_chat_completions(
             tokio::task::spawn_blocking(move || {
                 let guard = generation_ticket.acquire();
                 let mut buffer = NullSink;
-                let result = generate_tool_chat(&gen_state, guard, generation_input, &mut buffer);
+                let result = generate_tool_chat(
+                    &gen_engine,
+                    &gen_state,
+                    guard,
+                    generation_input,
+                    &mut buffer,
+                );
                 let mut sink = SseSink::new(tx, completion_id, created, model);
                 match result {
                     Ok((generation, ToolResponse::Text(content))) => {
@@ -494,7 +548,7 @@ async fn handle_chat_completions(
         let generation = tokio::task::spawn_blocking(move || {
             let guard = generation_ticket.acquire();
             let mut sink = NullSink;
-            generate_tool_chat(&gen_state, guard, generation_input, &mut sink)
+            generate_tool_chat(&gen_engine, &gen_state, guard, generation_input, &mut sink)
         })
         .await
         .expect("tool-mode generation task panicked");
@@ -535,10 +589,7 @@ async fn handle_chat_completions(
     let image = prepared.images.into_iter().next();
     let mut messages = prepared.messages;
     let tokenize_started = Instant::now();
-    let tokens = match state
-        .engine
-        .prepare(&mut messages, system.as_deref(), options.max_tokens)
-    {
+    let tokens = match engine.prepare(&mut messages, system.as_deref(), options.max_tokens) {
         Ok((tokens, _)) => tokens,
         Err(error) => return error_response(prompt_error_status(&error), &error),
     };
@@ -554,6 +605,7 @@ async fn handle_chat_completions(
         let disconnected = Arc::new(AtomicBool::new(false));
         let response = sse_response(rx, heartbeat_frame, Some(Arc::clone(&disconnected)));
         let gen_state = Arc::clone(&state);
+        let gen_engine = Arc::clone(&engine);
         let queue_started = Instant::now();
         let request_total_ms = arrived.elapsed().as_millis();
         tokio::task::spawn_blocking(move || {
@@ -563,6 +615,7 @@ async fn handle_chat_completions(
             let mut sink =
                 SseSink::new_with_disconnect(tx, completion_id, created, model, disconnected);
             let result = generate_chat(
+                &gen_engine,
                 &gen_state,
                 guard,
                 tokens,
@@ -614,12 +667,15 @@ async fn handle_chat_completions(
         response
     } else {
         let queue_started = Instant::now();
+        let gen_engine = Arc::clone(&engine);
+        let gen_state = Arc::clone(&state);
         let generation = tokio::task::spawn_blocking(move || {
             let guard = generation_ticket.acquire();
             let queue_wait_ms = queue_started.elapsed().as_millis();
             let mut sink = NullSink;
             let result = generate_chat(
-                &state,
+                &gen_engine,
+                &gen_state,
                 guard,
                 tokens,
                 &options,
@@ -745,12 +801,13 @@ struct ToolChatInput {
 /// `ToolStreamSink` holds back tool-call JSON so streaming callers never see
 /// it as content.
 fn generate_tool_chat(
+    engine: &Engine,
     state: &ServerState,
     _guard: QueueGuard,
     input: ToolChatInput,
     sink: &mut dyn TextSink,
 ) -> Result<(Generation, ToolResponse), String> {
-    state.engine.generate_tool_chat(
+    engine.generate_tool_chat(
         &input.messages_json,
         &input.tools_json,
         &input.tools,
@@ -788,11 +845,10 @@ async fn handle_embeddings(state: Arc<ServerState>, request: Request) -> Respons
             return error_response(400, &format!("Request body is not valid JSON: {error}"));
         }
     };
-    if let Err(error) =
-        ensure_model_matches(api_request.model.as_deref().unwrap_or(""), &state.model_id)
-    {
-        return error_response(error.status, &error.message);
-    }
+    let (engine, model_id) = match state.route(api_request.model.as_deref()) {
+        Ok((engine, model_id)) => (Arc::clone(engine), model_id),
+        Err((status, message)) => return error_response(status.as_u16(), &message),
+    };
     let inputs = match api_request.input {
         InputText::Single(text) => vec![text],
         InputText::Many(texts) => texts,
@@ -800,7 +856,6 @@ async fn handle_embeddings(state: Arc<ServerState>, request: Request) -> Respons
     if inputs.is_empty() {
         return error_response(400, "The input must carry at least one text.");
     }
-    let engine = Arc::clone(&state.engine);
     let vectors = tokio::task::spawn_blocking(move || {
         inputs
             .iter()
@@ -828,7 +883,7 @@ async fn handle_embeddings(state: Arc<ServerState>, request: Request) -> Respons
     let body = serde_json::json!({
         "object": "list",
         "data": data,
-        "model": state.model_id,
+        "model": model_id,
         "usage": {
             "prompt_tokens": prompt_tokens,
             "total_tokens": prompt_tokens,
@@ -857,15 +912,13 @@ async fn handle_rerank(state: Arc<ServerState>, request: Request) -> Response {
             return error_response(400, &format!("Request body is not valid JSON: {error}"));
         }
     };
-    if let Err(error) =
-        ensure_model_matches(api_request.model.as_deref().unwrap_or(""), &state.model_id)
-    {
-        return error_response(error.status, &error.message);
-    }
+    let (engine, model_id) = match state.route(api_request.model.as_deref()) {
+        Ok((engine, model_id)) => (Arc::clone(engine), model_id),
+        Err((status, message)) => return error_response(status.as_u16(), &message),
+    };
     if api_request.documents.is_empty() {
         return error_response(400, "The documents must carry at least one entry.");
     }
-    let engine = Arc::clone(&state.engine);
     let query = api_request.query;
     let documents = api_request.documents;
     let scored = tokio::task::spawn_blocking(move || {
@@ -905,7 +958,7 @@ async fn handle_rerank(state: Arc<ServerState>, request: Request) -> Response {
     }
     let body = serde_json::json!({
         "results": results,
-        "model": state.model_id,
+        "model": model_id,
         "usage": {
             "prompt_tokens": prompt_tokens,
         },
@@ -930,9 +983,10 @@ async fn handle_completions(
             return error_response(400, &format!("Request body is not valid JSON: {error}"));
         }
     };
-    if let Err(error) = ensure_model_matches(&api_request.model, &state.model_id) {
-        return error_response(error.status, &error.message);
-    }
+    let (engine, model_id) = match state.route(Some(api_request.model.as_str())) {
+        Ok((engine, model_id)) => (Arc::clone(engine), model_id),
+        Err((status, message)) => return error_response(status.as_u16(), &message),
+    };
     if api_request.stream {
         return error_response(
             400,
@@ -954,25 +1008,21 @@ async fn handle_completions(
         .map(|units| units.iter().cloned().collect())
         .unwrap_or_default();
     let stop = stop_strings(&api_request.stop);
-    let model = if api_request.model.is_empty() {
-        state.model_id.clone()
-    } else {
-        api_request.model.clone()
-    };
+    let model = model_id.to_owned();
     let system = state.default_options.system.clone();
     let completion_id = text_completion_id();
     let created = openai::now_unix();
 
+    let spawn_engine = Arc::clone(&engine);
     let generation =
         tokio::task::spawn_blocking(move || -> Result<(Generation, ChatOptions), String> {
             let guard = generation_ticket.acquire();
             let mut messages = vec![message];
             let (tokens, _) =
-                state
-                    .engine
-                    .prepare(&mut messages, system.as_deref(), options.max_tokens)?;
+                spawn_engine.prepare(&mut messages, system.as_deref(), options.max_tokens)?;
             let mut sink = NullSink;
             let generation = generate_chat(
+                &spawn_engine,
                 &state,
                 guard,
                 tokens,
@@ -1054,6 +1104,7 @@ async fn handle_mcp(
 /// Shared generation core under the queue guard: new context plus
 /// `Engine::generate`.
 fn generate_chat(
+    engine: &Engine,
     state: &ServerState,
     _guard: QueueGuard,
     tokens: Vec<u32>,
@@ -1065,17 +1116,10 @@ fn generate_chat(
 ) -> Result<Generation, String> {
     #[cfg(feature = "image")]
     if let Some(image) = image {
-        return state.engine.generate_image(
-            &tokens,
-            &image,
-            options,
-            stop,
-            sink,
-            resident_overrides,
-        );
+        return engine.generate_image(&tokens, &image, options, stop, sink, resident_overrides);
     }
-    let mut context = state.engine.new_context()?;
-    state.engine.generate(
+    let mut context = engine.new_context()?;
+    engine.generate(
         &mut context,
         &tokens,
         options,

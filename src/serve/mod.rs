@@ -5,6 +5,7 @@ mod mcp;
 mod openai;
 mod queue;
 
+use crate::chat::Engine;
 use crate::cli::ServeOptions;
 use crate::color::{self, Color};
 use crate::options::ChatOptions;
@@ -47,30 +48,62 @@ pub fn serve(
         ));
     }
 
-    let (model_path, model_id) = resolve_model(&options)?;
-    // Ant: resolve the effective settings against the resolved model
-    // directory — the preset file written at init (or a hand-tuned one) wins,
-    // otherwise the built-in defaults.
-    let ant_settings =
-        crate::resolve_ant_settings(&model_path).map_err(|error| error.to_string())?;
-    eprintln!(
-        "{}",
-        color::stderr(
-            &format!("Loading model: {}", model_path.display()),
-            Color::Cyan
-        )
-    );
-
-    let engine = crate::chat::load_engine_with_progress(
-        &model_path,
-        chat_options.threads,
-        chat_options.ctx_size,
-        Some(&ant_settings),
-    )?;
-    // Warm up before the listener binds: the first request must not pay the
-    // mmap cold start.
-    eprintln!("{}", color::stderr("Warming up model...", Color::Cyan));
-    engine.warmup()?;
+    // The multi-tenant load (2.0): the first --model is the primary (the
+    // default route); each --extra-model plans against the budget
+    // REMAINING after the earlier tenants' planned residents — the global
+    // admission, so the residents' sum can never exceed the machine.
+    let mut declared: Vec<String> = vec![options.model.clone()];
+    declared.extend(options.extra_models.iter().cloned());
+    let mut tenants: Vec<(String, Engine)> = Vec::new();
+    let mut total_resident = 0u64;
+    for spec in &declared {
+        let (model_path, model_id) = resolve_model_spec(spec, &options.model_dir)?;
+        // Ant: resolve the effective settings against the resolved model
+        // directory — the preset file written at init (or a hand-tuned
+        // one) wins, otherwise the built-in defaults; the later tenants
+        // plan against the budget the earlier ones left.
+        let mut ant_settings =
+            crate::resolve_ant_settings(&model_path).map_err(|error| error.to_string())?;
+        if total_resident > 0 {
+            ant_settings.vram_pool_bytes =
+                ant_settings.vram_pool_bytes.saturating_sub(total_resident);
+            ant_settings.ram_budget_bytes =
+                ant_settings.ram_budget_bytes.saturating_sub(total_resident);
+            if ant_settings.vram_pool_bytes == 0 && ant_settings.ram_budget_bytes == 0 {
+                return Err(format!(
+                    "Multi-tenant admission: no budget remains for `{model_id}` — the earlier tenants hold {total_resident} resident bytes."
+                ));
+            }
+            eprintln!(
+                "{}",
+                color::stderr(
+                    &format!(
+                        "Multi-tenant admission: {total_resident} bytes already resident; `{model_id}` plans against the remainder."
+                    ),
+                    Color::Yellow
+                )
+            );
+        }
+        eprintln!(
+            "{}",
+            color::stderr(
+                &format!("Loading model: {}", model_path.display()),
+                Color::Cyan
+            )
+        );
+        let engine = crate::chat::load_engine_with_progress(
+            &model_path,
+            chat_options.threads,
+            chat_options.ctx_size,
+            Some(&ant_settings),
+        )?;
+        // Warm up before the listener binds: the first request must not pay the
+        // mmap cold start.
+        eprintln!("{}", color::stderr("Warming up model...", Color::Cyan));
+        engine.warmup()?;
+        total_resident += engine.ant_resident_bytes();
+        tenants.push((model_id, engine));
+    }
     let api_key = resolve_api_key(&options)?;
 
     let addr = format!("{}:{}", options.host, options.port);
@@ -81,10 +114,22 @@ pub fn serve(
     let created = openai::now_unix();
     // Share immutable model state across request workers; the queue separately limits inference concurrency.
     // 请求线程共享不可变模型状态；生成队列独立控制推理并发上限。
+    let mut engines = std::collections::HashMap::new();
+    let mut primary_id = String::new();
+    for (index, (id, engine)) in tenants.into_iter().enumerate() {
+        if index == 0 {
+            primary_id = id.clone();
+        }
+        println!(
+            "{}",
+            color::stdout(&format!("Loaded model: {id}"), Color::Green)
+        );
+        engines.insert(id, Arc::new(engine));
+    }
     let state = Arc::new(http::ServerState {
-        engine: Arc::new(engine),
+        engines,
         default_options: chat_options,
-        model_id,
+        model_id: primary_id,
         api_key: api_key.clone(),
         generation_queue: Arc::new(queue::FifoQueue::new(options.max_concurrent_generations)?),
         created,
@@ -108,13 +153,6 @@ pub fn serve(
             .local_addr()
             .map_err(|error| format!("Failed to resolve the listener address: {error}"))?
             .port();
-        println!(
-            "{}",
-            color::stdout(
-                &format!("Loaded model: {}", model_path.display()),
-                Color::Green
-            )
-        );
         println!(
             "{}",
             color::stdout(
@@ -156,7 +194,18 @@ pub fn serve(
 /// directory, or a name match inside `--model-dir`; ambiguous and missing
 /// names error with the available models listed.
 fn resolve_model(options: &ServeOptions) -> Result<(PathBuf, String), String> {
-    let candidate = PathBuf::from(&options.model);
+    resolve_model_spec(&options.model, &options.model_dir)
+}
+
+/// Model resolution for one declared tenant: a direct `.safetensors`
+/// file, a prepared model directory, or a name match inside
+/// `--model-dir`; ambiguous and missing names error with the available
+/// models listed.
+fn resolve_model_spec(
+    spec: &str,
+    model_dir: &std::path::Path,
+) -> Result<(PathBuf, String), String> {
+    let candidate = PathBuf::from(spec);
     if candidate.is_file()
         && candidate
             .extension()
@@ -169,10 +218,10 @@ fn resolve_model(options: &ServeOptions) -> Result<(PathBuf, String), String> {
         return Ok((candidate.clone(), model_id_from_path(&candidate)));
     }
 
-    let name = model_name_for_match(&options.model);
+    let name = model_name_for_match(spec);
     let mut matches = Vec::new();
-    if options.model_dir.is_dir() {
-        match std::fs::read_dir(&options.model_dir) {
+    if model_dir.is_dir() {
+        match std::fs::read_dir(&model_dir) {
             Ok(entries) => {
                 for entry in entries.flatten() {
                     if !entry
@@ -205,7 +254,7 @@ fn resolve_model(options: &ServeOptions) -> Result<(PathBuf, String), String> {
             Err(error) => {
                 return Err(format!(
                     "Failed to read model directory '{}': {error}",
-                    options.model_dir.display()
+                    model_dir.display()
                 ));
             }
         }
@@ -217,18 +266,18 @@ fn resolve_model(options: &ServeOptions) -> Result<(PathBuf, String), String> {
         let id = model_id_from_path(&path);
         return Ok((path, id));
     } else if count == 0 {
-        let listing = list_safetensors_models(&options.model_dir);
+        let listing = list_safetensors_models(&model_dir);
         if listing.is_empty() {
             format!(
                 "Model '{}' not found: directory '{}' contains no Safetensors model directories or files.",
-                options.model,
-                options.model_dir.display()
+                spec,
+                model_dir.display()
             )
         } else {
             format!(
                 "Model '{}' not found. Available Safetensors models in '{}':\n{}",
-                options.model,
-                options.model_dir.display(),
+                spec,
+                model_dir.display(),
                 listing
             )
         }
@@ -240,7 +289,7 @@ fn resolve_model(options: &ServeOptions) -> Result<(PathBuf, String), String> {
             .join("\n");
         format!(
             "Model name '{}' is ambiguous; found {} matches:\n{list}",
-            options.model, count
+            spec, count
         )
     };
     Err(id)
