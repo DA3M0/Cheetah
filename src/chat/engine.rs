@@ -1206,7 +1206,7 @@ impl Engine {
         let family_context_cap = super::registry::family_for_architecture(&architecture)
             .and_then(|family| family.max_position_embeddings)
             .unwrap_or(usize::MAX);
-        Ok(Self {
+        let this = Self {
             model: Mutex::new(LoadedModel { model, device }),
             token_texts: std::sync::Mutex::new(None),
             tokenizer,
@@ -1238,7 +1238,14 @@ impl Engine {
             }),
             speculative: Mutex::new(None),
             draft_head: Mutex::new(None),
-        })
+        };
+        // The draft head (2.0): CHEETAH_DRAFT_HEAD=<checkpoint dir> attaches
+        // the trained head at load — the same documented env axis as the
+        // quant selectors and CHEETAH_LORA.
+        if let Ok(dir) = std::env::var("CHEETAH_DRAFT_HEAD") {
+            this.load_draft_head(std::path::Path::new(&dir))?;
+        }
+        Ok(this)
     }
 
     /// The loaded model's display id (file stem or directory name).
