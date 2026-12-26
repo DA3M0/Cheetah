@@ -41,13 +41,11 @@ jobs:
       - name: Install the harness dependencies (CPU torch)
         run: pip install torch --index-url https://download.pytorch.org/whl/cpu && pip install transformers safetensors
 
-      - name: Fetch the corpus (public-domain text, a few MB)
+      - name: Fetch the corpus (the self-designed set from cheetah-corpora)
         run: |
-          mkdir -p /tmp/corpus
-          curl -fsSL --retry 3 -o /tmp/corpus/book1.txt "https://www.gutenberg.org/files/1342/1342-0.txt"
-          curl -fsSL --retry 3 -o /tmp/corpus/book2.txt "https://www.gutenberg.org/cache/epub/2701/pg2701.txt"
-          curl -fsSL --retry 3 -o /tmp/corpus/book3.txt "https://www.gutenberg.org/cache/epub/84/pg84.txt"
-          cat /tmp/corpus/*.txt > corpus.txt
+          curl -fsSL --retry 3 -o corpus.txt             "https://raw.githubusercontent.com/DA3M0/cheetah-corpora/main/corpora/technical/technical-001-dialogues-en.txt"
+          curl -fsSL --retry 3 -o corpus-zh.txt             "https://raw.githubusercontent.com/DA3M0/cheetah-corpora/main/corpora/technical/technical-002-qa-zh.txt"
+          cat corpus.txt corpus-zh.txt >> corpus.txt
           wc -c corpus.txt
 
       - name: Train the head
