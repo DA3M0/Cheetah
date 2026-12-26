@@ -2186,6 +2186,65 @@ mod forward_tests {
     /// qwen2 批量 prefill parity：GEMM 分块的 forward 必须与逐位置路径
     /// （单 token forward 累积 KV）逐比特一致；含非零 offset 续算（前缀
     /// 复用路径的真实形态）。
+    /// LoRA adapter end-to-end (2.0 的运行时低秩分支): the toolbox's
+    /// linear dispatch adds `scale · B·(A·x)` after the base GEMV — the
+    /// adapted forward differs from the base, and a zero-A adapter is
+    /// bit-identical (the lossless contract at the toolbox level). Both
+    /// dispatch tails covered: the per-token `linear` and the chunked
+    /// `linear_batch`.
+    #[test]
+    fn lora_adapter_changes_the_forward_and_zero_adapter_is_lossless() {
+        let fixture = Fixture::new("lora_adapter", FeedForward::Dense, true);
+        let cfg = dense_config(0);
+        let tokens: [u32; 3] = [3, 11, 7];
+
+        let build = |adapter: Option<crate::chat::lora::AdapterSet>| {
+            let mut native = QwenNative::with_store(cfg.clone(), Arc::clone(&fixture.store));
+            native.ctx.adapters = adapter;
+            native
+        };
+
+        let mut base = build(None);
+        let base_single = base.forward(&tokens[..1], 0).unwrap();
+        let base_batch = base.forward(&tokens, 0).unwrap();
+
+        // The adapter on gate_proj: in = hidden (8), out = intermediate
+        // (12), r = 4 — deterministic pattern values.
+        let r = 4usize;
+        let branch = crate::chat::lora::AdapterBranch {
+            a: (0..r * cfg.hidden_size)
+                .map(|i| (i % 7) as f32 - 3.0)
+                .collect(),
+            b: (0..cfg.intermediate_size * r)
+                .map(|i| (i % 5) as f32 - 2.0)
+                .collect(),
+            r,
+            in_dim: cfg.hidden_size,
+            out_dim: cfg.intermediate_size,
+            scale: 2.0,
+        };
+        let unit = "model.layers.0.mlp.gate_proj.weight".to_owned();
+
+        // The adapted forward differs on BOTH dispatch tails.
+        let mut adapted = build(Some(crate::chat::lora::AdapterSet::from_branches(vec![(
+            unit.clone(),
+            branch.clone(),
+        )])));
+        assert_ne!(adapted.forward(&tokens[..1], 0).unwrap(), base_single);
+        assert_ne!(adapted.forward(&tokens, 0).unwrap(), base_batch);
+
+        // The zero-A adapter is the lossless identity: bit-equal to the
+        // base on both tails.
+        let mut zero_branch = branch.clone();
+        zero_branch.a.iter_mut().for_each(|v| *v = 0.0);
+        let mut zero = build(Some(crate::chat::lora::AdapterSet::from_branches(vec![(
+            unit,
+            zero_branch,
+        )])));
+        assert_eq!(zero.forward(&tokens[..1], 0).unwrap(), base_single);
+        assert_eq!(zero.forward(&tokens, 0).unwrap(), base_batch);
+    }
+
     #[test]
     fn qwen2_chunked_prefill_matches_per_position_bit_exact() {
         let fixture = Fixture::new("qwen2_chunk", FeedForward::Dense, true);

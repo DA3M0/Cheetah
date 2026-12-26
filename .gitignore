@@ -6,3 +6,7 @@ parity/fixtures/*/cheetah_manifest.json
 parity/fixtures/*/cheetah_units.json
 parity/fixtures/*/.cheetah/
 docs/PLAN_REDUCTIONS.md
+
+docs/PLAN_ARCHIVE.md
+docs/PLAN_REDUCTIONS.md.bak-*
+docs/ledger.sh

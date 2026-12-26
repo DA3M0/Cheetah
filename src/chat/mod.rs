@@ -4,6 +4,7 @@ mod engine;
 pub(crate) mod grammar;
 #[cfg(feature = "image")]
 pub(crate) mod image;
+pub(crate) mod lora;
 pub(crate) mod moe;
 pub(crate) mod native;
 pub(crate) mod ops;

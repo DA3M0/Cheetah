@@ -133,7 +133,7 @@ fn dequant_row(row_bytes: &[u8], dtype: WeightDType, out: &mut [f32]) {
 /// Dot product of two f32 slices with an 8-lane accumulator array — the
 /// fixed-width inner loop lowers to wide vector FMA sequences.
 #[inline]
-fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0f32; 8];
     let (a_chunks, a_tail) = a.as_chunks::<8>();
     let (b_chunks, b_tail) = b.as_chunks::<8>();
@@ -2756,6 +2756,10 @@ pub(crate) struct OpsToolbox {
     /// Selected quantization: linear units quantize at first use and compute
     /// from the quantized buffer.
     pub(crate) quant: QuantState,
+    /// The loaded LoRA adapter set (`CHEETAH_LORA`), if any. The linear
+    /// dispatch adds the low-rank branch after the base GEMV — the base
+    /// weight stays untouched (lossless), the branch computes in f32.
+    pub(crate) adapters: Option<crate::chat::lora::AdapterSet>,
     /// RC2-B: routing-aware per-expert residency, keyed by
     /// (layer_index, expert_index) -> resident. Kept in sync with the MoE
     /// router's top-k selections while a generation walks the layers.
@@ -2845,6 +2849,7 @@ impl OpsToolbox {
             cfg,
             store,
             quant: QuantState::selected(),
+            adapters: crate::chat::lora::from_env(),
             expert_residency: HashMap::new(),
             debug_capture_armed: false,
             debug_capture_buf: None,
@@ -3023,6 +3028,27 @@ impl OpsToolbox {
         x: &[f32],
         y: &mut [f32],
     ) -> Result<(), String> {
+        self.linear_base(unit, rows, cols, x, y)?;
+        // The LoRA low-rank branch: y += scale · B·(A·x) — a lossless
+        // f32 addition after the base GEMV, whatever storage precision
+        // the base unit runs.
+        if let Some(branch) = self.adapters.as_ref().and_then(|set| set.get(unit)) {
+            crate::chat::lora::apply(branch, x, y)?;
+        }
+        Ok(())
+    }
+
+    /// The base linear — every storage path (the registered quantized
+    /// buffer, lazy first-use quantization, stored-precision gemv) without
+    /// the LoRA branch.
+    fn linear_base(
+        &mut self,
+        unit: &str,
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+        y: &mut [f32],
+    ) -> Result<(), String> {
         // Fast path: this unit has already been quantized at least once. The
         // buffer owns its shape, so the caller's `rows`/`cols` are not used to
         // compute — they only describe the expected logical shape.
@@ -3101,6 +3127,30 @@ impl OpsToolbox {
     /// lazy first-use quantization) keep their packed-domain per-row matvec,
     /// run once per input row, so their math is unchanged.
     pub(crate) fn linear_batch(
+        &mut self,
+        unit: &str,
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+        y: &mut [f32],
+    ) -> Result<(), String> {
+        self.linear_batch_base(unit, rows, cols, x, y)?;
+        // The LoRA low-rank branch, per input row: y[r] += scale · B·(A·x[r]).
+        if let Some(branch) = self.adapters.as_ref().and_then(|set| set.get(unit)) {
+            let n = x.len() / cols;
+            for row in 0..n {
+                crate::chat::lora::apply(
+                    branch,
+                    &x[row * cols..(row + 1) * cols],
+                    &mut y[row * rows..(row + 1) * rows],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The base batched linear without the LoRA branch.
+    fn linear_batch_base(
         &mut self,
         unit: &str,
         rows: usize,
