@@ -167,6 +167,43 @@ pub(crate) trait ModelForward: ModelForwardClone + Send {
         let _ = (tokens, offset);
         Err("this backend does not support the speculative verification forward".to_string())
     }
+    /// The verify with the hidden-state exposure (2.0, the draft head's
+    /// loop): the flattened per-position logits AND the flattened
+    /// per-position PRE-final-norm hiddens in one pass — the acceptance
+    /// scoring and the next draft round's input from a single forward.
+    /// The default: unsupported.
+    fn forward_verify_with_hidden(
+        &mut self,
+        tokens: &[u32],
+        offset: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let _ = (tokens, offset);
+        Err(
+            "this backend does not support the verify-with-hidden forward (the draft head needs a native executor that implements it)"
+                .to_string(),
+        )
+    }
+    /// One embedding row from the target's table (the draft head's chain
+    /// input: each drafted token's embedding pairs with the state's
+    /// hidden). The default: unsupported.
+    fn embedding_row(&mut self, token: usize) -> Result<Vec<f32>, String> {
+        let _ = token;
+        Err(
+            "this backend does not expose embedding rows (the draft head needs a native executor that implements it)"
+                .to_string(),
+        )
+    }
+    /// The lm head over a GIVEN pre-norm hidden: the draft head's output
+    /// scoring (the head approximates the next pre-norm hidden; the
+    /// target's norm + lm head produce the draft distribution). The
+    /// default: unsupported.
+    fn lm_head_score(&mut self, hidden: &[f32]) -> Result<Vec<f32>, String> {
+        let _ = hidden;
+        Err(
+            "this backend does not expose the lm-head scoring (the draft head needs a native executor that implements it)"
+                .to_string(),
+        )
+    }
     /// The pre-final-norm hidden state of the LAST position — the draft
     /// head's input (2.0). The default: unsupported (the draft head needs
     /// a native executor that implements it).

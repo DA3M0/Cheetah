@@ -703,6 +703,10 @@ pub struct Engine {
     /// in one batched forward. `None` (the default) rides the plain
     /// single-token decode loop.
     speculative: Mutex<Option<Box<dyn ModelForward>>>,
+    /// The trained draft head (2.0): an MLP-only drafter reading the
+    /// target's last hidden states, attached via `load_draft_head`. The
+    /// head-drafted loop replaces the sibling-draft loop when attached.
+    draft_head: Mutex<Option<std::sync::Arc<crate::chat::draft_head::DraftHeadExecutor>>>,
 }
 
 /// Deserialized subset of a Hugging Face `config.json` needed by the engine.
@@ -1233,6 +1237,7 @@ impl Engine {
                 entries: VecDeque::new(),
             }),
             speculative: Mutex::new(None),
+            draft_head: Mutex::new(None),
         })
     }
 
@@ -1682,6 +1687,19 @@ impl Engine {
             .speculative
             .lock()
             .map_err(|_| "The draft mutex was poisoned.".to_string())? = Some(draft);
+        Ok(())
+    }
+
+    /// Attach the trained draft head (2.0): opens the checkpoint, verifies
+    /// the geometry fingerprint against the loaded model's first forward
+    /// (lazy — the loop's first round validates), and stores it. The head
+    /// path replaces the sibling-draft loop when attached.
+    pub fn load_draft_head(&self, path: &Path) -> Result<(), String> {
+        let head = std::sync::Arc::new(crate::chat::draft_head::DraftHeadExecutor::open(path)?);
+        *self
+            .draft_head
+            .lock()
+            .map_err(|_| "The draft-head mutex was poisoned.".to_string())? = Some(head);
         Ok(())
     }
 
@@ -2194,6 +2212,45 @@ impl Engine {
             .lock()
             .map(|guard| guard.is_some())
             .unwrap_or(false);
+        let head_attached = self
+            .draft_head
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false);
+        if head_attached
+            && options.temperature == 0.0
+            && !options.response_format_json
+            && images.is_none()
+        {
+            let head = self
+                .draft_head
+                .lock()
+                .map_err(|_| "The draft-head mutex was poisoned.".to_string())?
+                .as_ref()
+                .map(std::sync::Arc::clone)
+                .expect("the draft head was just observed attached");
+            // The head path's prefill: ONE pass produces both the draft
+            // input (the pre-norm hidden) and the pending logits (the norm
+            // + lm head over it).
+            let hidden = model.forward_last_hidden(prompt, 0)?;
+            let pending = model.lm_head_score(&hidden)?;
+            return self.generate_speculative_head(
+                model,
+                head,
+                pending,
+                hidden,
+                prompt,
+                options,
+                sink,
+                history,
+                generated_tokens,
+                answer,
+                emitted_text_len,
+                stop_markers,
+                decoding_started,
+                prefill_duration,
+            );
+        }
         if draft_attached
             && options.temperature == 0.0
             && !options.response_format_json
@@ -2308,6 +2365,211 @@ impl Engine {
     /// (`kv_truncate`) and the last emitted token re-feeds as the next
     /// round's first input — its KV row appends there.
     #[allow(clippy::too_many_arguments)]
+    /// The head-drafted speculative loop (2.0): the MLP-only head drafts
+    /// from the target's last hidden states (the chain runs through the
+    /// draft token embeddings — every step stateless), the target's ONE
+    /// verify-with-hidden forward per round produces both the acceptance
+    /// scoring and the next round's draft input hidden. The lossless
+    /// contract is structural: the verify alone decides what ships, so a
+    /// garbage head degrades to the plain loop's output, never corrupts it.
+    #[allow(clippy::too_many_arguments)]
+    fn generate_speculative_head(
+        &self,
+        mut model: Box<dyn ModelForward>,
+        head: std::sync::Arc<crate::chat::draft_head::DraftHeadExecutor>,
+        pending_logits: Vec<f32>,
+        mut pending_hidden: Vec<f32>,
+        prompt: &[u32],
+        options: &ChatOptions,
+        sink: &mut dyn TextSink,
+        mut history: Vec<u32>,
+        mut generated_tokens: Vec<u32>,
+        mut answer: String,
+        mut emitted_text_len: usize,
+        stop_markers: Vec<String>,
+        decoding_started: Instant,
+        prefill_duration: std::time::Duration,
+    ) -> Result<Generation, String> {
+        let mut finish_reason = FinishReason::Length;
+        let capture_text = sink.capture_text();
+        let mut pending_token: Option<u32> = None;
+        let mut committed = prompt.len();
+        let spec_stats = std::env::var("CHEETAH_SPEC_STATS").is_ok();
+        let (mut drafted_total, mut accepted_total, mut rounds) = (0usize, 0usize, 0usize);
+        let mut verified_fingerprint = false;
+
+        'rounds: loop {
+            if sink.interrupted() {
+                finish_reason = FinishReason::Stop;
+                break;
+            }
+            if generated_tokens.len() >= options.max_tokens {
+                finish_reason = FinishReason::Length;
+                break;
+            }
+            let first_is_new = pending_token.is_none();
+            let first = match pending_token.take() {
+                Some(token) => token,
+                None => greedy_token(&pending_logits, &history, options)?,
+            };
+            if !verified_fingerprint {
+                if pending_hidden.len() != head.config.hidden_size {
+                    return Err(format!(
+                        "Draft head: trained for hidden {}, the model's hidden is {}.",
+                        head.config.hidden_size,
+                        pending_hidden.len()
+                    ));
+                }
+                verified_fingerprint = true;
+            }
+            // The head drafts k-1 continuations: each step reads [the
+            // state's hidden, the previous token's embedding] — the chain
+            // runs through the draft token embeddings, every step
+            // stateless.
+            let mut drafted = Vec::with_capacity(SPECULATIVE_K - 1);
+            let mut h = pending_hidden.clone();
+            let mut emb = model.embedding_row(first as usize)?;
+            for _ in 1..SPECULATIVE_K {
+                h = head.step(&h, &emb)?;
+                let d_logits = model.lm_head_score(&h)?;
+                let proposal = greedy_argmax(&d_logits)?;
+                if self.eos_token_ids.contains(&proposal) {
+                    break;
+                }
+                drafted.push(proposal);
+                emb = model.embedding_row(proposal as usize)?;
+            }
+            // ONE verify-with-hidden forward over the span: the flattened
+            // per-position logits (the acceptance) AND the per-position
+            // pre-norm hiddens (the next round's draft input).
+            let mut span = Vec::with_capacity(1 + drafted.len());
+            span.push(first);
+            span.extend_from_slice(&drafted);
+            let (flat, hiddens_flat) = model
+                .forward_verify_with_hidden(&span, committed)
+                .map_err(|error| format!("Model inference failed: {error}"))?;
+            let vocab = flat.len() / span.len();
+            let hidden_width = hiddens_flat.len() / span.len();
+            let mut round_tokens = Vec::with_capacity(span.len() + 1);
+            if first_is_new {
+                round_tokens.push(first);
+            }
+            let mut full_match = true;
+            let mut hit_eos = false;
+            // m = the last VERIFIED span row (the state's accepted end —
+            // the next round's draft input hidden lives at row m).
+            let mut m = 0usize;
+            let drafted_this_round = drafted.len();
+            for (j, drafted_token) in drafted.iter().enumerate() {
+                let row_start = j * vocab;
+                let verified =
+                    greedy_token(&flat[row_start..row_start + vocab], &history, options)?;
+                m = j;
+                if self.eos_token_ids.contains(&verified) {
+                    finish_reason = FinishReason::Stop;
+                    hit_eos = true;
+                    break;
+                }
+                history.push(verified);
+                round_tokens.push(verified);
+                if verified != *drafted_token {
+                    // The correction — the target's own token re-feeds next
+                    // round; the state's end stays at row m (before it).
+                    full_match = false;
+                    break;
+                }
+            }
+            if full_match && !hit_eos {
+                m = span.len() - 1;
+                let bonus = greedy_token(&flat[m * vocab..(m + 1) * vocab], &history, options)?;
+                if self.eos_token_ids.contains(&bonus) {
+                    finish_reason = FinishReason::Stop;
+                    hit_eos = true;
+                } else {
+                    history.push(bonus);
+                    round_tokens.push(bonus);
+                }
+            }
+            if hit_eos {
+                break 'rounds;
+            }
+            let accepted_this_round = round_tokens.len() - 1;
+            drafted_total += drafted_this_round;
+            accepted_total += accepted_this_round;
+            rounds += 1;
+            if spec_stats {
+                eprintln!(
+                    "head round {rounds}: drafted {drafted_this_round}, accepted {accepted_this_round}, committed {committed}"
+                );
+            }
+            // The next round's draft input: the hidden at the verified end
+            // (row m — the correction and the bonus re-feed as inputs, their
+            // hiddens compute in the next round's verify).
+            pending_hidden = hiddens_flat[m * hidden_width..(m + 1) * hidden_width].to_vec();
+            committed += round_tokens.len() - usize::from(first_is_new);
+            if !model.kv_truncate(committed) {
+                return Err("The speculative rollback lost KV truncation support.".to_string());
+            }
+            for token in round_tokens {
+                if generated_tokens.len() >= options.max_tokens {
+                    finish_reason = FinishReason::Length;
+                    break 'rounds;
+                }
+                pending_token = Some(token);
+                generated_tokens.push(token);
+                let decoded = self
+                    .tokenizer
+                    .decode(&generated_tokens, true)
+                    .map_err(|error| format!("Failed to decode model output: {error}"))?;
+                let stop_at = stop_markers
+                    .iter()
+                    .filter_map(|marker| decoded.find(marker))
+                    .min();
+                let visible_end = stop_at.unwrap_or(decoded.len());
+                if !decoded.is_char_boundary(visible_end) {
+                    return Err("Stop sequence split a decoded character.".into());
+                }
+                let emit_end = stable_emit_end(&decoded, emitted_text_len, visible_end);
+                if emit_end < emitted_text_len {
+                    finish_reason = FinishReason::Stop;
+                    break 'rounds;
+                }
+                let delta = &decoded[emitted_text_len..emit_end];
+                if capture_text {
+                    answer.push_str(delta);
+                }
+                sink.push(delta)?;
+                emitted_text_len = emit_end;
+                if stop_at.is_some() {
+                    finish_reason = FinishReason::Stop;
+                    break 'rounds;
+                }
+            }
+        }
+        sink.finish()?;
+        model.clear_cache();
+        if spec_stats && drafted_total > 0 {
+            eprintln!(
+                "head totals: {rounds} rounds, drafted {drafted_total}, accepted {accepted_total} ({:.0}% acceptance)",
+                accepted_total as f64 / drafted_total as f64 * 100.0
+            );
+        }
+        tracing::debug!(
+            prompt_tokens = prompt.len(),
+            generated_tokens = generated_tokens.len(),
+            elapsed_ms = decoding_started.elapsed().as_millis(),
+            "draft-head generation complete"
+        );
+        Ok(Generation {
+            text: answer,
+            prompt_tokens: prompt.len(),
+            generated_tokens: generated_tokens.len(),
+            prefill_duration,
+            decode_duration: decoding_started.elapsed(),
+            finish_reason,
+        })
+    }
+
     fn generate_speculative(
         &self,
         mut model: Box<dyn ModelForward>,

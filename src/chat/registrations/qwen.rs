@@ -1440,6 +1440,31 @@ impl ModelForward for QwenNative {
         QwenNative::forward_last_hidden(self, tokens, offset, ops::prefill_chunk_size())
     }
 
+    /// The draft head's chain input: one embedding row from the target's
+    /// table.
+    fn embedding_row(&mut self, token: usize) -> Result<Vec<f32>, String> {
+        self.ctx
+            .embedding_row_into_unit(self.embed_unit, token, &mut self.scratch.hidden)?;
+        Ok(std::mem::take(&mut self.scratch.hidden))
+    }
+
+    /// The draft head's output scoring: the target's final norm + lm head
+    /// over a GIVEN pre-norm hidden (the head approximates the next
+    /// pre-norm hidden; this produces its draft distribution).
+    fn lm_head_score(&mut self, hidden: &[f32]) -> Result<Vec<f32>, String> {
+        let head_unit = if self.cfg.tie_word_embeddings {
+            self.embed_unit
+        } else {
+            "lm_head.weight"
+        };
+        let mut normed = hidden.to_vec();
+        self.ctx.rmsnorm(self.norm_unit, &mut normed)?;
+        let mut logits = vec![0.0; self.cfg.vocab_size];
+        self.ctx
+            .lm_head_into(head_unit, &normed, &mut logits)?;
+        Ok(logits)
+    }
+
 /// Clears the toolbox KV caches between generations.
     fn clear_cache(&mut self) {
         self.ctx.clear_kv();
@@ -1475,8 +1500,36 @@ impl ModelForward for QwenNative {
     /// draft length (≤ the speculative k, single digits) — one chunk, so
     /// `chunk.hidden` holds every row.
     fn forward_verify(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
+        self.forward_verify_with_hidden(tokens, offset)
+            .map(|(logits, _)| logits)
+    }
+
+    /// The verify with the hidden-state exposure (2.0, the draft head's
+    /// loop): the flattened per-position logits AND the flattened
+    /// per-position PRE-final-norm hiddens — one pass produces both the
+    /// acceptance scoring and the next draft round's input hidden. The
+    /// hiddens are the chunk rows before their per-row norm (the draft
+    /// head's own pipeline applies the norm).
+    fn forward_verify_with_hidden(
+        &mut self,
+        tokens: &[u32],
+        offset: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
         if tokens.len() == 1 {
-            return self.forward(tokens, offset);
+            // The single-token arm: one forward produces both (no second
+            // pass).
+            self.forward_position_no_norm(tokens[0] as usize, offset)?;
+            let hidden = self.scratch.hidden.clone();
+            self.ctx.rmsnorm(self.norm_unit, &mut self.scratch.hidden)?;
+            let head_unit = if self.cfg.tie_word_embeddings {
+                self.embed_unit
+            } else {
+                "lm_head.weight"
+            };
+            let mut logits = vec![0.0; self.cfg.vocab_size];
+            self.ctx
+                .lm_head_into(head_unit, &self.scratch.hidden, &mut logits)?;
+            return Ok((logits, hidden));
         }
         self.ctx.validate_tokens(tokens)?;
         self.ctx.reserve_kv(offset + tokens.len());
@@ -1488,12 +1541,15 @@ impl ModelForward for QwenNative {
             "lm_head.weight"
         };
         let mut all = Vec::with_capacity(tokens.len() * self.cfg.vocab_size);
+        let mut hiddens = Vec::with_capacity(tokens.len() * hidden);
         let mut logits = std::mem::take(&mut self.scratch.logits);
         for row in 0..tokens.len() {
+            let residual_start = row * hidden;
+            hiddens.extend_from_slice(&self.chunk.hidden[residual_start..residual_start + hidden]);
             self.scratch.hidden.clear();
             self.scratch
                 .hidden
-                .extend_from_slice(&self.chunk.hidden[row * hidden..(row + 1) * hidden]);
+                .extend_from_slice(&self.chunk.hidden[residual_start..residual_start + hidden]);
             self.ctx.rmsnorm("model.norm", &mut self.scratch.hidden)?;
             logits.clear();
             logits.resize(self.cfg.vocab_size, 0.0);
@@ -1503,7 +1559,7 @@ impl ModelForward for QwenNative {
         }
         self.scratch.logits = logits;
         self.ctx.drop_disk_units_of_layer(0);
-        Ok(all)
+        Ok((all, hiddens))
     }
 
 /// Reports the constant backend label `"native-cpu"`.
