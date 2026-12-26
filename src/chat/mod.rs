@@ -1,5 +1,6 @@
 //! Local chat inference over Safetensors checkpoints.
 
+pub(crate) mod draft_head;
 mod engine;
 pub(crate) mod grammar;
 #[cfg(feature = "image")]
@@ -10,6 +11,7 @@ pub(crate) mod native;
 pub(crate) mod ops;
 pub(crate) mod precision;
 pub(crate) mod registry;
+pub(crate) mod safetensors;
 pub(crate) mod templates;
 pub(crate) mod toolcalls;
 #[cfg(feature = "vulkan")]

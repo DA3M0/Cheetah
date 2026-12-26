@@ -24,7 +24,6 @@
 //! per-tenant binding arrives with the multi-model serve work.
 
 use crate::chat::native::ops::dequant_values;
-use crate::chat::native::store::WeightDType;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
@@ -110,7 +109,7 @@ impl AdapterSet {
         let weights_path = dir.join("adapter_model.safetensors");
         let data = std::fs::read(&weights_path)
             .map_err(|error| format!("LoRA: cannot read {}: {error}", weights_path.display()))?;
-        let tensors = parse_safetensors(&data)?;
+        let tensors = crate::chat::safetensors::parse_safetensors(&data)?;
 
         // Group the PEFT keys by base unit. A key looks like
         // `[base_model.model.]<unit path without .weight>.lora_{A,B}.weight`.
@@ -241,86 +240,6 @@ pub(crate) fn from_env() -> Option<AdapterSet> {
             std::process::exit(1);
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// The minimal Safetensors reader for the adapter file (a plain
-// safetensors: 8-byte LE header length + JSON name → {dtype, shape,
-// data_offsets}). The prepared-layout store has its own parser; the
-// adapter file is a standalone ecosystem artifact, so this reader stays
-// standalone too.
-// ---------------------------------------------------------------------------
-
-type Tensor = (WeightDType, Vec<usize>, Vec<u8>);
-
-fn parse_safetensors(data: &[u8]) -> Result<Vec<(String, Tensor)>, String> {
-    if data.len() < 8 {
-        return Err("LoRA: the safetensors file is shorter than its header prefix.".into());
-    }
-    let header_len = usize::try_from(u64::from_le_bytes(data[..8].try_into().unwrap()))
-        .map_err(|_| "LoRA: the safetensors header exceeds the addressable size.".to_string())?;
-    let header_end = 8usize
-        .checked_add(header_len)
-        .filter(|end| *end <= data.len())
-        .ok_or_else(|| "LoRA: the safetensors header extends beyond the file.".to_string())?;
-    let header: Value = serde_json::from_slice(&data[8..header_end])
-        .map_err(|error| format!("LoRA: invalid safetensors header: {error}"))?;
-    let header = header
-        .as_object()
-        .ok_or_else(|| "LoRA: the safetensors header is not an object.".to_string())?;
-    let mut tensors = Vec::new();
-    for (name, entry) in header {
-        if name == "__metadata__" {
-            continue;
-        }
-        let dtype_str = entry
-            .get("dtype")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("LoRA: tensor `{name}` has no dtype."))?;
-        let dtype = match dtype_str {
-            "F32" => WeightDType::F32,
-            "F16" => WeightDType::F16,
-            "BF16" => WeightDType::Bf16,
-            other => {
-                return Err(format!(
-                    "LoRA: tensor `{name}` has unsupported dtype `{other}` (F32/F16/BF16 only)."
-                ));
-            }
-        };
-        let shape: Vec<usize> = entry
-            .get("shape")
-            .and_then(Value::as_array)
-            .ok_or_else(|| format!("LoRA: tensor `{name}` has no shape."))?
-            .iter()
-            .map(|v| v.as_u64().map(|v| v as usize).unwrap_or_default())
-            .collect();
-        let offsets = entry
-            .get("data_offsets")
-            .and_then(Value::as_array)
-            .and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>())
-            .ok_or_else(|| format!("LoRA: tensor `{name}` has no data_offsets."))?;
-        let (start, end) = match (offsets.first(), offsets.get(1)) {
-            (Some(start), Some(end)) => (
-                usize::try_from(*start).unwrap_or(usize::MAX),
-                usize::try_from(*end).unwrap_or(usize::MAX),
-            ),
-            _ => return Err(format!("LoRA: tensor `{name}` has malformed data_offsets.")),
-        };
-        if end < start || 8 + header_len + end > data.len() {
-            return Err(format!(
-                "LoRA: tensor `{name}` data_offsets exceed the file."
-            ));
-        }
-        tensors.push((
-            name.clone(),
-            (
-                dtype,
-                shape,
-                data[8 + header_len + start..8 + header_len + end].to_vec(),
-            ),
-        ));
-    }
-    Ok(tensors)
 }
 
 #[cfg(test)]
