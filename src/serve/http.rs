@@ -121,6 +121,7 @@ pub(crate) async fn handle_any(state: Arc<ServerState>, request: Request) -> Res
             handle_completions(state, request, ticket).await
         }
         Ok(RouteEnum::Embeddings) => handle_embeddings(state, request).await,
+        Ok(RouteEnum::Rerank) => handle_rerank(state, request).await,
         Ok(RouteEnum::Mcp) => {
             let ticket = generation_ticket.expect("generation request receives a queue ticket");
             handle_mcp(state, request, ticket).await
@@ -146,6 +147,7 @@ enum RouteEnum {
     ChatCompletions,
     Completions,
     Embeddings,
+    Rerank,
     Mcp,
 }
 
@@ -174,6 +176,9 @@ fn route(method: &Method, path: &str) -> Result<RouteEnum, StatusCode> {
     if method == Method::POST && path == "/v1/embeddings" {
         return Ok(RouteEnum::Embeddings);
     }
+    if method == Method::POST && path == "/v1/rerank" {
+        return Ok(RouteEnum::Rerank);
+    }
     if method == Method::POST && path == "/mcp" {
         return Ok(RouteEnum::Mcp);
     }
@@ -184,6 +189,7 @@ fn route(method: &Method, path: &str) -> Result<RouteEnum, StatusCode> {
         || path == "/v1/chat/completions"
         || path == "/v1/completions"
         || path == "/v1/embeddings"
+        || path == "/v1/rerank"
         || path == "/mcp";
     if known {
         Err(StatusCode::METHOD_NOT_ALLOWED)
@@ -831,6 +837,82 @@ async fn handle_embeddings(state: Arc<ServerState>, request: Request) -> Respons
     json_response(StatusCode::OK, body.to_string())
 }
 
+/// The /v1/rerank handler: the Cohere/Jina-shaped relevance scoring over
+/// the loaded decoder model — each document is scored against the query
+/// through the engine's rerank path (the Qwen3-Reranker instruction
+/// format + the yes/no logit convention). Meaningful only for
+/// reranker-trained models, exactly like the embeddings route's
+/// embedding-registration contract; the results return sorted by
+/// descending score with their original document indices.
+async fn handle_rerank(state: Arc<ServerState>, request: Request) -> Response {
+    let body = match axum::body::to_bytes(request.into_body(), BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(error) => {
+            return error_response(400, &format!("Failed to read request body: {error}"));
+        }
+    };
+    let api_request: RerankRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(error) => {
+            return error_response(400, &format!("Request body is not valid JSON: {error}"));
+        }
+    };
+    if let Err(error) =
+        ensure_model_matches(api_request.model.as_deref().unwrap_or(""), &state.model_id)
+    {
+        return error_response(error.status, &error.message);
+    }
+    if api_request.documents.is_empty() {
+        return error_response(400, "The documents must carry at least one entry.");
+    }
+    let engine = Arc::clone(&state.engine);
+    let query = api_request.query;
+    let documents = api_request.documents;
+    let scored = tokio::task::spawn_blocking(move || {
+        documents
+            .iter()
+            .map(|document| {
+                engine
+                    .rerank_score(&query, document)
+                    .map(|(score, count)| (score, count))
+            })
+            .collect::<Result<Vec<(f32, usize)>, String>>()
+    })
+    .await
+    .expect("rerank task panicked");
+    let scored = match scored {
+        Ok(scored) => scored,
+        Err(error) => return error_response(prompt_error_status(&error), &error),
+    };
+    let prompt_tokens: usize = scored.iter().map(|(_, count)| *count).sum();
+    let mut results: Vec<serde_json::Value> = scored
+        .iter()
+        .enumerate()
+        .map(|(index, (score, _))| {
+            serde_json::json!({
+                "index": index,
+                "relevance_score": score,
+            })
+        })
+        .collect();
+    results.sort_by(|a, b| {
+        let sa = a["relevance_score"].as_f64().unwrap_or(f64::NEG_INFINITY);
+        let sb = b["relevance_score"].as_f64().unwrap_or(f64::NEG_INFINITY);
+        sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if let Some(top_n) = api_request.top_n {
+        results.truncate(top_n.max(1));
+    }
+    let body = serde_json::json!({
+        "results": results,
+        "model": state.model_id,
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+        },
+    });
+    json_response(StatusCode::OK, body.to_string())
+}
+
 async fn handle_completions(
     state: Arc<ServerState>,
     request: Request,
@@ -1334,6 +1416,14 @@ mod tests {
 
     #[test]
     fn routes_known_paths() {
+        assert!(matches!(
+            route(&Method::POST, "/v1/rerank"),
+            Ok(RouteEnum::Rerank)
+        ));
+        assert_eq!(
+            route(&Method::GET, "/v1/rerank"),
+            Err(StatusCode::METHOD_NOT_ALLOWED)
+        );
         assert!(matches!(
             route(&Method::GET, "/health"),
             Ok(RouteEnum::Health)

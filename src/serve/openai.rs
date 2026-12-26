@@ -67,6 +67,18 @@ pub(crate) struct EmbeddingsRequest {
     pub(crate) model: Option<String>,
 }
 
+/// The /v1/rerank request (the Cohere/Jina shape): a query and the
+/// documents to score against it.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RerankRequest {
+    pub(crate) query: String,
+    pub(crate) documents: Vec<String>,
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    /// Return only the top N results (by descending score); absent = all.
+    pub(crate) top_n: Option<usize>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum InputText {

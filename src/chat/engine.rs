@@ -1951,6 +1951,49 @@ impl Engine {
         Ok((model.forward(&tokens, 0)?, count))
     }
 
+    /// The rerank scoring (2.0: the /v1/rerank route's backend): renders
+    /// the Qwen3-Reranker instruction format, runs ONE prefill forward,
+    /// and scores `logit(yes) − logit(no)` at the last position — the
+    /// documented convention of the decoder-based rerankers. Meaningful
+    /// only for reranker-trained models (a chat model's scores are
+    /// noise), exactly like the embeddings route's contract. Returns the
+    /// score and the prompt token count.
+    pub fn rerank_score(&self, query: &str, document: &str) -> Result<(f32, usize), String> {
+        let prompt = rerank_prompt(query, document);
+        let encoding = self
+            .tokenizer
+            .encode(prompt.as_str(), false)
+            .map_err(|error| format!("Failed to tokenize the rerank input: {error}"))?;
+        let tokens = encoding.get_ids().to_vec();
+        if tokens.is_empty() {
+            return Err("The rerank input is empty after tokenization.".to_string());
+        }
+        let count = tokens.len();
+        let loaded = self
+            .model
+            .lock()
+            .map_err(|_| "Model mutex was poisoned.".to_string())?;
+        let mut model = loaded.model.clone();
+        drop(loaded);
+        let logits = model.forward(&tokens, 0)?;
+        // The yes/no anchors, resolved through the loaded tokenizer so the
+        // scoring follows whatever checkpoint's vocabulary is running.
+        let id_of = |word: &str| -> Result<usize, String> {
+            let encoding = self.tokenizer.encode(word, false).map_err(|error| {
+                format!("Failed to resolve the rerank anchor `{word}`: {error}")
+            })?;
+            let ids = encoding.get_ids();
+            if ids.len() != 1 {
+                return Err(format!(
+                    "The rerank anchor `{word}` is not a single token in this vocabulary."
+                ));
+            }
+            Ok(ids[0] as usize)
+        };
+        let score = rerank_score_from_logits(&logits, id_of("yes")?, id_of("no")?)?;
+        Ok((score, count))
+    }
+
     /// The image-text chat entry (Part E1.2, the serve image-part path):
     /// the prompt tokens carry the single `<image>` token; the encoded image
     /// is preprocessed per the model's declaration, expanded into the
@@ -3188,9 +3231,68 @@ impl Engine {
     }
 }
 
+/// The Qwen3-Reranker instruction format: the judge system prompt, the
+/// document before the query, closed by the reasoning opener — the
+/// documented prompt the yes/no scoring was trained against.
+pub(crate) fn rerank_prompt(query: &str, document: &str) -> String {
+    format!(
+        "<|im_start|>system\nJudge whether the Document meets the requirements based on the Query provided by the User. Your goal is to work through the Document and provide the reasoning behind the relevance score assigned to the Document, followed by a final relevance score between 0 and 10.<|im_end|>\n<|im_start|>user\n<Document>: {document}\n<Query>: {query}\n<|im_end|>\n<|im_start|>assistant\n<arg_key>\n\n"
+    )
+}
+
+/// The yes/no scoring: `logit(yes) − logit(no)` — positive means the
+/// document matches the query under the reranker's trained judgment.
+pub(crate) fn rerank_score_from_logits(
+    logits: &[f32],
+    yes_id: usize,
+    no_id: usize,
+) -> Result<f32, String> {
+    if yes_id >= logits.len() || no_id >= logits.len() {
+        return Err(format!(
+            "The rerank anchors exceed the vocabulary ({yes_id}/{no_id} vs {}).",
+            logits.len()
+        ));
+    }
+    Ok(logits[yes_id] - logits[no_id])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rerank prompt: the judge system prompt first, the document
+    /// before the query, closed by the reasoning opener.
+    #[test]
+    fn rerank_prompt_carries_document_before_query_and_reasoning_opener() {
+        let prompt = rerank_prompt("什么是 rust", "Rust 是一门系统语言");
+        assert!(
+            prompt.starts_with("<|im_start|>system\nJudge whether the Document"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("<Document>: Rust 是一门系统语言"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("<Query>: 什么是 rust"), "{prompt}");
+        assert!(
+            prompt.ends_with("<|im_start|>assistant\n<arg_key>\n\n"),
+            "{prompt}"
+        );
+        // The document precedes the query (the Qwen3-Reranker order).
+        assert!(prompt.find("<Document>:").unwrap() < prompt.find("<Query>:").unwrap());
+    }
+
+    /// The yes/no scoring: positive when the yes logit wins, negative when
+    /// the no logit wins, and a loud error when the anchors exceed the
+    /// vocabulary.
+    #[test]
+    fn rerank_score_is_the_yes_no_logit_difference() {
+        let logits = vec![0.1, 2.5, 0.3, 1.5];
+        assert!((rerank_score_from_logits(&logits, 1, 3).unwrap() - 1.0).abs() < 1e-6);
+        assert!((rerank_score_from_logits(&logits, 3, 1).unwrap() + 1.0).abs() < 1e-6);
+        let error = rerank_score_from_logits(&logits, 1, 9).unwrap_err();
+        assert!(error.contains("exceed the vocabulary"), "{error}");
+    }
 
     fn temporary_directory(name: &str) -> PathBuf {
         let nonce = SystemTime::now()
