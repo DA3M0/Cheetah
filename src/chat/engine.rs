@@ -4097,6 +4097,83 @@ mod tool_stream_tests {
 mod speculative_tests {
     use super::*;
 
+    /// The draft head's lossless contract (2.0): the head-drafted loop with
+    /// a GARBAGE head (random weights, ~0% acceptance) must produce the
+    /// identical output as the plain loop — the verify alone decides what
+    /// ships, so a garbage head degrades to the plain loop, never corrupts.
+    /// The head checkpoint must exist at /tmp/draft-head (from the head
+    /// farm or a manual harness run).
+    #[test]
+    fn draft_head_greedy_matches_plain_loop() {
+        if std::env::var("CHEETAH_TEST_SPEC").is_err() {
+            eprintln!("skipping (set CHEETAH_TEST_SPEC=1)");
+            return;
+        }
+        let model_path = std::env::var("CHEETAH_TEST_SPEC_MODEL")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("/home/benny/models/qwen-0.5b-prepared"));
+        if !model_path.is_dir() {
+            eprintln!("skipping: {} not present", model_path.display());
+            return;
+        }
+        let head_path = std::path::Path::new("/tmp/draft-head");
+        if !head_path.join("config.json").exists() {
+            eprintln!(
+                "skipping: no draft head checkpoint at {}",
+                head_path.display()
+            );
+            return;
+        }
+        let options = ChatOptions {
+            temperature: 0.0,
+            max_tokens: 24,
+            ..ChatOptions::default()
+        };
+        let prompt: Vec<u32> = (1..=8).collect();
+
+        let plain_engine = Engine::load(&model_path, None, 512, None).unwrap();
+        let mut context = plain_engine.new_context().unwrap();
+        let mut plain_sink = CaptureSink {
+            text: String::new(),
+        };
+        let plain = plain_engine
+            .generate(
+                &mut context,
+                &prompt,
+                &options,
+                &[],
+                &mut plain_sink,
+                &std::collections::HashSet::new(),
+            )
+            .unwrap();
+
+        let head_engine = Engine::load(&model_path, None, 512, None).unwrap();
+        head_engine.load_draft_head(head_path).unwrap();
+        let mut head_context = head_engine.new_context().unwrap();
+        let mut head_sink = CaptureSink {
+            text: String::new(),
+        };
+        let head_result = head_engine
+            .generate(
+                &mut head_context,
+                &prompt,
+                &options,
+                &[],
+                &mut head_sink,
+                &std::collections::HashSet::new(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            head_result.text, plain.text,
+            "The draft-head output must match the plain loop's output (the lossless contract)."
+        );
+        assert_eq!(
+            head_result.generated_tokens, plain.generated_tokens,
+            "the token count must match too"
+        );
+    }
+
     struct CaptureSink {
         text: String,
     }
@@ -4120,6 +4197,7 @@ mod speculative_tests {
             eprintln!("skipping real-model speculative test (set CHEETAH_TEST_SPEC=1)");
             return;
         }
+
         let path = std::env::var("CHEETAH_TEST_SPEC_MODEL")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| std::path::PathBuf::from("/home/benny/models/qwen-0.5b-prepared"));
@@ -4173,84 +4251,6 @@ mod speculative_tests {
             "same-model speculative output must be lossless"
         );
 
-        /// The draft head's lossless contract (2.0): the head-drafted loop with
-        /// a GARBAGE head (random weights, ~0% acceptance) must produce the
-        /// identical output as the plain loop — the verify alone decides what
-        /// ships, so a garbage head degrades to the plain loop, never corrupts.
-        /// The head checkpoint must exist at /tmp/draft-head (from the head
-        /// farm or a manual harness run).
-        #[test]
-        fn draft_head_greedy_matches_plain_loop() {
-            if std::env::var("CHEETAH_TEST_SPEC").is_err() {
-                eprintln!("skipping (set CHEETAH_TEST_SPEC=1)");
-                return;
-            }
-            let model_path = std::env::var("CHEETAH_TEST_SPEC_MODEL")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|_| {
-                    std::path::PathBuf::from("/home/benny/models/qwen-0.5b-prepared")
-                });
-            if !model_path.is_dir() {
-                eprintln!("skipping: {} not present", model_path.display());
-                return;
-            }
-            let head_path = std::path::Path::new("/tmp/draft-head");
-            if !head_path.join("config.json").exists() {
-                eprintln!(
-                    "skipping: no draft head checkpoint at {}",
-                    head_path.display()
-                );
-                return;
-            }
-            let options = ChatOptions {
-                temperature: 0.0,
-                max_tokens: 24,
-                ..ChatOptions::default()
-            };
-            let prompt: Vec<u32> = (1..=8).collect();
-
-            let plain_engine = Engine::load(&model_path, None, 512, None).unwrap();
-            let mut context = plain_engine.new_context().unwrap();
-            let mut plain_sink = CaptureSink {
-                text: String::new(),
-            };
-            let plain = plain_engine
-                .generate(
-                    &mut context,
-                    &prompt,
-                    &options,
-                    &[],
-                    &mut plain_sink,
-                    &std::collections::HashSet::new(),
-                )
-                .unwrap();
-
-            let head_engine = Engine::load(&model_path, None, 512, None).unwrap();
-            head_engine.load_draft_head(head_path).unwrap();
-            let mut head_context = head_engine.new_context().unwrap();
-            let mut head_sink = CaptureSink {
-                text: String::new(),
-            };
-            let head_result = head_engine
-                .generate(
-                    &mut head_context,
-                    &prompt,
-                    &options,
-                    &[],
-                    &mut head_sink,
-                    &std::collections::HashSet::new(),
-                )
-                .unwrap();
-
-            assert_eq!(
-                head_result.text, plain.text,
-                "The draft-head output must match the plain loop's output (the lossless contract)."
-            );
-            assert_eq!(
-                head_result.generated_tokens, plain.generated_tokens,
-                "the token count must match too"
-            );
-        }
         assert_eq!(
             plain.generated_tokens, spec.generated_tokens,
             "the token count must match too"
