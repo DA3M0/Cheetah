@@ -3,6 +3,50 @@
 The user-facing version history. The per-release pages live on the GitHub
 releases.
 
+## v2.0.0 — the capability grand slam: production serving semantics at edge scale (2026-12-26)
+
+- **The trained draft head lands end to end** (the local segment's
+  first): the checkpoint contract (the geometry fingerprint verified
+  against the loaded model at the first round), the pre-final-norm
+  hidden exposure (the ModelForward trait; the qwen3 native executor —
+  the exposure reproduces the forward's logits bit for bit), the
+  MLP-only head executor (the stateless v0 cut: no attention/rope/KV,
+  the chain runs through the draft token embeddings), the
+  head-drafted speculative loop (ONE verify-with-hidden forward per
+  round produces both the acceptance scoring and the next round's
+  draft input — the lossless contract structural: a garbage head
+  degrades to the plain loop's output, never corrupts it), and the
+  training harness (`scripts/train_draft_head.py`: self-distillation
+  on plain text — the frozen target is the teacher, no labels; the
+  held-out acceptance proxy measured pre-ship). Configured via
+  `CHEETAH_DRAFT_HEAD=<checkpoint dir>`.
+- **Multi-model serve v0** (the Ant multi-tenant act): `--model` (the
+  primary) + repeatable `--extra-model` tenants behind ONE process —
+  the OpenAI `model` field becomes the route key, every tenant holds a
+  deterministic Ant budget share (the later tenants plan against the
+  budget the earlier ones left; the residents' sum can never exceed
+  the machine), `/v1/models` lists all tenants. One global generation
+  queue (the compute-serialization decision); runtime load/unload and
+  the cross-tenant dynamic eviction ride 2.0.x.
+- **LoRA v0**: the runtime low-rank branch (NOT merge-at-load) —
+  lossless on any base storage precision, hot-switchable, ~4 MB
+  resident, ~1% decode; PEFT-format direct read (the ecosystem's
+  thousands of adapters servable with no new format). Configured via
+  `CHEETAH_LORA=<adapter dir>`.
+- **The /v1/rerank route** (the Cohere/Jina shape): decoder-based
+  relevance scoring through the Qwen3-Reranker instruction format +
+  the yes/no logit convention — a reranker-trained decoder loads
+  through the EXISTING qwen3 registration (zero new arch).
+- **The contribution surface**: docs/TOOLBOX.md (the OpsToolbox as a
+  task-organized API sheet), docs/family_template.rs (the registration
+  skeleton with STEP markers), the walkthrough links wired.
+- **The scope decisions**: the npu backend delayed indefinitely (the
+  only backend no CI lane can reach; the vendor fragmentation; the
+  static-shape graphs vs the dynamic execution — the Ant affinity
+  model keeps the {NPU, unified, disk} topology reserved); the image
+  line bundles with #9/#10 as its own future version (the tower work
+  lands together, performance included).
+
 ## v1.6.1 — the parity-forged registrations close the 1.6 series (2026-12-25)
 
 - **q6 joins the precision registry**: row-wise int6 (6-bit codes, per-row
