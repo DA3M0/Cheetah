@@ -1,0 +1,98 @@
+name: Draft head validation
+
+# The end-to-end validation: build cheetah, prepare a 0.5B model, attach
+# the trained head from the heads release, and verify the lossless
+# contract (the head on/off must produce bit-identical output) + the
+# acceptance stats. Dispatch-only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      head_asset:
+        description: "The head asset name on the heads release"
+        default: "head-qwen2.5-0.5b-selfcorpus.tar.gz"
+      target:
+        description: "The HF target repo"
+        default: "Qwen/Qwen2.5-0.5B-Instruct"
+      max_tokens:
+        description: "Generation length"
+        default: "32"
+
+permissions:
+  contents: write
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build cheetah
+        run: cargo build --release 2>&1 | tail -1
+
+      - name: Download the target model
+        env:
+          HF_ENDPOINT: https://hf-mirror.com
+        run: |
+          pip install huggingface_hub
+          python3 -c "
+          from huggingface_hub import snapshot_download
+          snapshot_download('${{ inputs.target }}', local_dir='/tmp/target', allow_patterns=['*.json', '*.safetensors', 'tokenizer*'])
+          "
+
+      - name: Prepare the model
+        run: ./target/release/cheetah init /tmp/target /tmp/prepared
+
+      - name: Download the head
+        run: |
+          gh release download heads -p "${{ inputs.head_asset }}" -D /tmp --clobber
+          mkdir -p /tmp/draft-head
+          tar -xzf "/tmp/${{ inputs.head_asset }}" -C /tmp/draft-head
+          ls -la /tmp/draft-head/
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: The plain loop (no head)
+        run: |
+          printf "Hello, tell me about yourself." | \
+          ./target/release/cheetah chat /tmp/prepared \
+            --temperature 0 --max-tokens ${{ inputs.max_tokens }} \
+            2>/dev/null > /tmp/plain_output.txt || true
+          echo "--- plain output ---"
+          cat /tmp/plain_output.txt
+
+      - name: The head-drafted loop (CHEETAH_DRAFT_HEAD + SPEC_STATS)
+        env:
+          CHEETAH_DRAFT_HEAD: /tmp/draft-head
+          CHEETAH_SPEC_STATS: "1"
+        run: |
+          printf "Hello, tell me about yourself." | \
+          ./target/release/cheetah chat /tmp/prepared \
+            --temperature 0 --max-tokens ${{ inputs.max_tokens }} \
+            2>&1 > /tmp/head_output.txt | tee /tmp/spec_stats.txt || true
+          echo "--- head output ---"
+          cat /tmp/head_output.txt
+          echo "--- spec stats ---"
+          cat /tmp/spec_stats.txt
+
+      - name: The lossless check
+        run: |
+          # Extract the generated text from both outputs (strip the stats
+          # lines and the chat UI noise)
+          plain=$(grep -v "^spec\|^cheetah\|^Loading\|^Warming\|^Loaded" /tmp/plain_output.txt | head -n -1)
+          head=$(grep -v "^spec\|^cheetah\|^Loading\|^Warming\|^Loaded\|^head round\|^head totals" /tmp/head_output.txt | head -n -1)
+          if [ "$plain" = "$head" ]; then
+            echo "✅ LOSSLESS: the head-drafted output is bit-identical to the plain loop."
+          else
+            echo "❌ NOT LOSSLESS: the outputs differ."
+            echo "plain: $plain"
+            echo "head:  $head"
+            exit 1
+          fi
