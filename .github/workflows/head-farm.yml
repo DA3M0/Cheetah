@@ -23,10 +23,10 @@ on:
         description: "The training epochs"
         default: "2"
       runner:
-        description: "The runner label: ubuntu-latest (free, slower) or mac (self-hosted, MPS, much faster)"
+        description: "The runner label: ubuntu-latest (CPU, slower) or macos-14 (M1, MPS, much faster — placement may queue)"
         default: "ubuntu-latest"
       device:
-        description: "The torch device: cpu or mps"
+        description: "The torch device: cpu or mps (mps for the Mac runner)"
         default: "cpu"
 
 permissions:
