@@ -1,0 +1,83 @@
+name: Head farm
+
+# The draft-head farm (2.0): dispatch-only (never per-push — the dev
+# phase's test matrix owns the quota; the farm runs on idle capacity or
+# by explicit request). One dispatch = one trained head: the frozen
+# target scans a public-domain corpus, the MLP-only head distills the
+# teacher's next-token distribution, and the checkpoint lands as a
+# release asset on the heads release (decoupled from code tags).
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "The HF target repo (the frozen teacher)"
+        default: "Qwen/Qwen2.5-0.5B-Instruct"
+      head_name:
+        description: "The asset name (the target's short name)"
+        default: "head-qwen2.5-0.5b"
+      head_intermediate:
+        description: "The head's feed-forward width (0 = the target's)"
+        default: "0"
+      epochs:
+        description: "The training epochs"
+        default: "2"
+
+permissions:
+  contents: write
+
+jobs:
+  train:
+    name: Train the draft head
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install the harness dependencies (CPU torch)
+        run: pip install torch --index-url https://download.pytorch.org/whl/cpu && pip install transformers safetensors
+
+      - name: Fetch the corpus (public-domain text, a few MB)
+        run: |
+          mkdir -p /tmp/corpus
+          curl -fsSL --retry 3 -o /tmp/corpus/book1.txt "https://www.gutenberg.org/files/1342/1342-0.txt"
+          curl -fsSL --retry 3 -o /tmp/corpus/book2.txt "https://www.gutenberg.org/cache/epub/2701/pg2701.txt"
+          curl -fsSL --retry 3 -o /tmp/corpus/book3.txt "https://www.gutenberg.org/cache/epub/84/pg84.txt"
+          cat /tmp/corpus/*.txt > corpus.txt
+          wc -c corpus.txt
+
+      - name: Train the head
+        env:
+          HF_ENDPOINT: https://hf-mirror.com
+        run: |
+          ARGS=""
+          if [ "${{ inputs.head_intermediate }}" != "0" ]; then
+            ARGS="--head-intermediate ${{ inputs.head_intermediate }}"
+          fi
+          python3 scripts/train_draft_head.py \
+            --target "${{ inputs.target }}" \
+            --corpus corpus.txt \
+            --output head/ \
+            --epochs "${{ inputs.epochs }}" \
+            $ARGS
+
+      - name: Package the checkpoint
+        run: tar -czf "${{ inputs.head_name }}.tar.gz" -C head config.json model.safetensors
+
+      - name: Ensure the heads release exists
+        run: |
+          gh release create heads --target main \
+            --title "The trained draft heads" \
+            --notes "The CI-farm artifacts: one archive per trained head (config.json + model.safetensors). The geometry fingerprint inside each config must match the loaded model — cheetah verifies at load." \
+            || echo "the heads release exists"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload the head asset (incremental, no new tag)
+        run: gh release upload heads "${{ inputs.head_name }}.tar.gz" --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
