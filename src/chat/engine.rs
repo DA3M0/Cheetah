@@ -2162,6 +2162,81 @@ impl Engine {
         {
             reused_positions = positions;
         }
+        let decoding_started = Instant::now();
+        // L6 speculative decoding: greedy + an attached draft + no grammar +
+        // text-only turns route through the verify-round loop; everything
+        // else rides the proven single-token loop unchanged.
+        let draft_attached = self
+            .speculative
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false);
+        let head_attached = self
+            .draft_head
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false);
+        let mut rng = StdRng::seed_from_u64(options.seed.unwrap_or_else(random_seed));
+        let mut history = prompt.to_vec();
+        let mut generated_tokens = Vec::new();
+        let mut answer = String::new();
+        let capture_text = sink.capture_text();
+        let mut emitted_text_len = 0usize;
+        let mut finish_reason = FinishReason::Length;
+        let mut stop_markers = self.stop_markers.clone();
+        stop_markers.extend(
+            extra_stop
+                .iter()
+                .filter(|marker| !marker.is_empty())
+                .cloned(),
+        );
+
+        // The head-drafted loop owns its prefill: ONE pass over the
+        // (possibly prefix-restored) prompt produces the pre-norm hidden,
+        // and the pending logits are the same final-norm + lm-head sweep
+        // the shared forward ends with. Routing through the shared forward
+        // here too would append the prompt's KV rows TWICE — every
+        // downstream position then attends to duplicated context (the
+        // output drifts AND the head's own draft input hidden is garbage).
+        if head_attached
+            && options.temperature == 0.0
+            && !options.response_format_json
+            && images.is_none()
+        {
+            let head = self
+                .draft_head
+                .lock()
+                .map_err(|_| "The draft-head mutex was poisoned.".to_string())?
+                .as_ref()
+                .map(std::sync::Arc::clone)
+                .expect("the draft head was just observed attached");
+            let hidden = model.forward_last_hidden(&prompt[reused_positions..], reused_positions)?;
+            let pending = model.lm_head_score(&hidden)?;
+            let prefill_duration = started.elapsed();
+            if prompt.len() >= PREFIX_CACHE_MIN_TOKENS
+                && let Some(snapshot) = model.kv_snapshot()
+                && snapshot.positions == prompt.len()
+                && let Ok(mut cache) = self.prefix_cache.lock()
+            {
+                cache.insert(prompt.to_vec(), snapshot);
+            }
+            return self.generate_speculative_head(
+                model,
+                head,
+                pending,
+                hidden,
+                prompt,
+                options,
+                sink,
+                history,
+                generated_tokens,
+                answer,
+                emitted_text_len,
+                stop_markers,
+                decoding_started,
+                prefill_duration,
+            );
+        }
         let mut logits_values = if let Some(placement) = images {
             model
                 .forward_with_images(&prompt[reused_positions..], std::slice::from_ref(placement))
@@ -2194,69 +2269,6 @@ impl Engine {
             && let Ok(mut cache) = self.prefix_cache.lock()
         {
             cache.insert(prompt.to_vec(), snapshot);
-        }
-        let mut rng = StdRng::seed_from_u64(options.seed.unwrap_or_else(random_seed));
-        let mut history = prompt.to_vec();
-        let mut generated_tokens = Vec::new();
-        let mut answer = String::new();
-        let capture_text = sink.capture_text();
-        let mut emitted_text_len = 0usize;
-        let mut finish_reason = FinishReason::Length;
-        let mut stop_markers = self.stop_markers.clone();
-        stop_markers.extend(
-            extra_stop
-                .iter()
-                .filter(|marker| !marker.is_empty())
-                .cloned(),
-        );
-
-        let decoding_started = Instant::now();
-        // L6 speculative decoding: greedy + an attached draft + no grammar +
-        // text-only turns route through the verify-round loop; everything
-        // else rides the proven single-token loop unchanged.
-        let draft_attached = self
-            .speculative
-            .lock()
-            .map(|guard| guard.is_some())
-            .unwrap_or(false);
-        let head_attached = self
-            .draft_head
-            .lock()
-            .map(|guard| guard.is_some())
-            .unwrap_or(false);
-        if head_attached
-            && options.temperature == 0.0
-            && !options.response_format_json
-            && images.is_none()
-        {
-            let head = self
-                .draft_head
-                .lock()
-                .map_err(|_| "The draft-head mutex was poisoned.".to_string())?
-                .as_ref()
-                .map(std::sync::Arc::clone)
-                .expect("the draft head was just observed attached");
-            // The head path's prefill: ONE pass produces both the draft
-            // input (the pre-norm hidden) and the pending logits (the norm
-            // + lm head over it).
-            let hidden = model.forward_last_hidden(prompt, 0)?;
-            let pending = model.lm_head_score(&hidden)?;
-            return self.generate_speculative_head(
-                model,
-                head,
-                pending,
-                hidden,
-                prompt,
-                options,
-                sink,
-                history,
-                generated_tokens,
-                answer,
-                emitted_text_len,
-                stop_markers,
-                decoding_started,
-                prefill_duration,
-            );
         }
         if draft_attached
             && options.temperature == 0.0
@@ -2419,6 +2431,11 @@ impl Engine {
                 Some(token) => token,
                 None => greedy_token(&pending_logits, &history, options)?,
             };
+            if first_is_new {
+                // The verify walk's penalty window must include `first`
+                // exactly as the plain loop's token-2 sample did.
+                history.push(first);
+            }
             if !verified_fingerprint {
                 if pending_hidden.len() != head.config.hidden_size {
                     return Err(format!(
@@ -2629,6 +2646,11 @@ impl Engine {
                 Some(token) => token,
                 None => greedy_token(&pending_logits, &history, options)?,
             };
+            if first_is_new {
+                // The verify walk's penalty window must include `first`
+                // exactly as the plain loop's token-2 sample did.
+                history.push(first);
+            }
             // The draft proposes up to SPECULATIVE_K - 1 continuations. Plain
             // argmax — a proposal heuristic; the target's verification alone
             // decides what ships.
@@ -4097,12 +4119,73 @@ mod tool_stream_tests {
 mod speculative_tests {
     use super::*;
 
+    /// A synthetic GARBAGE head at the model's hidden size: deterministic
+    /// pattern weights, ~0% acceptance — exactly the lossless contract's
+    /// worst case (the verify alone decides what ships). Written as a real
+    /// checkpoint so it exercises the full load path.
+    fn synthetic_garbage_head(hidden: usize, head_int: usize) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cheetah-dh-spec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = serde_json::json!({
+            "arch": "cheetah_draft_head",
+            "target_family": "qwen2",
+            "hidden_size": hidden,
+            "vocab_size": 151936,
+            "head_intermediate": head_int,
+        });
+        std::fs::write(dir.join("config.json"), serde_json::to_string(&config).unwrap()).unwrap();
+        let pattern = |n: usize, m: usize, k: usize, scale: f64| -> Vec<f32> {
+            (0..n)
+                .map(|i| ((i % m) as f64 / (k as f64) - 0.5) as f32 * scale as f32)
+                .collect()
+        };
+        let tensors = [
+            ("fc.weight", vec![hidden, 2 * hidden], pattern(hidden * 2 * hidden, 9, 17, 2.0)),
+            ("ln_fc.weight", vec![1, hidden], pattern(hidden, 3, 5, 1.0)),
+            ("gate.weight", vec![head_int, hidden], pattern(head_int * hidden, 11, 23, 2.0)),
+            ("up.weight", vec![head_int, hidden], pattern(head_int * hidden, 13, 29, 2.0)),
+            ("down.weight", vec![hidden, head_int], pattern(hidden * head_int, 7, 19, 2.0)),
+            ("ln_out.weight", vec![1, hidden], pattern(hidden, 4, 7, 1.0)),
+        ];
+        let mut entries = String::from("{");
+        let mut payload = Vec::new();
+        for (index, (name, shape, values)) in tensors.iter().enumerate() {
+            let start = payload.len();
+            payload.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+            if index > 0 {
+                entries.push(',');
+            }
+            let shape_json: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+            entries.push_str(&format!(
+                "\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[{},{}]}}",
+                shape_json.join(","),
+                start,
+                payload.len()
+            ));
+        }
+        entries.push('}');
+        let header = entries.as_bytes();
+        let mut out = Vec::new();
+        out.extend((header.len() as u64).to_le_bytes());
+        out.extend(header);
+        out.extend(payload);
+        std::fs::write(dir.join("model.safetensors"), out).unwrap();
+        dir
+    }
+
     /// The draft head's lossless contract (2.0): the head-drafted loop with
-    /// a GARBAGE head (random weights, ~0% acceptance) must produce the
-    /// identical output as the plain loop — the verify alone decides what
-    /// ships, so a garbage head degrades to the plain loop, never corrupts.
-    /// The head checkpoint must exist at /tmp/draft-head (from the head
-    /// farm or a manual harness run).
+    /// a GARBAGE head (~0% acceptance) must produce the identical output as
+    /// the plain loop — the verify alone decides what ships, so a garbage
+    /// head degrades to the plain loop, never corrupts it. This goes through
+    /// the FULL engine path (`generate`), which is where the prefill-side
+    /// contract lives (the head branch must not re-append the prompt's KV).
     #[test]
     fn draft_head_greedy_matches_plain_loop() {
         if std::env::var("CHEETAH_TEST_SPEC").is_err() {
@@ -4114,14 +4197,6 @@ mod speculative_tests {
             .unwrap_or_else(|_| std::path::PathBuf::from("/home/benny/models/qwen-0.5b-prepared"));
         if !model_path.is_dir() {
             eprintln!("skipping: {} not present", model_path.display());
-            return;
-        }
-        let head_path = std::path::Path::new("/tmp/draft-head");
-        if !head_path.join("config.json").exists() {
-            eprintln!(
-                "skipping: no draft head checkpoint at {}",
-                head_path.display()
-            );
             return;
         }
         let options = ChatOptions {
@@ -4147,8 +4222,9 @@ mod speculative_tests {
             )
             .unwrap();
 
+        let head_path = synthetic_garbage_head(896, 128);
         let head_engine = Engine::load(&model_path, None, 512, None).unwrap();
-        head_engine.load_draft_head(head_path).unwrap();
+        head_engine.load_draft_head(&head_path).unwrap();
         let mut head_context = head_engine.new_context().unwrap();
         let mut head_sink = CaptureSink {
             text: String::new(),
