@@ -54,9 +54,9 @@ jobs:
 
       - name: Fetch the corpus (the self-designed set from cheetah-corpora)
         run: |
-          curl -fsSL --retry 3 -o corpus.txt             "https://raw.githubusercontent.com/DA3M0/cheetah-corpora/main/corpora/technical/technical-001-dialogues-en.txt"
+          curl -fsSL --retry 3 -o corpus-en.txt             "https://raw.githubusercontent.com/DA3M0/cheetah-corpora/main/corpora/technical/technical-001-dialogues-en.txt"
           curl -fsSL --retry 3 -o corpus-zh.txt             "https://raw.githubusercontent.com/DA3M0/cheetah-corpora/main/corpora/technical/technical-002-qa-zh.txt"
-          cat corpus.txt corpus-zh.txt >> corpus.txt
+          cat corpus-en.txt corpus-zh.txt > corpus.txt
           wc -c corpus.txt
 
       - name: Train the head
