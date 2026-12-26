@@ -204,6 +204,8 @@ blocks). The rules:
 | REGISTRY.md | declarative registration mechanism, lookups, add-a-family checklist |
 | ANT_MEMORY.md | Ant tiering deep dive: planner, page control, forward pipeline |
 | CODING_STANDARDS.md (this file) | conventions + complete per-function reference |
+| [TOOLBOX.md](TOOLBOX.md) | the OpsToolbox API sheet: the operators, their contracts, when to call — the family author's menu |
+| [family_template.rs](family_template.rs) | the registration skeleton with STEP markers (the shape of a family file) |
 
 
 ---
