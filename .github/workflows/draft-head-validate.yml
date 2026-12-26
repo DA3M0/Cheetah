@@ -84,15 +84,26 @@ jobs:
 
       - name: The lossless check
         run: |
-          # Extract the generated text from both outputs (strip the stats
-          # lines and the chat UI noise)
-          plain=$(grep -v "^spec\|^cheetah\|^Loading\|^Warming\|^Loaded" /tmp/plain_output.txt | head -n -1)
-          head=$(grep -v "^spec\|^cheetah\|^Loading\|^Warming\|^Loaded\|^head round\|^head totals" /tmp/head_output.txt | head -n -1)
-          if [ "$plain" = "$head" ]; then
-            echo "✅ LOSSLESS: the head-drafted output is bit-identical to the plain loop."
-          else
-            echo "❌ NOT LOSSLESS: the outputs differ."
-            echo "plain: $plain"
-            echo "head:  $head"
-            exit 1
-          fi
+          # Streamed chat output arrives as one line (tokens separated by
+          # carriage returns) with possible ANSI codes, so the old bash
+          # grep + `head -n -1` pipeline collapsed it to an empty string.
+          # Normalize in python instead: strip ANSI + CR, drop empty lines.
+          python3 - <<'EOF'
+          import re, sys
+
+          def norm(path):
+              s = open(path, encoding="utf-8", errors="replace").read()
+              s = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", s)
+              lines = [l.strip() for l in s.replace("\r", "\n").splitlines()]
+              return "".join(l for l in lines if l)
+
+          plain = norm("/tmp/plain_output.txt")
+          head = norm("/tmp/head_output.txt")
+          print(f"plain ({len(plain)} chars): {plain!r}")
+          print(f"head  ({len(head)} chars): {head!r}")
+          if plain and plain == head:
+              print("LOSSLESS: the head-drafted output is bit-identical to the plain loop.")
+          else:
+              print("NOT LOSSLESS: the outputs differ (or the plain output is empty).")
+              sys.exit(1)
+          EOF
