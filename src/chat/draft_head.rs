@@ -281,13 +281,35 @@ impl DraftHeadExecutor {
             }
             Ok(dequant_values(bytes, *dtype, count))
         };
+        // Norm weights are elementwise vectors: accept both the canonical
+        // [1, hidden] and the bare [hidden] the trainer's Parameters carry.
+        let expect_vec = |name: &str, inp: usize| -> Result<Vec<f32>, String> {
+            let entry = tensors
+                .iter()
+                .find(|(key, _)| key == name)
+                .ok_or_else(|| format!("Draft head: the checkpoint is missing `{name}`."))?;
+            let (dtype, shape, bytes) = &entry.1;
+            if (shape.len() != 1 || shape[0] != inp)
+                && (shape.len() != 2 || shape[0] != 1 || shape[1] != inp)
+            {
+                return Err(format!(
+                    "Draft head: `{name}` shape is {shape:?}, expected [{inp}] or [1, {inp}]."
+                ));
+            }
+            if bytes.len() != inp * dtype.element_size() {
+                return Err(format!(
+                    "Draft head: `{name}` payload does not match its shape and dtype."
+                ));
+            }
+            Ok(dequant_values(bytes, *dtype, inp))
+        };
         Ok(Self {
             fc: expect("fc.weight", hidden, 2 * hidden)?,
-            ln_fc: expect("ln_fc.weight", 1, hidden)?,
+            ln_fc: expect_vec("ln_fc.weight", hidden)?,
             gate: expect("gate.weight", head_int, hidden)?,
             up: expect("up.weight", head_int, hidden)?,
             down: expect("down.weight", hidden, head_int)?,
-            ln_out: expect("ln_out.weight", 1, hidden)?,
+            ln_out: expect_vec("ln_out.weight", hidden)?,
             config,
         })
     }

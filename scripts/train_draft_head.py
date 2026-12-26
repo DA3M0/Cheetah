@@ -206,11 +206,11 @@ def main():
         json.dump(config, handle, indent=2)
     state = {
         "fc.weight": head.fc.weight.detach().cpu().to(torch.float32),
-        "ln_fc.weight": head.ln_fc.detach().cpu().to(torch.float32),
+        "ln_fc.weight": head.ln_fc.detach().cpu().to(torch.float32).unsqueeze(0),
         "gate.weight": head.gate.weight.detach().cpu().to(torch.float32),
         "up.weight": head.up.weight.detach().cpu().to(torch.float32),
         "down.weight": head.down.weight.detach().cpu().to(torch.float32),
-        "ln_out.weight": head.ln_out.detach().cpu().to(torch.float32),
+        "ln_out.weight": head.ln_out.detach().cpu().to(torch.float32).unsqueeze(0),
     }
     save_file(state, os.path.join(args.output, "model.safetensors"))
     print(f"the head checkpoint: {args.output} (config.json + model.safetensors)")
