@@ -23,7 +23,7 @@ on:
         description: "The training epochs"
         default: "2"
       runner:
-        description: "The runner label: ubuntu-latest (CPU, slower) or macos-latest (M1, MPS, much faster — placement may queue)"
+        description: "The runner label: ubuntu-latest (CPU, slower) or macos-latest (M1, MPS, much faster — placement may queue). Scheduling convention: dispatch Mac training around 12:00 CST = the US-East deep night, when the macOS pool is idle; the pool is congested during the US workday."
         default: "ubuntu-latest"
       device:
         description: "The torch device: cpu or mps (mps for the Mac runner)"
