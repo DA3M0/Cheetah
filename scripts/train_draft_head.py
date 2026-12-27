@@ -47,8 +47,11 @@ def parse_args():
     parser.add_argument("--head-intermediate", type=int, default=None,
                         help="the head's feed-forward width (default: the target's intermediate)")
     parser.add_argument("--epochs", type=int, default=2)
-    parser.add_argument("--batch", type=int, default=8)
-    parser.add_argument("--max-len", type=int, default=256)
+    parser.add_argument("--batch", type=int, default=4)
+    parser.add_argument("--max-len", type=int, default=128,
+                        help="window length in tokens; the teacher's logits "
+                             "tensor is batch*len*vocab fp32, so 8*256 on a "
+                             "151936 vocab alone is 1.2GB+ and OOMs MPS")
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--eval-split", type=float, default=0.1,
@@ -83,14 +86,17 @@ class DraftHead(nn.Module):
 
 
 def corpus_sequences(corpus_path: str, tokenizer, max_len: int):
-    """Tokenizes the corpus and cuts fixed-length training windows: each
-    window yields (input tokens, next tokens) — the causal pairs."""
+    """Tokenizes the corpus and cuts OVERLAPPING training windows (stride
+    max_len/2): each window yields (input tokens, next tokens) — the causal
+    pairs. Overlapping doubles the window count from the same text, which
+    matters when the corpus is small; the overlap also means a boundary
+    phrase trains from both sides."""
     with open(corpus_path, encoding="utf-8", errors="replace") as handle:
         text = handle.read()
     ids = tokenizer.encode(text)
-    step = max_len
-    for start in range(0, len(ids) - step, step):
-        yield ids[start:start + step]
+    step = max(max_len // 2, 1)
+    for start in range(0, len(ids) - max_len, step):
+        yield ids[start:start + max_len]
 
 
 def main():
@@ -166,17 +172,36 @@ def main():
         return loss / steps, correct, total
 
     print("Training (the teacher is frozen; only the head learns)...")
+    batch_size = args.batch
     for epoch in range(args.epochs):
         head.train()
         total_loss = 0.0
-        for start in range(0, len(train_seqs), args.batch):
-            batch = train_seqs[start:start + args.batch]
+        batches = 0
+        start = 0
+        while start < len(train_seqs):
+            batch = train_seqs[start:start + batch_size]
             optimizer.zero_grad()
-            loss, _, _ = run_batch(batch, train=True)
-            loss.backward()
+            try:
+                loss, _, _ = run_batch(batch, train=True)
+                loss.backward()
+            except torch.OutOfMemoryError:
+                # Unified-memory GPUs (MPS) report OOM asynchronously; drop
+                # the graph, shrink the batch, and retry this batch once.
+                optimizer.zero_grad(set_to_none=True)
+                if device.type == "mps":
+                    torch.mps.empty_cache()
+                if batch_size <= 1:
+                    raise
+                batch_size = max(1, batch_size // 2)
+                print(f"  OOM — batch halved to {batch_size}, retrying the batch")
+                continue
             optimizer.step()
             total_loss += loss.item()
-        print(f"epoch {epoch + 1}/{args.epochs}: train loss {total_loss / max(1, len(train_seqs) // args.batch):.4f}")
+            batches += 1
+            start += batch_size
+        if device.type == "mps":
+            torch.mps.empty_cache()
+        print(f"epoch {epoch + 1}/{args.epochs}: train loss {total_loss / max(1, batches):.4f}")
 
     # The acceptance proxy: the head's argmax matching the target's argmax
     # on the held-out windows — the honest predictor of the runtime
@@ -186,8 +211,8 @@ def main():
     correct = 0
     total = 0
     with torch.no_grad():
-        for start in range(0, len(eval_seqs), args.batch):
-            batch = eval_seqs[start:start + args.batch]
+        for start in range(0, len(eval_seqs), batch_size):
+            batch = eval_seqs[start:start + batch_size]
             _, batch_correct, batch_total = run_batch(batch, train=False)
             correct += batch_correct
             total += batch_total
