@@ -52,12 +52,12 @@ jobs:
             pip install torch --index-url https://download.pytorch.org/whl/cpu && pip install transformers safetensors
           fi
 
-      - name: Fetch the corpus (the self-designed set from cheetah-corpora)
+      - name: Fetch the corpus (the full self-designed set from cheetah-corpora)
         run: |
-          curl -fsSL --retry 3 -o corpus-en.txt             "https://raw.githubusercontent.com/DA3M0/cheetah-corpora/main/corpora/technical/technical-001-dialogues-en.txt"
-          curl -fsSL --retry 3 -o corpus-zh.txt             "https://raw.githubusercontent.com/DA3M0/cheetah-corpora/main/corpora/technical/technical-002-qa-zh.txt"
-          cat corpus-en.txt corpus-zh.txt > corpus.txt
+          git clone --depth 1 https://github.com/DA3M0/cheetah-corpora /tmp/corpora
+          find /tmp/corpora/corpora -name '*.txt' | sort | xargs cat > corpus.txt
           wc -c corpus.txt
+          find /tmp/corpora/corpora -name '*.txt' | sort
 
       - name: Train the head
         env:
