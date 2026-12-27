@@ -147,7 +147,11 @@ def main():
         inputs = torch.tensor(batch_seqs, dtype=torch.long, device=device)
         with torch.no_grad():
             out = target(inputs, output_hidden_states=True)
-            target_hidden = out.hidden_states[-1]      # [B, L, H] pre-norm
+            # hidden_states[-1] is POST-final-norm (HF appends it after
+            # self.norm); [-2] is the last layer's residual — the
+            # PRE-norm hidden the runtime's forward_last_hidden exposes
+            # and the head's own ln_fc pipeline expects.
+            target_hidden = out.hidden_states[-2]       # [B, L, H] pre-norm
             target_logits = out.logits                  # [B, L, V]
         token_emb = embedding[inputs]                   # [B, L, H]
         steps = inputs.shape[1] - 1
