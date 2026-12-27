@@ -707,6 +707,12 @@ pub struct Engine {
     /// target's last hidden states, attached via `load_draft_head`. The
     /// head-drafted loop replaces the sibling-draft loop when attached.
     draft_head: Mutex<Option<std::sync::Arc<crate::chat::draft_head::DraftHeadExecutor>>>,
+    /// The HF model_type ("qwen2") — the draft head's family fingerprint.
+    model_family: String,
+    /// The model's hidden and vocab from the HF config — the draft head's
+    /// fingerprint dims. 0 when the config omits them (the check skips).
+    hidden_size: usize,
+    vocab_size: usize,
 }
 
 /// Deserialized subset of a Hugging Face `config.json` needed by the engine.
@@ -950,6 +956,18 @@ impl Engine {
             .map_err(|error| format!("Invalid model configuration: {error}"))?;
         let config: ModelConfig = serde_json::from_value(raw_config.clone())
             .map_err(|error| format!("Invalid model configuration: {error}"))?;
+        // The draft head's fingerprint dims (the family/hidden/vocab the
+        // checkpoint must match), read before the raw tree moves into a
+        // backend loader. 0 when the config omits them (the check skips).
+        let model_family = config.model_type.clone();
+        let hf_hidden_size = raw_config
+            .get("hidden_size")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let hf_vocab_size = raw_config
+            .get("vocab_size")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
         // Prefer the first declared architecture class name; fall back to the
         // model_type (for example "llama" or "qwen2") when the list is absent.
         let architecture = config
@@ -1206,6 +1224,7 @@ impl Engine {
         let family_context_cap = super::registry::family_for_architecture(&architecture)
             .and_then(|family| family.max_position_embeddings)
             .unwrap_or(usize::MAX);
+        let model_family = config.model_type.clone();
         let this = Self {
             model: Mutex::new(LoadedModel { model, device }),
             token_texts: std::sync::Mutex::new(None),
@@ -1238,6 +1257,9 @@ impl Engine {
             }),
             speculative: Mutex::new(None),
             draft_head: Mutex::new(None),
+            model_family,
+            hidden_size: hf_hidden_size,
+            vocab_size: hf_vocab_size,
         };
         // The draft head (2.0): CHEETAH_DRAFT_HEAD=<checkpoint dir> attaches
         // the trained head at load — the same documented env axis as the
@@ -1703,6 +1725,14 @@ impl Engine {
     /// path replaces the sibling-draft loop when attached.
     pub fn load_draft_head(&self, path: &Path) -> Result<(), String> {
         let head = std::sync::Arc::new(crate::chat::draft_head::DraftHeadExecutor::open(path)?);
+        // The fingerprint check: the head must match the loaded model's
+        // family, hidden and vocab — a head trained for another geometry
+        // fails loudly here, never silently. Skipped when the model's config
+        // omitted the dims (synthetic fixtures).
+        if self.hidden_size != 0 && self.vocab_size != 0 {
+            head.config
+                .verify_target(&self.model_family, self.hidden_size, self.vocab_size)?;
+        }
         *self
             .draft_head
             .lock()

@@ -94,6 +94,9 @@ jobs:
           def norm(path):
               s = open(path, encoding="utf-8", errors="replace").read()
               s = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", s)
+              # The startup banner's epoch timestamps differ between the two
+              # runs by definition — strip them before comparing.
+              s = re.sub(r"\[\d{9,}\.\d+\]", "", s)
               # Cut the trailing generation-stats line ("Generated N tokens
               # (X tokens/s)...") — the token/s numbers legitimately differ
               # between the two loops; the TEXT must not.
