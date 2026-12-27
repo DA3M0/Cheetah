@@ -1224,7 +1224,6 @@ impl Engine {
         let family_context_cap = super::registry::family_for_architecture(&architecture)
             .and_then(|family| family.max_position_embeddings)
             .unwrap_or(usize::MAX);
-        let model_family = config.model_type.clone();
         let this = Self {
             model: Mutex::new(LoadedModel { model, device }),
             token_texts: std::sync::Mutex::new(None),
@@ -2240,7 +2239,8 @@ impl Engine {
                 .as_ref()
                 .map(std::sync::Arc::clone)
                 .expect("the draft head was just observed attached");
-            let hidden = model.forward_last_hidden(&prompt[reused_positions..], reused_positions)?;
+            let hidden =
+                model.forward_last_hidden(&prompt[reused_positions..], reused_positions)?;
             let pending = model.lm_head_score(&hidden)?;
             let prefill_duration = started.elapsed();
             if prompt.len() >= PREFIX_CACHE_MIN_TOKENS
@@ -4170,18 +4170,38 @@ mod speculative_tests {
             "vocab_size": 151936,
             "head_intermediate": head_int,
         });
-        std::fs::write(dir.join("config.json"), serde_json::to_string(&config).unwrap()).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_string(&config).unwrap(),
+        )
+        .unwrap();
         let pattern = |n: usize, m: usize, k: usize, scale: f64| -> Vec<f32> {
             (0..n)
                 .map(|i| ((i % m) as f64 / (k as f64) - 0.5) as f32 * scale as f32)
                 .collect()
         };
         let tensors = [
-            ("fc.weight", vec![hidden, 2 * hidden], pattern(hidden * 2 * hidden, 9, 17, 2.0)),
+            (
+                "fc.weight",
+                vec![hidden, 2 * hidden],
+                pattern(hidden * 2 * hidden, 9, 17, 2.0),
+            ),
             ("ln_fc.weight", vec![1, hidden], pattern(hidden, 3, 5, 1.0)),
-            ("gate.weight", vec![head_int, hidden], pattern(head_int * hidden, 11, 23, 2.0)),
-            ("up.weight", vec![head_int, hidden], pattern(head_int * hidden, 13, 29, 2.0)),
-            ("down.weight", vec![hidden, head_int], pattern(hidden * head_int, 7, 19, 2.0)),
+            (
+                "gate.weight",
+                vec![head_int, hidden],
+                pattern(head_int * hidden, 11, 23, 2.0),
+            ),
+            (
+                "up.weight",
+                vec![head_int, hidden],
+                pattern(head_int * hidden, 13, 29, 2.0),
+            ),
+            (
+                "down.weight",
+                vec![hidden, head_int],
+                pattern(hidden * head_int, 7, 19, 2.0),
+            ),
             ("ln_out.weight", vec![1, hidden], pattern(hidden, 4, 7, 1.0)),
         ];
         let mut entries = String::from("{");

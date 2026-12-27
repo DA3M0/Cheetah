@@ -484,7 +484,6 @@ impl MistralNative {
         layer: usize,
         position: usize,
     ) -> Result<(), String> {
-        let bisect = std::env::var("CHEETAH_BISECT").is_ok();
         let cfg = &self.cfg;
         let q_dim = cfg.q_heads * cfg.head_dim;
         let kv_dim = cfg.kv_heads * cfg.head_dim;

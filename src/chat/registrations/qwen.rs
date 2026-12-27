@@ -1320,6 +1320,7 @@ impl QwenNative {
         )?;
         Ok(())
     }
+    #[cfg(any(feature = "image", test))]
     fn run_chunk_layers(&mut self, offset: usize, rows: usize) -> Result<(), String> {
         let hidden = self.cfg.hidden_size;
         for layer in 0..self.cfg.num_layers {

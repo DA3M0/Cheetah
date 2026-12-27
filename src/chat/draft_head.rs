@@ -365,6 +365,7 @@ impl DraftHeadExecutor {
 
 // ---- the executor tests (fixture scale: hidden 8, head_int 12) ----
 
+#[cfg(test)]
 fn sample_executor() -> DraftHeadExecutor {
     let dir = std::env::temp_dir().join(format!(
         "cheetah-dh-exec-{}-{}",

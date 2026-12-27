@@ -592,6 +592,7 @@ pub(crate) fn response_format_json(request: &ChatCompletionRequest) -> Result<bo
     }
 }
 
+#[cfg(test)]
 pub(crate) fn ensure_model_matches(requested: &str, loaded: &str) -> Result<(), ApiError> {
     if !requested.is_empty() && requested != loaded {
         return Err(ApiError {

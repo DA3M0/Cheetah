@@ -27,7 +27,6 @@ use crate::chat::native::ops::dequant_values;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::OnceLock;
 
 /// One adapted projection: `y += scale · B·(A·x)` with the low-rank
 /// branch held in f32 regardless of the adapter file's stored dtype.
@@ -59,10 +58,6 @@ impl AdapterSet {
 
     pub(crate) fn len(&self) -> usize {
         self.branches.len()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.branches.is_empty()
     }
 
     /// Test constructor: hand-built branches keyed by unit id.
@@ -118,7 +113,7 @@ impl AdapterSet {
             b: Option<Vec<f32>>,
         }
         let mut pairs: HashMap<String, Pair> = HashMap::new();
-        for (key, (dtype, shape, values)) in &tensors {
+        for (key, (dtype, _shape, values)) in &tensors {
             let Some(rest) = key.strip_prefix("base_model.model.") else {
                 return Err(format!(
                     "LoRA: unexpected key `{key}` — PEFT adapter keys must start with `base_model.model.`."

@@ -1105,7 +1105,7 @@ async fn handle_mcp(
 /// `Engine::generate`.
 fn generate_chat(
     engine: &Engine,
-    state: &ServerState,
+    _state: &ServerState,
     _guard: QueueGuard,
     tokens: Vec<u32>,
     options: &ChatOptions,

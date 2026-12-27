@@ -192,7 +192,9 @@ pub fn serve(
 
 /// Model resolution: a direct `.safetensors` file, a prepared model
 /// directory, or a name match inside `--model-dir`; ambiguous and missing
-/// names error with the available models listed.
+/// names error with the available models listed. (The tests' entry — the
+/// serve path resolves per tenant through [`resolve_model_spec`].)
+#[cfg(test)]
 fn resolve_model(options: &ServeOptions) -> Result<(PathBuf, String), String> {
     resolve_model_spec(&options.model, &options.model_dir)
 }
