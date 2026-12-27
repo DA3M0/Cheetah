@@ -136,9 +136,21 @@ def main():
     # target's tables).
     embedding = target.get_input_embeddings().weight.detach()
     lm_head_weight = target.lm_head.weight.detach()
+    # The target's FINAL norm (weight + eps) — the runtime's lm_head_score
+    # applies it to the head's output before the lm head, so the training
+    # scoring path must do exactly the same or the head's output distribution
+    # is scaled differently at runtime than at train time.
+    norm_weight = target.model.norm.weight.detach()
+    norm_eps = float(getattr(cfg, "rms_norm_eps", 1e-5))
 
     def head_logits(head_hidden):
-        return F.linear(head_hidden, lm_head_weight)
+        # Mirror the runtime byte for byte: the head emits an approximated
+        # PRE-norm hidden; the target's final norm + lm_head produce the
+        # distribution. (The head's own ln_out inside DraftHead is part of
+        # that approximation — the target's norm rides ON TOP, both sides.)
+        v = head_hidden.float()
+        v = v * torch.rsqrt(v.pow(2).mean(-1, keepdim=True) + norm_eps)
+        return F.linear(v * norm_weight, lm_head_weight)
 
     def run_batch(batch_seqs, train: bool):
         # One target forward per batch captures the pre-final-norm hiddens
