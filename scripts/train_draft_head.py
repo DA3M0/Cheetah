@@ -11,8 +11,10 @@ The head's runtime contract (src/chat/draft_head.rs): one step is
   [target_hidden, token_emb] → fc → norm → SwiGLU MLP → +residual → norm
 → the approximated next PRE-final-norm hidden — the target's final norm +
 lm_head then produce the draft distribution. The harness trains exactly
-that chain against the target's hidden_states[-1] (the pre-final-norm
+that chain against the target's hidden_states[-2] (the pre-final-norm
 residual, the same convention cheetah's forward_last_hidden exposes).
+Each training step pairs that state at position p with the embedding and
+teacher logits at position p+1, matching the runtime's drafted-token input.
 
 The CI shape: headless, parametrized, the output lands in --output (the
 release-asset artifact). The capture/train is ONE loop (the target
@@ -103,6 +105,8 @@ def corpus_sequences(corpus_path: str, tokenizer, max_len: int):
 
 def main():
     args = parse_args()
+    if args.max_len < 3:
+        raise SystemExit("--max-len must be at least 3 to train a draft step.")
     torch.manual_seed(args.seed)
     random.seed(args.seed)
     device = torch.device(args.device)
@@ -155,9 +159,9 @@ def main():
         return F.linear(v * norm_weight, lm_head_weight)
 
     def run_batch(batch_seqs, train: bool, model=None):
-        # One target forward per batch captures the pre-final-norm hiddens
-        # (hidden_states[-1] — the same convention the runtime exposes);
-        # the head then trains against the target's next-token distribution.
+        # One target forward per batch captures the pre-final-norm hiddens.
+        # At runtime the head receives the embedding of the token just sampled
+        # from position p, so train it on that token and position p+1's logits.
         model = model if model is not None else head
         inputs = torch.tensor(batch_seqs, dtype=torch.long, device=device)
         with torch.no_grad():
@@ -169,18 +173,18 @@ def main():
             target_hidden = out.hidden_states[-2]       # [B, L, H] pre-norm
             target_logits = out.logits                  # [B, L, V]
         token_emb = embedding[inputs]                   # [B, L, H]
-        steps = inputs.shape[1] - 1
+        steps = inputs.shape[1] - 2
         loss = torch.tensor(0.0, device=device)
         correct = 0
         total = 0
         for position in range(steps):
-            head_hidden = model(target_hidden[:, position, :], token_emb[:, position, :])
+            head_hidden = model(target_hidden[:, position, :], token_emb[:, position + 1, :])
             logits = head_logits(head_hidden)
-            labels = inputs[:, position + 1]
+            labels = inputs[:, position + 2]
             # The head imitates the TARGET's own choice (the distribution's
             # argmax is the speculative proposal; the CE against the target's
             # distribution trains the imitation, not the corpus directly).
-            teacher = F.softmax(target_logits[:, position, :], dim=-1)
+            teacher = F.softmax(target_logits[:, position + 1, :], dim=-1)
             step_loss = F.kl_div(
                 F.log_softmax(logits, dim=-1), teacher, reduction="batchmean"
             )
