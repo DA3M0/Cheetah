@@ -94,6 +94,12 @@ jobs:
           def norm(path):
               s = open(path, encoding="utf-8", errors="replace").read()
               s = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", s)
+              # Cut the trailing generation-stats line ("Generated N tokens
+              # (X tokens/s)...") — the token/s numbers legitimately differ
+              # between the two loops; the TEXT must not.
+              cut = s.rfind("Generated ")
+              if cut != -1:
+                  s = s[:cut]
               lines = [l.strip() for l in s.replace("\r", "\n").splitlines()]
               return "".join(l for l in lines if l)
 
