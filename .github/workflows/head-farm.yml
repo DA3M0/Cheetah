@@ -80,14 +80,14 @@ jobs:
 
       - name: Ensure the heads release exists
         run: |
-          gh release create heads --target main \
+          gh release create heads --repo DA3M0/cheetah-heads \
             --title "The trained draft heads" \
             --notes "The CI-farm artifacts: one archive per trained head (config.json + model.safetensors). The geometry fingerprint inside each config must match the loaded model — cheetah verifies at load." \
             || echo "the heads release exists"
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.HEADS_TOKEN }}
 
       - name: Upload the head asset (incremental, no new tag)
-        run: gh release upload heads "${{ inputs.head_name }}.tar.gz" --clobber
+        run: gh release upload heads --repo DA3M0/cheetah-heads "${{ inputs.head_name }}.tar.gz" --clobber
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.HEADS_TOKEN }}

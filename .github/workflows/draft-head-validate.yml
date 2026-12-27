@@ -52,7 +52,7 @@ jobs:
 
       - name: Download the head
         run: |
-          gh release download heads -p "${{ inputs.head_asset }}" -D /tmp --clobber
+          gh release download heads --repo DA3M0/cheetah-heads -p "${{ inputs.head_asset }}" -D /tmp --clobber
           mkdir -p /tmp/draft-head
           tar -xzf "/tmp/${{ inputs.head_asset }}" -C /tmp/draft-head
           ls -la /tmp/draft-head/
