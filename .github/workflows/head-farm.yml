@@ -78,6 +78,15 @@ jobs:
       - name: Package the checkpoint
         run: tar -czf "${{ inputs.head_name }}.tar.gz" -C head config.json model.safetensors
 
+      # Belt and braces: the checkpoint survives as a run artifact even if
+      # the release upload fails (a missing token must never lose a head).
+      - name: Archive the checkpoint as a run artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.head_name }}
+          path: ${{ inputs.head_name }}.tar.gz
+          retention-days: 30
+
       - name: Ensure the heads release exists
         run: |
           gh release create heads --repo DA3M0/cheetah-heads \

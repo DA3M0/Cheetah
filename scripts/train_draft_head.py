@@ -17,7 +17,9 @@ residual, the same convention cheetah's forward_last_hidden exposes).
 The CI shape: headless, parametrized, the output lands in --output (the
 release-asset artifact). The capture/train is ONE loop (the target
 forward per batch, no_grad — cheaper than fine-tuning: no target
-backward).
+backward). After saving, the script RELOADS the checkpoint from disk and
+re-verifies it (strict keys, logit parity, proxy parity) — a broken
+export exits non-zero instead of shipping.
 
 Usage:
   python3 scripts/train_draft_head.py \
@@ -35,7 +37,7 @@ import random
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 
@@ -152,10 +154,11 @@ def main():
         v = v * torch.rsqrt(v.pow(2).mean(-1, keepdim=True) + norm_eps)
         return F.linear(v * norm_weight, lm_head_weight)
 
-    def run_batch(batch_seqs, train: bool):
+    def run_batch(batch_seqs, train: bool, model=None):
         # One target forward per batch captures the pre-final-norm hiddens
         # (hidden_states[-1] — the same convention the runtime exposes);
         # the head then trains against the target's next-token distribution.
+        model = model if model is not None else head
         inputs = torch.tensor(batch_seqs, dtype=torch.long, device=device)
         with torch.no_grad():
             out = target(inputs, output_hidden_states=True)
@@ -171,7 +174,7 @@ def main():
         correct = 0
         total = 0
         for position in range(steps):
-            head_hidden = head(target_hidden[:, position, :], token_emb[:, position, :])
+            head_hidden = model(target_hidden[:, position, :], token_emb[:, position, :])
             logits = head_logits(head_hidden)
             labels = inputs[:, position + 1]
             # The head imitates the TARGET's own choice (the distribution's
@@ -254,6 +257,50 @@ def main():
         "ln_out.weight": head.ln_out.detach().cpu().to(torch.float32).unsqueeze(0),
     }
     save_file(state, os.path.join(args.output, "model.safetensors"))
+
+    # The checkpoint self-check (regression guard): reload what was written
+    # to disk and verify it in place — key names, shapes, dtypes, logits,
+    # and the proxy. The export path has broken the head before (ln_fc
+    # [896] vs [1,896]); a mismatch here exits non-zero, turning the farm
+    # run red instead of shipping a broken head to the release.
+    fresh = DraftHead(hidden, head_intermediate).to(device)
+    state_on_disk = load_file(os.path.join(args.output, "model.safetensors"))
+    # The export uses the runtime's key convention (ln_fc.weight [1,H]);
+    # the torch module's own state dict names the bare parameters (ln_fc
+    # [H]) — remap before the strict load.
+    remapped = {}
+    for key, value in state_on_disk.items():
+        if key == "ln_fc.weight":
+            remapped["ln_fc"] = value.squeeze(0)
+        elif key == "ln_out.weight":
+            remapped["ln_out"] = value.squeeze(0)
+        else:
+            remapped[key] = value
+    missing, unexpected = fresh.load_state_dict(remapped, strict=False)
+    if missing or unexpected:
+        raise SystemExit(f"self-check FAILED: missing={missing}, unexpected={unexpected}")
+    fresh.eval()
+    with torch.no_grad():
+        probe = torch.tensor([eval_seqs[0]], dtype=torch.long, device=device)
+        out = target(probe, output_hidden_states=True)
+        pos_hidden = out.hidden_states[-2][:, 0, :]
+        pos_emb = embedding[probe][:, 0, :]
+        mem_logits = head_logits(head(pos_hidden, pos_emb))
+        disk_logits = head_logits(fresh(pos_hidden, pos_emb))
+        drift = (mem_logits - disk_logits).abs().max().item()
+        agree = (mem_logits.argmax(-1) == disk_logits.argmax(-1)).float().mean().item()
+    if drift > 1e-4 or agree < 1.0:
+        raise SystemExit(f"self-check FAILED: logit drift {drift:.2e}, argmax agreement {agree:.1%}")
+    fresh_correct = fresh_total = 0
+    with torch.no_grad():
+        for start in range(0, len(eval_seqs), batch_size):
+            _, c, t = run_batch(eval_seqs[start:start + batch_size], train=False, model=fresh)
+            fresh_correct += c
+            fresh_total += t
+    fresh_acc = fresh_correct / max(1, fresh_total)
+    if abs(fresh_acc - accuracy) > 0.001:
+        raise SystemExit(f"self-check FAILED: reloaded proxy {fresh_acc:.1%} != trained proxy {accuracy:.1%}")
+    print(f"checkpoint self-check: OK (logit drift {drift:.2e}, reloaded proxy {fresh_acc:.1%})")
     print(f"the head checkpoint: {args.output} (config.json + model.safetensors)")
 
 
