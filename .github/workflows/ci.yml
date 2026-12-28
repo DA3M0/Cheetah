@@ -164,6 +164,9 @@ jobs:
           CHEETAH_TEST_SPEC_MODEL: ${{ env.DEST }}
         run: cargo test --bin cheetah speculative -- --nocapture
 
+      - name: The KV pruning effect (the deterministic memory accounting, printed)
+        run: cargo test --bin cheetah window_pruning_effect_measurement -- --nocapture
+
       - name: The draft-pair measurement (0.5B drafting for 1.5B — the >=1.8x criterion)
         env:
           CHEETAH_SPEC_STATS: 1
