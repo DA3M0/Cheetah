@@ -1,5 +1,6 @@
 //! Local chat inference over Safetensors checkpoints.
 
+#[cfg(feature = "speculative")]
 pub(crate) mod draft_head;
 mod engine;
 pub(crate) mod grammar;

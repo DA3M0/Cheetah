@@ -180,6 +180,7 @@ fn create_spinner(message: &'static str) -> ProgressBar {
 /// with the native CPU backend required — the verification primitives
 /// (`forward_verify` + `kv_truncate`) are native-only in this version. The
 /// draft must share the target's tokenizer (a same-family checkpoint).
+#[cfg(feature = "speculative")]
 fn load_draft_runtime(path: &Path) -> Result<Box<dyn ModelForward>, String> {
     let model_dir = if path.is_dir() {
         path
@@ -701,17 +702,23 @@ pub struct Engine {
     /// The speculative draft model (L6), attached via `load_draft` — a
     /// smaller same-tokenizer checkpoint whose proposals the target verifies
     /// in one batched forward. `None` (the default) rides the plain
-    /// single-token decode loop.
+    /// single-token decode loop. The whole pair rides the `speculative`
+    /// capability (beta); default builds carry neither field.
+    #[cfg(feature = "speculative")]
     speculative: Mutex<Option<Box<dyn ModelForward>>>,
     /// The trained draft head (2.0): an MLP-only drafter reading the
     /// target's last hidden states, attached via `load_draft_head`. The
     /// head-drafted loop replaces the sibling-draft loop when attached.
+    #[cfg(feature = "speculative")]
     draft_head: Mutex<Option<std::sync::Arc<crate::chat::draft_head::DraftHeadExecutor>>>,
     /// The HF model_type ("qwen2") — the draft head's family fingerprint.
+    #[cfg(feature = "speculative")]
     model_family: String,
     /// The model's hidden and vocab from the HF config — the draft head's
     /// fingerprint dims. 0 when the config omits them (the check skips).
+    #[cfg(feature = "speculative")]
     hidden_size: usize,
+    #[cfg(feature = "speculative")]
     vocab_size: usize,
 }
 
@@ -959,11 +966,14 @@ impl Engine {
         // The draft head's fingerprint dims (the family/hidden/vocab the
         // checkpoint must match), read before the raw tree moves into a
         // backend loader. 0 when the config omits them (the check skips).
+        #[cfg(feature = "speculative")]
         let model_family = config.model_type.clone();
+        #[cfg(feature = "speculative")]
         let hf_hidden_size = raw_config
             .get("hidden_size")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0) as usize;
+        #[cfg(feature = "speculative")]
         let hf_vocab_size = raw_config
             .get("vocab_size")
             .and_then(serde_json::Value::as_u64)
@@ -1254,15 +1264,22 @@ impl Engine {
             prefix_cache: Mutex::new(PrefixCache {
                 entries: VecDeque::new(),
             }),
+            #[cfg(feature = "speculative")]
             speculative: Mutex::new(None),
+            #[cfg(feature = "speculative")]
             draft_head: Mutex::new(None),
+            #[cfg(feature = "speculative")]
             model_family,
+            #[cfg(feature = "speculative")]
             hidden_size: hf_hidden_size,
+            #[cfg(feature = "speculative")]
             vocab_size: hf_vocab_size,
         };
         // The draft head (2.0): CHEETAH_DRAFT_HEAD=<checkpoint dir> attaches
         // the trained head at load — the same documented env axis as the
-        // quant selectors and CHEETAH_LORA.
+        // quant selectors and CHEETAH_LORA. The `speculative` capability
+        // (beta) gates it: without the feature the env var is inert.
+        #[cfg(feature = "speculative")]
         if let Ok(dir) = std::env::var("CHEETAH_DRAFT_HEAD") {
             this.load_draft_head(std::path::Path::new(&dir))?;
         }
@@ -1690,6 +1707,7 @@ impl Engine {
     /// capability-probed against the TARGET: the speculative path needs
     /// `kv_truncate` + `forward_verify` on the target runtime (the native
     /// CPU backends; the Vulkan executor rides a later version).
+    #[cfg(feature = "speculative")]
     pub fn load_draft(&self, path: &Path) -> Result<(), String> {
         let draft = load_draft_runtime(path)?;
         {
@@ -1722,6 +1740,7 @@ impl Engine {
     /// the geometry fingerprint against the loaded model's first forward
     /// (lazy — the loop's first round validates), and stores it. The head
     /// path replaces the sibling-draft loop when attached.
+    #[cfg(feature = "speculative")]
     pub fn load_draft_head(&self, path: &Path) -> Result<(), String> {
         let head = std::sync::Arc::new(crate::chat::draft_head::DraftHeadExecutor::open(path)?);
         // The fingerprint check: the head must match the loaded model's
@@ -1737,6 +1756,21 @@ impl Engine {
             .lock()
             .map_err(|_| "The draft-head mutex was poisoned.".to_string())? = Some(head);
         Ok(())
+    }
+
+    /// The `speculative` capability (beta) is not compiled in: the attach
+    /// points error cleanly, mirroring the image capability's "not
+    /// compiled in" posture — a flag naming a checkpoint never degrades
+    /// silently to the plain loop.
+    #[cfg(not(feature = "speculative"))]
+    pub fn load_draft(&self, _path: &Path) -> Result<(), String> {
+        Err("The speculative capability (beta) is not compiled in — rebuild with --features speculative.".to_string())
+    }
+
+    #[cfg(not(feature = "speculative"))]
+    #[allow(dead_code)]
+    pub fn load_draft_head(&self, _path: &Path) -> Result<(), String> {
+        Err("The speculative capability (beta) is not compiled in — rebuild with --features speculative.".to_string())
     }
 
     pub fn new_context(&self) -> Result<InferenceContext, String> {
@@ -2195,16 +2229,21 @@ impl Engine {
         // L6 speculative decoding: greedy + an attached draft + no grammar +
         // text-only turns route through the verify-round loop; everything
         // else rides the proven single-token loop unchanged.
+        #[cfg(feature = "speculative")]
         let draft_attached = self
             .speculative
             .lock()
             .map(|guard| guard.is_some())
             .unwrap_or(false);
+        #[cfg(feature = "speculative")]
         let head_attached = self
             .draft_head
             .lock()
             .map(|guard| guard.is_some())
             .unwrap_or(false);
+        // Without the `speculative` capability (beta) neither flag nor path
+        // exists — the dispatch blocks below compile out and the plain
+        // single-token loop is the only generation route.
         let mut rng = StdRng::seed_from_u64(options.seed.unwrap_or_else(random_seed));
         let mut history = prompt.to_vec();
         let mut generated_tokens = Vec::new();
@@ -2227,6 +2266,7 @@ impl Engine {
         // here too would append the prompt's KV rows TWICE — every
         // downstream position then attends to duplicated context (the
         // output drifts AND the head's own draft input hidden is garbage).
+        #[cfg(feature = "speculative")]
         if head_attached
             && options.temperature == 0.0
             && !options.response_format_json
@@ -2300,6 +2340,7 @@ impl Engine {
         {
             cache.insert(prompt.to_vec(), snapshot);
         }
+        #[cfg(feature = "speculative")]
         if draft_attached
             && options.temperature == 0.0
             && !options.response_format_json
@@ -2413,6 +2454,7 @@ impl Engine {
     /// rides in as the correction. The KV rolls back to the accepted prefix
     /// (`kv_truncate`) and the last emitted token re-feeds as the next
     /// round's first input — its KV row appends there.
+    #[cfg(feature = "speculative")]
     #[allow(clippy::too_many_arguments)]
     /// The head-drafted speculative loop (2.0): the MLP-only head drafts
     /// from the target's last hidden states (the chain runs through the
@@ -2421,6 +2463,7 @@ impl Engine {
     /// scoring and the next round's draft input hidden. The lossless
     /// contract is structural: the verify alone decides what ships, so a
     /// garbage head degrades to the plain loop's output, never corrupts it.
+    #[cfg(feature = "speculative")]
     #[allow(clippy::too_many_arguments)]
     fn generate_speculative_head(
         &self,
@@ -2624,6 +2667,7 @@ impl Engine {
         })
     }
 
+    #[cfg(feature = "speculative")]
     fn generate_speculative(
         &self,
         mut model: Box<dyn ModelForward>,
@@ -2847,6 +2891,7 @@ impl Engine {
 /// The drafted-span length per verify round: one target token plus
 /// `SPECULATIVE_K - 1` draft proposals — the token-group size the batched
 /// kernels are shaped for.
+#[cfg(feature = "speculative")]
 const SPECULATIVE_K: usize = 4;
 
 /// Returns the longest byte offset `<= end` that is safe to stream out of an
@@ -3138,6 +3183,7 @@ fn greedy_argmax(scores: &[f32]) -> Result<u32, String> {
 /// branch (repeat penalty on the last 64 tokens, then argmax). The
 /// speculative acceptance walk compares against this so the lossless
 /// property holds bit for bit against the plain loop.
+#[allow(dead_code)] // speculative capability (beta)
 fn greedy_token(logits: &[f32], history: &[u32], options: &ChatOptions) -> Result<u32, String> {
     let mut scores = logits.to_vec();
     if options.repeat_penalty > 1.0 {
@@ -4145,7 +4191,7 @@ mod tool_stream_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "speculative"))]
 mod speculative_tests {
     use super::*;
 

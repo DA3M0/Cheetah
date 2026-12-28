@@ -153,6 +153,7 @@ pub(crate) trait ModelForward: ModelForwardClone + Send {
     /// drafted span; only the accepted prefix survives). `false` when the
     /// backend cannot truncate — the speculative path is unavailable and
     /// the engine stays on the plain decode loop.
+    #[allow(dead_code)] // speculative capability (beta)
     fn kv_truncate(&mut self, positions: usize) -> bool {
         let _ = positions;
         false
@@ -163,6 +164,7 @@ pub(crate) trait ModelForward: ModelForwardClone + Send {
     /// AFTER input j, which is what verifies drafted token j+1. The span's
     /// KV rows all append (the caller truncates to the accepted prefix).
     /// Default: a clean error — the speculative path gates on this.
+    #[allow(dead_code)] // speculative capability (beta)
     fn forward_verify(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
         let _ = (tokens, offset);
         Err("this backend does not support the speculative verification forward".to_string())
@@ -172,6 +174,7 @@ pub(crate) trait ModelForward: ModelForwardClone + Send {
     /// per-position PRE-final-norm hiddens in one pass — the acceptance
     /// scoring and the next draft round's input from a single forward.
     /// The default: unsupported.
+    #[allow(dead_code)] // speculative capability (beta)
     fn forward_verify_with_hidden(
         &mut self,
         tokens: &[u32],
@@ -186,6 +189,7 @@ pub(crate) trait ModelForward: ModelForwardClone + Send {
     /// One embedding row from the target's table (the draft head's chain
     /// input: each drafted token's embedding pairs with the state's
     /// hidden). The default: unsupported.
+    #[allow(dead_code)] // speculative capability (beta)
     fn embedding_row(&mut self, token: usize) -> Result<Vec<f32>, String> {
         let _ = token;
         Err(
@@ -197,6 +201,7 @@ pub(crate) trait ModelForward: ModelForwardClone + Send {
     /// scoring (the head approximates the next pre-norm hidden; the
     /// target's norm + lm head produce the draft distribution). The
     /// default: unsupported.
+    #[allow(dead_code)] // speculative capability (beta)
     fn lm_head_score(&mut self, hidden: &[f32]) -> Result<Vec<f32>, String> {
         let _ = hidden;
         Err(
@@ -207,6 +212,7 @@ pub(crate) trait ModelForward: ModelForwardClone + Send {
     /// The pre-final-norm hidden state of the LAST position — the draft
     /// head's input (2.0). The default: unsupported (the draft head needs
     /// a native executor that implements it).
+    #[allow(dead_code)] // speculative capability (beta)
     fn forward_last_hidden(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
         let _ = (tokens, offset);
         Err(

@@ -105,7 +105,42 @@ from the components; a registration shrinks to the declaration, the
 family, and a loader that names the components. Towers stay code — architecture differences are
 real implementation differences the declaration selects, not generates.
 
-## 5. Future domains — the same shape
+## 5. The `speculative` capability (v2.0 beta)
+
+Speculative decoding (draft verification) is gated as a **beta capability**
+under the `speculative` cargo feature. The flag covers the entire speculative
+domain: the L6 sibling-draft model path (`--draft`) and the trained draft
+head path (`CHEETAH_DRAFT_HEAD` / `--draft-head`).
+
+**The beta contract**:
+- Default builds carry **neither** speculative path. The `--draft` and
+  `CHEETAH_DRAFT_HEAD` flags error cleanly with "the speculative
+  capability (beta) is not compiled in" rather than silently falling back
+  to the plain single-token loop.
+- The LOSSLESS contract is structural: the verify alone decides what ships,
+  so a garbage head degrades to the plain loop's output — never corrupts it.
+- The feature composes orthogonally with `vulkan` and the quantization
+  tiers: `--features vulkan,speculative` runs the draft verify on the GPU;
+  `--features avx2,speculative` builds with the AVX2 kernels.
+
+**What the feature gates** (`--features speculative`):
+- The `src/chat/draft_head.rs` module (the trained head's executor, the
+  forward_verify_with_hidden primitive, the embedding_row and lm_head_score
+  accessors);
+- The `generate_speculative` and `generate_speculative_head` decode loops;
+- The speculative_tests module (the lossless contract test);
+- The `load_draft` and `load_draft_head` attach methods (default-build
+  stubs return the clean "not compiled in" error).
+
+**Why beta**: the draft head's quality depends on a trained checkpoint matching
+the target's geometry (verified at load). The harness ships in
+`scripts/train_draft_head.py`; trained checkpoints live in the
+[cheetah-heads](https://github.com/DA3M0/cheetah-heads) release. The beta
+posture signals that the training pipeline and the acceptance-rate
+guarantees are still stabilizing; the LOSSLESS contract itself is already
+proven and bit-exact.
+
+## 6. Future domains — the same shape
 
 `audio` and `video` follow identically: one feature per domain, a
 versioned scope starting minimal (one model, minimal operators), expanding
@@ -124,7 +159,7 @@ the {NPU, unified, disk} topology reserved at zero cost — the re-entry
 condition is a real device in the test fleet AND an SDK whose op
 coverage fits dynamic execution.
 
-## 6. The v1.5 roadmap — executed as planned (shipped 2026-12-19)
+## 7. The v1.5 roadmap — executed as planned (shipped 2026-12-19)
 
 The L0-L5 phases below all shipped in the v1.5 series (the benchmark
 baseline lives in [BENCHMARKS.md](BENCHMARKS.md), the image capability
@@ -139,9 +174,11 @@ in the CHANGELOG):
 | L4 | memory/perf line (the Q8-KV default landed; the streaming quantization, the chunked pool, the prefix-cache and the fusion ride 1.6/2.0) |
 | L5 | verification + v1.5.0 |
 
-## 7. Policy
+## 8. Policy
 
 Cheetah is decoder-only by design. **Text-only is the default posture;
 image-text is an optional declared capability** (the `image` feature,
-v1.5), with audio/video as future declared domains. Encoder and
-encoder-decoder architectures (BERT/T5-style) remain out of scope.
+v1.5), with audio/video as future declared domains. Speculative decoding
+is an optional optimization capability (the `speculative` feature, v2.0
+beta — see §5). Encoder and encoder-decoder architectures (BERT/T5-style)
+remain out of scope.

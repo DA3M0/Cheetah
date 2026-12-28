@@ -3,6 +3,24 @@
 The user-facing version history. The per-release pages live on the GitHub
 releases.
 
+## v2.0.1 — the speculative capability gates as beta (2026-12-28)
+
+- **The speculative decoding path is now a cargo feature** (`speculative`):
+  the draft model (`--draft`) and the trained draft head (`CHEETAH_DRAFT_HEAD`)
+  are gated behind `--features speculative`. Default builds carry neither path;
+  the flags error cleanly with "the speculative capability (beta) is not
+  compiled in" rather than silently falling back to the plain single-token
+  loop. The LOSSLESS contract is structural (the verify alone decides what
+  ships), so a garbage head degrades to the plain loop's output — never
+  corrupts it. The feature composes orthogonally with `vulkan` and the
+  quantization tiers.
+- **The beta posture signals the training pipeline is stabilizing**: the
+  draft head's quality depends on a trained checkpoint matching the target's
+  geometry (verified at load). The harness ships in
+  `scripts/train_draft_head.py`; trained checkpoints live in the
+  [cheetah-heads](https://github.com/DA3M0/cheetah-heads) release. The
+  capability documentation (docs/CAPABILITIES.md §5) describes the contract.
+
 ## v2.0.0 — the capability grand slam: production serving semantics at edge scale (2026-12-26)
 
 - **The trained draft head lands end to end** (the local segment's
