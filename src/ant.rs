@@ -144,6 +144,55 @@ impl MemoryTopology {
     }
 }
 
+/// The lifetime trichotomy (Ant v2, 2026-12-28): the LIFETIME dimension on
+/// top of the affinity set. An affinity says where bytes CAN live; a
+/// lifetime says how long they DESERVE to. The speculative loop's drafts
+/// made the class necessary: the draft-span KV rows, the pre-verify logits
+/// scratch and the LoRA hot-swap staging are BORN SHORT-LIVED — an evictor
+/// or a tiering budget that earnestly manages them is spending policy on
+/// data meant to be thrown away.
+///
+/// The invariant (pinned by the predicates below, BEFORE any policy exists
+/// to violate it): ephemeral memory NEVER enters a budget accounting and
+/// NEVER spills — it dies before either question arises. The consumers land
+/// with the KV block arena (the tiering budget + the evictor meet the first
+/// ephemeral units there); until then the axis is RESERVED, not dead — the
+/// same standing as `rmsnorm_gated` was for Qwen3.5: additively kept with a
+/// reason, the tests pin the policy invariants ahead of the consumers.
+#[allow(dead_code)] // reserved for the KV block arena's tiering budget + evictor (2.1.0 ①)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lifetime {
+    /// Pinned for the process (or the generation): never evicted, never
+    /// spilled. The embeddings/norms class today.
+    Resident,
+    /// Tiered: moves between affinities under the budget policy. The
+    /// decoder-layer weights today.
+    Tiered,
+    /// Born short-lived: dies within the round that allocated it. Never
+    /// budgeted, never spilled — the MADV_FREE pool's future tenants
+    /// (draft-span KV rows, pre-verify logits scratch, LoRA staging).
+    Ephemeral,
+}
+
+impl Lifetime {
+    /// Whether this lifetime's bytes count toward a budget (Ant's pool
+    /// accounting, the future `CHEETAH_KV_TIER_BYTES`). Ephemeral memory
+    /// must NEVER appear in a budget: it would make the budget lie about
+    /// what can actually be reclaimed.
+    #[allow(dead_code)] // reserved for the arena's tiering budget
+    pub fn counts_toward_budgets(&self) -> bool {
+        !matches!(self, Self::Ephemeral)
+    }
+
+    /// Whether the tiering policy may spill this lifetime to a colder
+    /// affinity. Ephemeral data dies before a spill could pay off; resident
+    /// data is pinned by definition.
+    #[allow(dead_code)] // reserved for the arena's evictor
+    pub fn may_spill(&self) -> bool {
+        matches!(self, Self::Tiered)
+    }
+}
+
 /// Resolved Ant configuration for one model directory.
 ///
 /// Layering: built-in defaults → user preset file (`settings_for_model`)
@@ -817,6 +866,18 @@ mod tests {
         assert_eq!(ant_swap_fit(500, 700, 800, true, &evictable), None);
         // Zero budget never admits a swap.
         assert_eq!(ant_swap_fit(0, 0, 1, true, &evictable), None);
+    }
+
+    #[test]
+    fn lifetime_trichotomy_invariants() {
+        // The accounting invariant: ephemeral bytes never enter a budget.
+        assert!(Lifetime::Resident.counts_toward_budgets());
+        assert!(Lifetime::Tiered.counts_toward_budgets());
+        assert!(!Lifetime::Ephemeral.counts_toward_budgets());
+        // The spill invariant: only tiered memory moves down the ladder.
+        assert!(!Lifetime::Resident.may_spill());
+        assert!(Lifetime::Tiered.may_spill());
+        assert!(!Lifetime::Ephemeral.may_spill());
     }
 
     #[test]
