@@ -142,6 +142,7 @@ Written automatically by `cheetah init` (the auto plan) or hand-tuned in place. 
 ```json
 {
   "enabled": true,
+  "topology": "discrete_gpu",
   "vram_pool_bytes": 16000000,
   "ram_budget_bytes": 32000000,
   "disk_dir": null,
@@ -152,7 +153,15 @@ Written automatically by `cheetah init` (the auto plan) or hand-tuned in place. 
 }
 ```
 
-- `resident_units` are **pinned** units (VRAM tier in the planner).
+- `topology` (v2.1.0, Ant v2 skeleton) = the memory affinity ladder the
+  planner walks: `discrete_gpu` → {vram, ram, disk} (the only EXECUTED
+  one), `unified` → {unified, disk} and `npu` → {npu, unified, disk} are
+  DECLARED-but-unexecuted — loading refuses them loudly until the Metal
+  substrate (2.2.0) wires the unified executor. Missing key = the
+  discrete default (every preset written before the field still loads).
+  On `unified` the `ram_budget_bytes` funds the single pool
+  (`vram_pool_bytes` is meaningless there).
+- `resident_units` are **pinned** units (lead-affinity tier in the planner).
 - `prefetch_stages` = units paged back in per generation step.
 - `allow_vram_swap` = permit evict-to-fit during VRAM-targeted swap-ins.
 - `eviction_policy` (`lru|clock|clock2`) is metadata today.

@@ -39,6 +39,111 @@ pub const CHEETAH_UNITS_FILENAME: &str = "cheetah_units.json";
 /// Name of the user-managed Ant preset stored inside the model directory.
 pub const CHEETAH_ANT_SETTINGS_FILENAME: &str = "cheetah_ant_settings.json";
 
+/// A memory affinity: where a unit's bytes CAN live. The name is a place,
+/// not a tier order — the order is the topology's ladder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Affinity {
+    /// The discrete GPU's own pool (the C manager's `vram` tier).
+    GpuLocal,
+    /// Unified memory — GPU and CPU share ONE physical pool (Apple Silicon /
+    /// NPU hosts). Physically the host RAM; the two affinities collapse.
+    Unified,
+    /// An NPU's own pool (reserved; no executor).
+    Npu,
+    /// The host's mmap-backed pages (the C manager's `ram` tier).
+    Host,
+    /// Evicted pages, re-faulted on demand (the last ladder rung).
+    Disk,
+}
+
+/// The memory topology: the ordered affinity ladder, fastest first.
+///
+/// Ant v2's seam: a unit's memory property stops being "one rung of a fixed
+/// ladder" and becomes an affinity set parameterized by the topology. The
+/// discrete-GPU ladder is the first special case and the only LIVE instance;
+/// the unified ladder is the SIMPLEST (two rungs — GPU/CPU affinity collapse
+/// into one pool) and lands with the Metal substrate (2.2.0); the NPU ladder
+/// is reserved by the settings schema with no executor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MemoryTopology {
+    /// {GpuLocal, Host, Disk} — today's ladder, unchanged.
+    #[default]
+    DiscreteGpu,
+    /// {Unified, Disk} — declared-but-unexecuted until Metal (2.2.0).
+    Unified,
+    /// {Npu, Unified, Disk} — reserved; no executor.
+    Npu,
+}
+
+impl MemoryTopology {
+    /// The affinity ladder, fastest first; the last entry is always Disk.
+    pub fn ladder(&self) -> &'static [Affinity] {
+        match self {
+            Self::DiscreteGpu => &[Affinity::GpuLocal, Affinity::Host, Affinity::Disk],
+            Self::Unified => &[Affinity::Unified, Affinity::Disk],
+            Self::Npu => &[Affinity::Npu, Affinity::Unified, Affinity::Disk],
+        }
+    }
+
+    /// The plan-string (and C-tier vocabulary) of an affinity on this
+    /// topology. The discrete names are the historical wire format
+    /// (`vram`/`ram`/`disk`) and never change.
+    pub fn tier_name(&self, affinity: Affinity) -> &'static str {
+        match affinity {
+            Affinity::GpuLocal => "vram",
+            Affinity::Unified => "unified",
+            Affinity::Npu => "npu",
+            Affinity::Host => "ram",
+            Affinity::Disk => "disk",
+        }
+    }
+
+    /// The byte budget of one affinity on this topology, read from the
+    /// settings. Disk is unbounded (the ladder's last resort).
+    pub fn budget_for(&self, settings: &AntSettings, affinity: Affinity) -> u64 {
+        match (self, affinity) {
+            (Self::DiscreteGpu, Affinity::GpuLocal) => settings.vram_pool_bytes,
+            (Self::DiscreteGpu, Affinity::Host) => settings.ram_budget_bytes,
+            (Self::Unified, Affinity::Unified) => settings.ram_budget_bytes,
+            (Self::Npu, Affinity::Npu) => settings.vram_pool_bytes,
+            (Self::Npu, Affinity::Unified) => settings.ram_budget_bytes,
+            (_, Affinity::Disk) => u64::MAX,
+            // A named affinity outside its own topology never occurs (the
+            // planner walks only the topology's ladder).
+            _ => 0,
+        }
+    }
+
+    /// Parses the preset-file `topology` value.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "discrete_gpu" | "discrete" | "gpu" => Ok(Self::DiscreteGpu),
+            "unified" | "apple_silicon" => Ok(Self::Unified),
+            "npu" => Ok(Self::Npu),
+            other => Err(format!(
+                "Unknown Ant memory topology '{other}' (expected discrete_gpu / unified / npu)."
+            )),
+        }
+    }
+
+    /// The preset-file spelling.
+    pub fn as_config_name(&self) -> &'static str {
+        match self {
+            Self::DiscreteGpu => "discrete_gpu",
+            Self::Unified => "unified",
+            Self::Npu => "npu",
+        }
+    }
+
+    /// Whether this topology's EXECUTOR exists. The C manager speaks the
+    /// discrete ladder's tier codes (0=vram, 1=ram, 2=disk) — a non-discrete
+    /// plan cannot execute until the Metal substrate (2.2.0) wires the
+    /// unified executor.
+    pub fn executable(&self) -> bool {
+        matches!(self, Self::DiscreteGpu)
+    }
+}
+
 /// Resolved Ant configuration for one model directory.
 ///
 /// Layering: built-in defaults → user preset file (`settings_for_model`)
@@ -48,6 +153,10 @@ pub const CHEETAH_ANT_SETTINGS_FILENAME: &str = "cheetah_ant_settings.json";
 pub struct AntSettings {
     /// Master switch; disabled Ant skips all planning (empty plan).
     pub enabled: bool,
+    /// The memory topology: the affinity ladder the planner walks. The
+    /// discrete-GPU ladder is the only executable one today; `unified` /
+    /// `npu` are declared-but-unexecuted (the load refuses them loudly).
+    pub topology: MemoryTopology,
     /// Size of the VRAM pool used for `vram`-tier units.
     pub vram_pool_bytes: u64,
     /// Host-memory budget for `ram`-tier units.
@@ -72,6 +181,7 @@ impl Default for AntSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            topology: MemoryTopology::default(),
             vram_pool_bytes: 8 * 1024 * 1024 * 1024,
             ram_budget_bytes: 16 * 1024 * 1024 * 1024,
             disk_dir: None,
@@ -319,6 +429,7 @@ impl Ant {
         let path = dst_dir.join(CHEETAH_ANT_SETTINGS_FILENAME);
         let document = serde_json::json!({
             "enabled": settings.enabled,
+            "topology": settings.topology.as_config_name(),
             "vram_pool_bytes": settings.vram_pool_bytes,
             "ram_budget_bytes": settings.ram_budget_bytes,
             "disk_dir": settings.disk_dir,
@@ -347,6 +458,9 @@ impl Ant {
             if let Some(object) = value.as_object() {
                 if let Some(enabled) = object.get("enabled").and_then(serde_json::Value::as_bool) {
                     settings.enabled = enabled;
+                }
+                if let Some(topology) = object.get("topology").and_then(serde_json::Value::as_str) {
+                    settings.topology = MemoryTopology::parse(topology)?;
                 }
                 if let Some(vram) = object
                     .get("vram_pool_bytes")
@@ -509,28 +623,34 @@ impl Ant {
         layers.into_values().collect()
     }
 
-    /// The residency planner: assigns every unit a tier (`vram` / `ram` /
-    /// `disk`) and returns the plan keyed by unit id.
+    /// The residency planner: assigns every unit an affinity on the
+    /// settings' topology ladder and returns the plan keyed by unit id.
     ///
-    /// Algorithm (layer-ordered greedy fill):
-    /// 1. pinned units (`resident_units`) go to VRAM unconditionally;
+    /// Algorithm (layer-ordered greedy fill, topology-generic):
+    /// 1. pinned units (`resident_units`) take the ladder's LEAD affinity
+    ///    unconditionally;
     /// 2. remaining units are visited layer by layer in numeric `layer_id`
-    ///    order (so the VRAM boundary falls inside one deterministic
+    ///    order (so the lead-affinity boundary falls inside one deterministic
     ///    boundary layer, which becomes a tracked `partial` layer);
-    /// 3. each unit takes the first tier where it still fits:
-    ///    VRAM pool → RAM budget → disk. A unit larger than the whole VRAM
-    ///    pool goes straight to disk.
+    /// 3. each unit takes the first affinity where it still fits under that
+    ///    affinity's budget; a unit larger than the LEAD affinity's whole
+    ///    budget skips straight to the ladder's last rung (disk).
     ///
+    /// On the discrete-GPU topology this is exactly the historical vram →
+    /// ram → disk fill (the existing tests pin the bit-equivalence). The
+    /// unified topology degenerates to a one-pool fill then disk.
     /// Returns an empty plan when Ant is disabled.
     pub fn plan_residency(&self, units: &[AntUnit]) -> BTreeMap<String, String> {
         let mut plan = BTreeMap::new();
         if !self.settings.enabled {
             return plan;
         }
-        let vram_pool = self.settings.vram_pool_bytes;
-        let ram_budget = self.settings.ram_budget_bytes;
-        let mut vram_used: u64 = 0;
-        let mut ram_used: u64 = 0;
+        let topology = self.settings.topology;
+        let ladder = topology.ladder();
+        let lead_affinity = ladder[0];
+        let lead_budget = topology.budget_for(&self.settings, lead_affinity);
+        let last = *ladder.last().expect("a topology ladder is never empty");
+        let mut used = vec![0u64; ladder.len()];
         let pinned: Vec<String> = self.settings.resident_units.clone();
         let pinned_set: HashSet<String> = pinned.iter().cloned().collect();
         let mut ordered: Vec<&AntUnit> = units.iter().collect();
@@ -541,28 +661,35 @@ impl Ant {
                 return pb.cmp(&pa);
             }
             // Phase 2: fill tiers layer by layer (in numeric layer order) so
-            // the VRAM boundary falls inside one layer deterministically; that
-            // boundary layer becomes a tracked partial layer.
+            // the lead-affinity boundary falls inside one layer
+            // deterministically; that boundary layer becomes a tracked
+            // partial layer.
             a.layer_id
                 .cmp(&b.layer_id)
                 .then_with(|| a.unit_id.cmp(&b.unit_id))
         });
         for unit in ordered {
             let bytes = unit.byte_size();
-            let tier = if pinned_set.contains(&unit.unit_id) {
-                "vram"
-            } else if bytes > vram_pool {
-                "disk"
-            } else if vram_used + bytes <= vram_pool {
-                vram_used += bytes;
-                "vram"
-            } else if ram_used + bytes <= ram_budget {
-                ram_used += bytes;
-                "ram"
+            let affinity = if pinned_set.contains(&unit.unit_id) {
+                lead_affinity
+            } else if bytes > lead_budget {
+                last
             } else {
-                "disk"
+                let mut chosen = last;
+                for (index, &candidate) in ladder.iter().enumerate() {
+                    let budget = topology.budget_for(&self.settings, candidate);
+                    if used[index].saturating_add(bytes) <= budget {
+                        used[index] += bytes;
+                        chosen = candidate;
+                        break;
+                    }
+                }
+                chosen
             };
-            plan.insert(unit.unit_id.clone(), tier.to_string());
+            plan.insert(
+                unit.unit_id.clone(),
+                topology.tier_name(affinity).to_string(),
+            );
         }
         plan
     }
@@ -690,6 +817,134 @@ mod tests {
         assert_eq!(ant_swap_fit(500, 700, 800, true, &evictable), None);
         // Zero budget never admits a swap.
         assert_eq!(ant_swap_fit(0, 0, 1, true, &evictable), None);
+    }
+
+    #[test]
+    fn topology_ladders_names_and_budgets() {
+        // The discrete ladder is the historical one, byte-for-byte.
+        let discrete = MemoryTopology::DiscreteGpu;
+        assert_eq!(
+            discrete.ladder(),
+            &[Affinity::GpuLocal, Affinity::Host, Affinity::Disk]
+        );
+        assert_eq!(discrete.tier_name(Affinity::GpuLocal), "vram");
+        assert_eq!(discrete.tier_name(Affinity::Host), "ram");
+        assert_eq!(discrete.tier_name(Affinity::Disk), "disk");
+        assert!(discrete.executable());
+
+        // Unified: two rungs — GPU/CPU affinity collapses into one pool.
+        let unified = MemoryTopology::Unified;
+        assert_eq!(unified.ladder(), &[Affinity::Unified, Affinity::Disk]);
+        assert_eq!(unified.tier_name(Affinity::Unified), "unified");
+        assert!(!unified.executable(), "declared-but-unexecuted");
+
+        // NPU: three rungs, reserved.
+        assert_eq!(
+            MemoryTopology::Npu.ladder(),
+            &[Affinity::Npu, Affinity::Unified, Affinity::Disk]
+        );
+
+        // Budgets route per topology: the discrete GPU pool funds GpuLocal,
+        // the RAM budget funds Host — and on unified, the RAM budget funds
+        // the single pool (the vram pool number is meaningless there).
+        let settings = AntSettings::default();
+        assert_eq!(
+            discrete.budget_for(&settings, Affinity::GpuLocal),
+            settings.vram_pool_bytes
+        );
+        assert_eq!(
+            discrete.budget_for(&settings, Affinity::Host),
+            settings.ram_budget_bytes
+        );
+        assert_eq!(
+            unified.budget_for(&settings, Affinity::Unified),
+            settings.ram_budget_bytes
+        );
+
+        // Preset parsing: the accepted spellings and the loud unknown.
+        assert_eq!(
+            MemoryTopology::parse("discrete_gpu").unwrap(),
+            MemoryTopology::DiscreteGpu
+        );
+        assert_eq!(
+            MemoryTopology::parse("unified").unwrap(),
+            MemoryTopology::Unified
+        );
+        assert!(MemoryTopology::parse("metal_uma").is_err());
+    }
+
+    #[test]
+    fn plan_residency_unified_topology_fills_one_pool() {
+        let mut settings = AntSettings::default();
+        settings.topology = MemoryTopology::Unified;
+        settings.ram_budget_bytes = 1500;
+        let ant = Ant::with_settings(&settings).expect("ant manager");
+        let units = vec![
+            layered_unit("model.layers.0.a", 600, 0),
+            layered_unit("model.layers.0.b", 600, 0),
+            layered_unit("model.layers.1.a", 300, 1),
+            layered_unit("model.layers.1.b", 100, 1),
+        ];
+        let plan = ant.plan_residency(&units);
+        // One pool of 1500: layer 0 (1200) fits, layer 1's first unit
+        // completes it exactly (1500), the tail overflows to disk. No
+        // "vram" strings ever appear — the plan speaks the unified
+        // ladder's vocabulary.
+        assert_eq!(plan["model.layers.0.a"], "unified");
+        assert_eq!(plan["model.layers.0.b"], "unified");
+        assert_eq!(plan["model.layers.1.a"], "unified");
+        assert_eq!(plan["model.layers.1.b"], "disk");
+        assert!(plan.values().all(|tier| tier != "vram" && tier != "ram"));
+    }
+
+    #[test]
+    fn plan_residency_discrete_matches_the_historical_strings() {
+        // The zero-change proof at the wire-format level: a discrete plan
+        // speaks exactly vram/ram/disk, nothing else.
+        let mut settings = AntSettings::default();
+        settings.vram_pool_bytes = 700;
+        settings.ram_budget_bytes = 700;
+        let ant = Ant::with_settings(&settings).expect("ant manager");
+        let units = vec![
+            layered_unit("model.layers.0.a", 500, 0),
+            layered_unit("model.layers.0.b", 500, 0),
+            layered_unit("model.layers.1.a", 500, 1),
+        ];
+        let plan = ant.plan_residency(&units);
+        assert_eq!(plan["model.layers.0.a"], "vram");
+        assert_eq!(plan["model.layers.0.b"], "ram");
+        assert_eq!(plan["model.layers.1.a"], "disk");
+        assert!(
+            plan.values()
+                .all(|tier| matches!(tier.as_str(), "vram" | "ram" | "disk"))
+        );
+    }
+
+    #[test]
+    fn settings_topology_round_trips_through_the_preset() {
+        let ant = Ant::with_settings(&AntSettings::default()).expect("ant manager");
+        let dir = std::env::temp_dir().join(format!("cheetah-ant-topology-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Write with a unified topology, read back.
+        let mut settings = AntSettings::default();
+        settings.topology = MemoryTopology::Unified;
+        ant.write_settings_for_model(&dir, &settings).unwrap();
+        let read = ant.settings_for_model(&dir).unwrap();
+        assert_eq!(read.topology, MemoryTopology::Unified);
+
+        // A preset WITHOUT the key falls back to the discrete default
+        // (back-compat with every preset written before the field existed).
+        let path = dir.join(CHEETAH_ANT_SETTINGS_FILENAME);
+        std::fs::write(&path, r#"{"enabled":true}"#).unwrap();
+        let read = ant.settings_for_model(&dir).unwrap();
+        assert_eq!(read.topology, MemoryTopology::DiscreteGpu);
+
+        // An unknown value is a loud typo guard, not a silent default.
+        std::fs::write(&path, r#"{"topology":"metal_uma"}"#).unwrap();
+        assert!(ant.settings_for_model(&dir).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

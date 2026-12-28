@@ -34,7 +34,7 @@ cheetah/
 │   ├── hub.rs                  `hub` feature: HF repo downloads (models API, Range-resume, sha256,
 │   │                           HF_TOKEN, HF_ENDPOINT mirror presets) — the init <hf-repo> path
 │   ├── cli.rs                  argument parsing for every subcommand
-│   ├── ant.rs                  AntSettings/AntUnit/Ant manager, residency planner, FFI wrappers
+│   ├── ant.rs                  AntSettings/AntUnit/Ant manager, residency planner (topology-parameterized: Affinity + MemoryTopology ladders, discrete executed / unified+NPU declared), FFI wrappers
 │   ├── chat/
 │   │   ├── mod.rs              chat entry (chat()), model_metadata_for_init, generated REGISTRY include
 │   │   ├── engine.rs           ★ Engine: load pipeline, generation loop, Ant hooks, MCP tool loop, sampling

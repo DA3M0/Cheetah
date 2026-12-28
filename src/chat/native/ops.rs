@@ -2730,8 +2730,8 @@ impl KvCache {
         let kv_heads = self.kv_heads;
         let head_dim = self.head_dim;
         let kv_dim = self.kv_dim;
-        let src_rows = (layer.codes.len() / kv_dim.max(1))
-            .min(layer.scales.len() / kv_heads.max(1));
+        let src_rows =
+            (layer.codes.len() / kv_dim.max(1)).min(layer.scales.len() / kv_heads.max(1));
         let keep = positions.min(start + src_rows);
         let rows = keep - start.min(keep);
         match &mut self.storage {
@@ -2769,9 +2769,7 @@ impl KvCache {
     /// the dead front).
     fn f32_values(&self) -> Option<&[f32]> {
         match &self.storage {
-            KvStorage::F32(values) => {
-                Some(&values[(self.start - self.skip) * self.kv_dim..])
-            }
+            KvStorage::F32(values) => Some(&values[(self.start - self.skip) * self.kv_dim..]),
             KvStorage::Q8 { .. } => None,
         }
     }
@@ -2807,14 +2805,16 @@ impl KvCache {
     /// reading below `start` panics — those rows are pruned.
     #[cfg(test)]
     fn value_at(&self, position: usize, dim: usize) -> f32 {
-        assert!(position >= self.start, "row {position} below the live floor");
+        assert!(
+            position >= self.start,
+            "row {position} below the live floor"
+        );
         let offset = position - self.skip;
         match &self.storage {
             KvStorage::F32(values) => values[offset * self.kv_dim + dim],
             KvStorage::Q8 { codes, scales } => {
                 let head = dim / self.head_dim;
-                codes[offset * self.kv_dim + dim] as f32
-                    * scales[offset * self.kv_heads + head]
+                codes[offset * self.kv_dim + dim] as f32 * scales[offset * self.kv_heads + head]
             }
         }
     }
@@ -3881,9 +3881,7 @@ impl OpsToolbox {
                 if window == 0 {
                     0
                 } else {
-                    (offset + row + 1)
-                        .saturating_sub(window)
-                        .max(floor)
+                    (offset + row + 1).saturating_sub(window).max(floor)
                 }
             })
             .collect();
@@ -4040,9 +4038,7 @@ impl OpsToolbox {
                 if window == 0 {
                     0
                 } else {
-                    (offset + row + 1)
-                        .saturating_sub(window)
-                        .max(floor)
+                    (offset + row + 1).saturating_sub(window).max(floor)
                 }
             })
             .collect();
@@ -4351,11 +4347,7 @@ impl OpsToolbox {
     /// snapshot). The caller falls back to a full re-prefill; the output
     /// stays correct, only slower. The engine filters ahead of this with
     /// `min_restore_keep`, so the refusal is the defensive backstop.
-    pub(crate) fn restore_kv_prefix(
-        &mut self,
-        snapshot: &KvSnapshot,
-        positions: usize,
-    ) -> bool {
+    pub(crate) fn restore_kv_prefix(&mut self, snapshot: &KvSnapshot, positions: usize) -> bool {
         let keep = positions.min(snapshot.positions);
         let starts: &[usize] = match &snapshot.q8 {
             Some(q8) => &q8.starts,

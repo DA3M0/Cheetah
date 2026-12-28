@@ -1479,9 +1479,7 @@ mod forward_tests {
 
         let shed = 100.0 - 100.0 * stored as f64 / len as f64;
         eprintln!();
-        eprintln!(
-            "=== window-pruning effect: context {len}, window {window}, f32, kv_dim 8 ==="
-        );
+        eprintln!("=== window-pruning effect: context {len}, window {window}, f32, kv_dim 8 ===");
         eprintln!(
             "before (window=0): {control_stored} rows = {} KB",
             control_stored * row_bytes / 1024
@@ -1491,7 +1489,9 @@ mod forward_tests {
             stored * row_bytes / 1024,
             control_stored as f64 / stored as f64
         );
-        eprintln!("(the Q8 KV default halves these bytes again — the ratio above is the pruning's own)");
+        eprintln!(
+            "(the Q8 KV default halves these bytes again — the ratio above is the pruning's own)"
+        );
         assert!(
             stored <= window + compact + 1,
             "window layer: stored {stored} rows exceeds window+threshold"

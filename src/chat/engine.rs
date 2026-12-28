@@ -1056,6 +1056,17 @@ impl Engine {
         if let Some(settings) = ant {
             ant_budget_bytes = settings.vram_pool_bytes;
             if settings.enabled {
+                // The topology gate: the C manager executes the discrete
+                // ladder's tier codes only. A declared-but-unexecuted
+                // topology must refuse LOUDLY here — a silently wrong memory
+                // plan is the one failure Ant never tolerates.
+                if !settings.topology.executable() {
+                    return Err(format!(
+                        "Ant settings declare the '{}' memory topology, but its executor is not built yet (it lands with the Metal substrate, 2.2.0). Set \"topology\": \"discrete_gpu\" in {} or remove the key.",
+                        settings.topology.as_config_name(),
+                        crate::ant::CHEETAH_ANT_SETTINGS_FILENAME,
+                    ));
+                }
                 // Ant: derive the atomic-unit residency plan from the units manifest.
                 //  Ant: 从 units manifest 派生原子单元驻留计划。
                 if let Ok(manager) = Ant::with_settings(settings) {
