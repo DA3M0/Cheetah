@@ -10,3 +10,4 @@ docs/PLAN_REDUCTIONS.md
 docs/PLAN_ARCHIVE.md
 docs/PLAN_REDUCTIONS.md.bak-*
 docs/ledger.sh
+__pycache__/
