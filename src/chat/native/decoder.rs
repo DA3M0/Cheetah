@@ -1372,6 +1372,81 @@ mod forward_tests {
         assert_ne!(full, narrow, "a 3-wide window must mask older keys");
     }
 
+    /// Sliding-window pruning: a window layer sheds its dead rows as the
+    /// forward runs (they sit below every remaining query's window start),
+    /// and the logits stay bit-exact — the incremental (per-forward) and the
+    /// single-pass builds see identical attention math because the pruned
+    /// rows were masked out either way.
+    #[test]
+    fn window_pruning_sheds_dead_rows_and_keeps_logits_bit_exact() {
+        let fixture = Fixture::new("window_prune", FeedForward::Dense, true);
+        let cfg = dense_config(4);
+        let tokens: Vec<u32> = (1..=16).collect();
+
+        let mut incremental = LlamaNative::with_store(cfg.clone(), Arc::clone(&fixture.store));
+        incremental.forward(&tokens[..8], 0).unwrap();
+        // After the last attention (span end 8) the floor is 8+1-4 = 5: the
+        // dead rows are gone from the live span, len stays absolute.
+        assert_eq!(incremental.ctx.kv_len(0), 8);
+        incremental.forward(&tokens[8..], 8).unwrap();
+        assert_eq!(incremental.ctx.kv_len(0), 16);
+        let logits_incremental = incremental.forward(&[17], 16).unwrap();
+
+        let mut fresh = LlamaNative::with_store(cfg, Arc::clone(&fixture.store));
+        fresh.forward(&tokens, 0).unwrap();
+        let logits_17th = fresh.forward(&[17], 16).unwrap();
+
+        assert_eq!(
+            logits_incremental, logits_17th,
+            "剪枝下的增量与全量构建必须比特一致"
+        );
+        assert!(logits_incremental.iter().all(|value| value.is_finite()));
+    }
+
+    /// A pruned window layer's snapshot carries only the retained span plus
+    /// its floor: a FULL-extension restore (keep = the captured end) honors
+    /// it bit-exactly, while a partial reuse below the floor is REFUSED (the
+    /// continuation would read rows the snapshot does not carry) and the
+    /// caches stay untouched — the engine then re-prefills, keeping the
+    /// output correct.
+    #[test]
+    fn window_snapshot_restore_honors_floor_and_refuses_partial_reuse() {
+        let fixture = Fixture::new("window_snapshot", FeedForward::Dense, true);
+        let cfg = dense_config(4);
+
+        let mut source = LlamaNative::with_store(cfg.clone(), Arc::clone(&fixture.store));
+        source.forward(&(1..=10).collect::<Vec<u32>>(), 0).unwrap();
+        let snapshot = source.ctx.kv_snapshot();
+        assert_eq!(snapshot.positions, 10);
+        // The floor after the last attention: 10+1-4 = 7; the snapshot
+        // carries rows [7, 10) only, and demands keep >= 7+4-1 = 10.
+        assert_eq!(snapshot.starts, vec![7]);
+        assert_eq!(snapshot.min_restore_keep, 10);
+        assert_eq!(
+            snapshot.kv_k[0].len(),
+            3 * cfg.kv_heads * cfg.head_dim,
+            "only the retained span is captured"
+        );
+
+        // Full extension: restore everything, continue at the captured end.
+        let mut restored = LlamaNative::with_store(cfg.clone(), Arc::clone(&fixture.store));
+        assert!(restored.ctx.restore_kv_prefix(&snapshot, 10));
+        assert_eq!(restored.ctx.kv_len(0), 10);
+        let logits_continued = restored.forward(&[11, 12], 10).unwrap();
+
+        let mut fresh = LlamaNative::with_store(cfg, Arc::clone(&fixture.store));
+        let logits_full = fresh.forward(&(1..=12).collect::<Vec<u32>>(), 0).unwrap();
+        assert_eq!(
+            logits_continued, logits_full,
+            "剪枝快照的全延展恢复 + 续算必须与全量 prefill 比特一致"
+        );
+
+        // Partial reuse below the floor: refused, caches untouched.
+        let mut refused = LlamaNative::with_store(dense_config(4), Arc::clone(&fixture.store));
+        assert!(!refused.ctx.restore_kv_prefix(&snapshot, 6));
+        assert_eq!(refused.ctx.kv_len(0), 0, "a refused restore clears nothing");
+    }
+
     /// Parameter chain for the sparse/MoE fields: config first, then the units
     /// manifest, and a sparse manifest without `num_experts_per_tok` fails
     /// loudly instead of silently taking the dense feed-forward path.

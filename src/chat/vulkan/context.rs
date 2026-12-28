@@ -321,7 +321,11 @@ impl GpuKvCache {
         true
     }
 
-    /// Cached positions so far (the snapshot's positions source).
+    /// Cached positions so far (the snapshot's positions source). Test-only
+    /// for now: the executor-level `kv_snapshot` wiring on Vulkan is pending
+    /// (the trait default returns None), so nothing in the non-test build
+    /// reads this yet.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.len_positions
     }
@@ -790,7 +794,9 @@ impl GpuKvCache {
     /// at a generation boundary — never per token. Q8 device rows dequantize
     /// on the way out (the caller always sees f32 rows; one quantization step
     /// of error per element). The Vulkan executors' `kv_snapshot` rides this
-    /// (the #6 wiring).
+    /// (the #6 wiring). Test-only for now — the executor-level snapshot
+    /// wiring on Vulkan is pending (the trait default returns None).
+    #[cfg(test)]
     pub(crate) fn readback_rows(&self) -> (Vec<f32>, Vec<f32>) {
         match &self.storage {
             KvStorage::Host { keys, values } => (keys.clone(), values.clone()),
@@ -863,7 +869,9 @@ impl GpuKvCache {
     /// cache): device storage gains a growth block and the rows copy in —
     /// quantized back to the storage format on Q8 device caches; host
     /// storage replaces its mirrors. The Vulkan executors'
-    /// `restore_kv_prefix` rides this (the #6 wiring).
+    /// `restore_kv_prefix` rides this (the #6 wiring). Test-only for now —
+    /// the executor-level restore wiring on Vulkan is pending.
+    #[cfg(test)]
     pub(crate) fn restore_rows(&mut self, keys: &[f32], values: &[f32]) {
         match &mut self.storage {
             KvStorage::Host {
@@ -984,7 +992,9 @@ fn quantize_head(codes: &mut [u8], values: &[f32]) -> f32 {
 }
 
 /// Dequantizes Q8 code/scale rows back to f32 (the readback's transparent
-/// view; one quantization step of error per element).
+/// view; one quantization step of error per element). Test-only — it serves
+/// the gated `readback_rows` pending the executor-level snapshot wiring.
+#[cfg(test)]
 fn dequantize_kv_q8(
     key_codes: &[u8],
     value_codes: &[u8],

@@ -652,8 +652,7 @@ impl ModelForward for GemmaNative {
     /// native caches restore in their own storage mode (f32 or Q8), so a
     /// prefix captured by the same runtime restores bit-exact.
     fn restore_kv_prefix(&mut self, snapshot: &KvSnapshot, positions: usize) -> bool {
-        self.ctx.restore_kv_prefix(snapshot, positions);
-        true
+        self.ctx.restore_kv_prefix(snapshot, positions)
     }
 
     /// The speculative-decoding rollback (the toolbox truncates in place;

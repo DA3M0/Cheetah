@@ -138,6 +138,15 @@ it. The native KV cache runs as Q8 int8 codes by default (`CHEETAH_KV_Q8=0` rest
 Q8 stores one int8 code per element plus one f32 scale per `(position,
 kv_head)`, and snapshots keep that quantized form, so both live cache and
 prefix cache shrink roughly 4× while attention expands codes on the fly.
+Sliding-window layers also prune their dead rows: a window query at
+position p reads `[p+1-window, p]`, so after each attention span the rows
+below `span_end+1-window` are dropped from the live cache (batched
+compaction; `len` stays the absolute end) — at long contexts a window
+layer sheds ~half its rows on top of Q8's 4×. A pruned layer's snapshot
+carries only the retained span plus its floor (`starts`), and a prefix
+reuse dipping below the floor is refused (`min_restore_keep` filters the
+hit; the restore re-checks) — the prompt re-prefills and the output stays
+bit-correct.
 Backends without KV snapshot support (Vulkan, currently) simply never
 reuse; mixtral's sparse feed-forward buckets its chunk rows per picked expert
 (batched per-expert GEMMs, bit-exact vs the per-position path). With

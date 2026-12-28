@@ -2508,14 +2508,38 @@ enum KvStorage {
 }
 
 /// One layer's key or value cache.
+///
+/// The cache is logically the absolute row span `[start, len)`: `len` is
+/// the absolute end (one past the newest appended position) and `start` is
+/// the oldest row any future attention can still read. Sliding-window
+/// layers advance `start` past their dead rows (`prune_after`): a window
+/// query at position p reads `[p+1-window, p]`, so once an attention span
+/// has run, rows below `span_end+1-window` are never read again — on a
+/// window layer they are pure dead weight. Full-attention layers keep
+/// `start == 0` forever.
+///
+/// The storage Vec holds the rows `[skip, len)`; the dead front
+/// `[skip, start)` stays until `KV_PRUNE_COMPACT_POSITIONS` dead rows
+/// accumulate and one `drain` reclaims them in a batch (draining per
+/// append would memmove the whole live window every token). Row `pos`
+/// lives at storage offset `(pos - skip) * kv_dim`.
 pub(crate) struct KvCache {
     storage: KvStorage,
-    /// Cached positions (rows).
+    /// Absolute position of the row at storage offset 0 (dead rows included).
+    skip: usize,
+    /// Absolute position of the oldest LIVE row (the read floor).
+    start: usize,
+    /// Cached positions (rows) — the ABSOLUTE end, one past the newest row.
     len: usize,
     kv_heads: usize,
     head_dim: usize,
     kv_dim: usize,
 }
+
+/// Dead rows accumulate to this many positions before one batched `drain`
+/// reclaims them (the per-append memmove of an eager drain would cost
+/// O(window) per token per layer).
+const KV_PRUNE_COMPACT_POSITIONS: usize = 256;
 
 impl KvCache {
     /// Empty cache in the requested storage precision.
@@ -2530,6 +2554,8 @@ impl KvCache {
         };
         Self {
             storage,
+            skip: 0,
+            start: 0,
             len: 0,
             kv_heads,
             head_dim,
@@ -2545,6 +2571,39 @@ impl KvCache {
         self.len
     }
 
+    /// The absolute position of the oldest live row (the snapshot/restore
+    /// read floor; 0 on full-attention layers and unpruned window layers).
+    fn start(&self) -> usize {
+        self.start
+    }
+
+    /// The oldest row any future attention may still read after an
+    /// attention span `[.., span_end)` ran on a `window` layer: the next
+    /// query sits at `span_end` and reads `span_end+1-window` onward.
+    /// Full-attention layers (`window == 0`) never prune.
+    fn prune_after(&mut self, window: usize, span_end: usize) {
+        if window == 0 {
+            return;
+        }
+        let floor = (span_end + 1).saturating_sub(window).min(self.len);
+        if floor > self.start {
+            self.start = floor;
+        }
+        let dead = self.start - self.skip;
+        if dead >= KV_PRUNE_COMPACT_POSITIONS {
+            match &mut self.storage {
+                KvStorage::F32(values) => {
+                    values.drain(0..dead * self.kv_dim);
+                }
+                KvStorage::Q8 { codes, scales } => {
+                    codes.drain(0..dead * self.kv_dim);
+                    scales.drain(0..dead * self.kv_heads);
+                }
+            }
+            self.skip = self.start;
+        }
+    }
+
     fn clear(&mut self) {
         match &mut self.storage {
             KvStorage::F32(values) => values.clear(),
@@ -2553,6 +2612,8 @@ impl KvCache {
                 scales.clear();
             }
         }
+        self.skip = 0;
+        self.start = 0;
         self.len = 0;
     }
 
@@ -2560,16 +2621,33 @@ impl KvCache {
     /// rollback: the verify round appended the whole drafted span; only the
     /// accepted prefix survives). Capacity is kept — the cache never shrinks
     /// — and appending after a truncate is bit-equivalent to never having
-    /// appended the dropped rows (the caches are pure appends).
+    /// appended the dropped rows (the caches are pure appends). A rollback
+    /// below the live floor kills every retained row (they were dead anyway);
+    /// the span collapses to empty and the next append restarts there.
     fn truncate(&mut self, positions: usize) {
         if positions >= self.len {
             return;
         }
+        if positions < self.start {
+            // Every retained row is now dead: drop the whole storage span.
+            match &mut self.storage {
+                KvStorage::F32(values) => values.clear(),
+                KvStorage::Q8 { codes, scales } => {
+                    codes.clear();
+                    scales.clear();
+                }
+            }
+            self.skip = positions;
+            self.start = positions;
+            self.len = positions;
+            return;
+        }
+        let keep_rows = positions - self.skip;
         match &mut self.storage {
-            KvStorage::F32(values) => values.truncate(positions * self.kv_dim),
+            KvStorage::F32(values) => values.truncate(keep_rows * self.kv_dim),
             KvStorage::Q8 { codes, scales } => {
-                codes.truncate(positions * self.kv_dim);
-                scales.truncate(positions * self.kv_heads);
+                codes.truncate(keep_rows * self.kv_dim);
+                scales.truncate(keep_rows * self.kv_heads);
             }
         }
         self.len = positions;
@@ -2612,52 +2690,64 @@ impl KvCache {
         self.len += 1;
     }
 
-    /// Restore `positions` f32 rows (converting to Q8 when this cache is Q8).
-    fn restore_f32(&mut self, values: &[f32], positions: usize) {
+    /// Restore the live rows `[start, keep)` from an f32 snapshot layer
+    /// (converting to Q8 when this cache is Q8). `values` holds the source's
+    /// LIVE rows starting at absolute `start`; the cache comes up holding
+    /// `[start, keep)` with the same floor, so a continuation reads the same
+    /// rows the source would. The caller validated `keep >= start`.
+    fn restore_f32(&mut self, values: &[f32], positions: usize, start: usize) {
         let kv_heads = self.kv_heads;
         let head_dim = self.head_dim;
         let kv_dim = self.kv_dim;
-        let keep = positions.min(values.len() / kv_dim.max(1));
+        let src_rows = values.len() / kv_dim.max(1);
+        let keep = positions.min(start + src_rows);
+        let rows = keep - start.min(keep);
         match &mut self.storage {
             KvStorage::F32(out) => {
                 out.clear();
-                out.extend_from_slice(&values[..keep * kv_dim]);
+                out.extend_from_slice(&values[..rows * kv_dim]);
             }
             KvStorage::Q8 { codes, scales } => {
                 codes.clear();
                 scales.clear();
-                for position in 0..keep {
-                    let row = &values[position * kv_dim..(position + 1) * kv_dim];
-                    quantize_kv_row(codes, scales, row, kv_heads, head_dim);
+                for row in 0..rows {
+                    let source = &values[row * kv_dim..(row + 1) * kv_dim];
+                    quantize_kv_row(codes, scales, source, kv_heads, head_dim);
                 }
             }
         }
+        // The storage front IS the first live row: `skip` lands on `start`,
+        // keeping the row-offset identity (pos - skip) intact.
+        self.skip = start.min(keep);
+        self.start = start.min(keep);
         self.len = keep;
     }
 
-    /// Restore `positions` rows from a quantized snapshot layer, dequantizing
-    /// when this cache runs in f32 mode.
-    fn restore_q8(&mut self, layer: &QuantizedKvLayer, positions: usize) {
+    /// Restore the live rows `[start, keep)` from a quantized snapshot layer,
+    /// dequantizing when this cache runs in f32 mode. Mirrors
+    /// [`Self::restore_f32`].
+    fn restore_q8(&mut self, layer: &QuantizedKvLayer, positions: usize, start: usize) {
         let kv_heads = self.kv_heads;
         let head_dim = self.head_dim;
         let kv_dim = self.kv_dim;
-        let keep = positions
-            .min(layer.codes.len() / kv_dim.max(1))
+        let src_rows = (layer.codes.len() / kv_dim.max(1))
             .min(layer.scales.len() / kv_heads.max(1));
+        let keep = positions.min(start + src_rows);
+        let rows = keep - start.min(keep);
         match &mut self.storage {
             KvStorage::Q8 { codes, scales } => {
                 codes.clear();
-                codes.extend_from_slice(&layer.codes[..keep * kv_dim]);
+                codes.extend_from_slice(&layer.codes[..rows * kv_dim]);
                 scales.clear();
-                scales.extend_from_slice(&layer.scales[..keep * kv_heads]);
+                scales.extend_from_slice(&layer.scales[..rows * kv_heads]);
             }
             KvStorage::F32(out) => {
                 out.clear();
-                out.reserve(keep * kv_dim);
-                for position in 0..keep {
+                out.reserve(rows * kv_dim);
+                for row in 0..rows {
                     for head in 0..kv_heads {
-                        let scale = layer.scales[position * kv_heads + head];
-                        let base = position * kv_dim + head * head_dim;
+                        let scale = layer.scales[row * kv_heads + head];
+                        let base = row * kv_dim + head * head_dim;
                         out.extend(
                             layer.codes[base..base + head_dim]
                                 .iter()
@@ -2667,36 +2757,53 @@ impl KvCache {
                 }
             }
         }
+        // Mirrors restore_f32: the storage front is the first live row.
+        self.skip = start.min(keep);
+        self.start = start.min(keep);
         self.len = keep;
     }
 
-    /// Full-precision rows when this cache stores f32.
+    /// Full-precision rows when this cache stores f32 — the LIVE span
+    /// `[start, len)` (dead rows below `start` are excluded: a snapshot of a
+    /// pruned window layer carries its retained span plus the floor, never
+    /// the dead front).
     fn f32_values(&self) -> Option<&[f32]> {
         match &self.storage {
-            KvStorage::F32(values) => Some(values),
+            KvStorage::F32(values) => {
+                Some(&values[(self.start - self.skip) * self.kv_dim..])
+            }
             KvStorage::Q8 { .. } => None,
         }
     }
 
-    /// Quantized rows when this cache stores Q8.
+    /// Quantized rows when this cache stores Q8 — the LIVE span
+    /// `[start, len)`, mirroring [`Self::f32_values`].
     fn q8_layer(&self) -> Option<QuantizedKvLayer> {
         match &self.storage {
-            KvStorage::Q8 { codes, scales } => Some(QuantizedKvLayer {
-                codes: codes.clone(),
-                scales: scales.clone(),
-            }),
+            KvStorage::Q8 { codes, scales } => {
+                let code_offset = (self.start - self.skip) * self.kv_dim;
+                let scale_offset = (self.start - self.skip) * self.kv_heads;
+                Some(QuantizedKvLayer {
+                    codes: codes[code_offset..].to_vec(),
+                    scales: scales[scale_offset..].to_vec(),
+                })
+            }
             KvStorage::F32(_) => None,
         }
     }
 
-    /// One dequantized value (tests/diagnostics).
+    /// One dequantized value (tests/diagnostics). `position` is ABSOLUTE;
+    /// reading below `start` panics — those rows are pruned.
     #[cfg(test)]
     fn value_at(&self, position: usize, dim: usize) -> f32 {
+        assert!(position >= self.start, "row {position} below the live floor");
+        let offset = position - self.skip;
         match &self.storage {
-            KvStorage::F32(values) => values[position * self.kv_dim + dim],
+            KvStorage::F32(values) => values[offset * self.kv_dim + dim],
             KvStorage::Q8 { codes, scales } => {
                 let head = dim / self.head_dim;
-                codes[position * self.kv_dim + dim] as f32 * scales[position * self.kv_heads + head]
+                codes[offset * self.kv_dim + dim] as f32
+                    * scales[offset * self.kv_heads + head]
             }
         }
     }
@@ -3316,6 +3423,12 @@ impl OpsToolbox {
         };
         // Never start past the cache: an all-masked softmax would be NaN.
         let window_start = window_start.min(cache_len.saturating_sub(1));
+        // The pruned-live floor and the storage base (row `skip` sits at
+        // storage offset 0): reads clamp to the floor and index
+        // base-relative. Both are 0 on full-attention layers, so the math
+        // there is identical to an unpruned cache.
+        let storage_base = self.kv_k[layer].skip;
+        let live_floor = self.kv_k[layer].start;
         let head_dim = self.cfg.head_dim;
         let kv_heads = self.cfg.kv_heads;
         let q_heads = self.cfg.q_heads;
@@ -3346,6 +3459,8 @@ impl OpsToolbox {
                         k,
                         v,
                         window,
+                        storage_base,
+                        live_floor,
                         position,
                         1,
                         q_heads,
@@ -3370,6 +3485,8 @@ impl OpsToolbox {
                         value_codes,
                         value_scales,
                         window,
+                        storage_base,
+                        live_floor,
                         position,
                         1,
                         q_heads,
@@ -3393,6 +3510,10 @@ impl OpsToolbox {
                 out[head_base..head_base + head_group * head_dim]
                     .copy_from_slice(&group_out[..head_group * head_dim]);
             }
+            // The decode read is done: the next query sits at position+1 and
+            // reaches back to position+2-window — prune the dead rows.
+            self.kv_k[layer].prune_after(window, position + 1);
+            self.kv_v[layer].prune_after(window, position + 1);
             return;
         }
         {
@@ -3411,6 +3532,7 @@ impl OpsToolbox {
                     q,
                     cache_len,
                     window_start,
+                    storage_base,
                     kv_dim,
                     kv_heads,
                     head_group,
@@ -3432,6 +3554,8 @@ impl OpsToolbox {
                     attn_out: out.to_vec(),
                 });
             }
+            self.kv_k[layer].prune_after(window, position + 1);
+            self.kv_v[layer].prune_after(window, position + 1);
         }
     }
 
@@ -3456,6 +3580,8 @@ impl OpsToolbox {
         let kv_heads = self.cfg.kv_heads;
         let head_dim = self.cfg.head_dim;
         let window = self.cfg.window_for_layer(layer);
+        let storage_base = self.kv_k[layer].skip;
+        let live_floor = self.kv_k[layer].start;
         let compute_group = |kv_head: usize| -> Vec<f32> {
             let mut group_out = vec![0f32; rows * head_group * head_dim];
             match (&self.kv_k[layer].storage, &self.kv_v[layer].storage) {
@@ -3463,6 +3589,8 @@ impl OpsToolbox {
                     k,
                     v,
                     window,
+                    storage_base,
+                    live_floor,
                     offset,
                     rows,
                     self.cfg.q_heads,
@@ -3487,6 +3615,8 @@ impl OpsToolbox {
                     value_codes,
                     value_scales,
                     window,
+                    storage_base,
+                    live_floor,
                     offset,
                     rows,
                     self.cfg.q_heads,
@@ -3517,6 +3647,11 @@ impl OpsToolbox {
                     .copy_from_slice(&group_out[src..src + head_group * head_dim]);
             }
         }
+        // The chunk's reads are done: the next query sits at `offset + rows`
+        // and reaches back one window further — prune the dead rows.
+        let span_end = offset + rows;
+        self.kv_k[layer].prune_after(window, span_end);
+        self.kv_v[layer].prune_after(window, span_end);
     }
 
     /// One attention head: scaled scores over the visible cache window,
@@ -3529,6 +3664,7 @@ impl OpsToolbox {
         q: &[f32],
         cache_len: usize,
         window_start: usize,
+        base_pos: usize,
         kv_dim: usize,
         kv_heads: usize,
         head_group: usize,
@@ -3545,6 +3681,7 @@ impl OpsToolbox {
                 q,
                 cache_len,
                 window_start,
+                base_pos,
                 kv_dim,
                 head_group,
                 head_dim,
@@ -3570,6 +3707,7 @@ impl OpsToolbox {
                 q,
                 cache_len,
                 window_start,
+                base_pos,
                 kv_dim,
                 kv_heads,
                 head_group,
@@ -3591,6 +3729,7 @@ impl OpsToolbox {
         q: &[f32],
         cache_len: usize,
         window_start: usize,
+        base_pos: usize,
         kv_dim: usize,
         head_group: usize,
         head_dim: usize,
@@ -3603,7 +3742,7 @@ impl OpsToolbox {
         let q_base = head * head_dim;
         let kv_base = kv_head * head_dim;
         for pos in window_start..cache_len {
-            let k_base = pos * kv_dim + kv_base;
+            let k_base = (pos - base_pos) * kv_dim + kv_base;
             let score: f32 = keys[k_base..k_base + head_dim]
                 .iter()
                 .zip(&q[q_base..q_base + head_dim])
@@ -3622,7 +3761,7 @@ impl OpsToolbox {
             if weight == 0.0 {
                 continue;
             }
-            let v_base = pos * kv_dim + kv_base;
+            let v_base = (pos - base_pos) * kv_dim + kv_base;
             let v_row = &values[v_base..v_base + head_dim];
             for (out_value, v) in out_head.iter_mut().zip(v_row) {
                 *out_value += weight * v;
@@ -3642,6 +3781,7 @@ impl OpsToolbox {
         q: &[f32],
         cache_len: usize,
         window_start: usize,
+        base_pos: usize,
         kv_dim: usize,
         kv_heads: usize,
         head_group: usize,
@@ -3655,22 +3795,22 @@ impl OpsToolbox {
         let q_base = head * head_dim;
         let kv_base = kv_head * head_dim;
         for pos in window_start..cache_len {
-            let code_base = pos * kv_dim + kv_base;
+            let code_base = (pos - base_pos) * kv_dim + kv_base;
             let raw = dot_i8_f32(
                 &key_codes[code_base..code_base + head_dim],
                 &q[q_base..q_base + head_dim],
             );
-            let key_scale = key_scales[pos * kv_heads + kv_head];
+            let key_scale = key_scales[(pos - base_pos) * kv_heads + kv_head];
             scores[pos] = raw * key_scale * scale;
         }
         softmax(scores);
         out_head.fill(0.0);
         for pos in window_start..cache_len {
-            let weight = scores[pos] * value_scales[pos * kv_heads + kv_head];
+            let weight = scores[pos] * value_scales[(pos - base_pos) * kv_heads + kv_head];
             if weight == 0.0 {
                 continue;
             }
-            let code_base = pos * kv_dim + kv_base;
+            let code_base = (pos - base_pos) * kv_dim + kv_base;
             accumulate_i8_f32(
                 &value_codes[code_base..code_base + head_dim],
                 weight,
@@ -3695,6 +3835,8 @@ impl OpsToolbox {
         keys: &[f32],
         values: &[f32],
         window: usize,
+        base_pos: usize,
+        floor: usize,
         offset: usize,
         rows: usize,
         q_heads: usize,
@@ -3709,12 +3851,17 @@ impl OpsToolbox {
         let scale = 1.0 / (head_dim as f32).sqrt();
         let kv_base = kv_head * head_dim;
         let span_end = offset + rows;
+        // `floor` is the live-cache read floor (0 on full-attention layers;
+        // the pruned window floor otherwise) — rows below it were pruned and
+        // are masked out of every softmax exactly as the -inf window mask
+        // would (they sit below every remaining row's window start).
         let span_start = if window == 0 {
             0
         } else {
             (offset + 1)
                 .saturating_sub(window)
                 .min(span_end.saturating_sub(1))
+                .max(floor)
         };
         // The per-row window starts: the row j attends
         // [offset+j+1-window, offset+j].
@@ -3723,7 +3870,9 @@ impl OpsToolbox {
                 if window == 0 {
                     0
                 } else {
-                    (offset + row + 1).saturating_sub(window)
+                    (offset + row + 1)
+                        .saturating_sub(window)
+                        .max(floor)
                 }
             })
             .collect();
@@ -3745,7 +3894,7 @@ impl OpsToolbox {
             // the causal j ≥ pos-offset, the window layers j ≤
             // pos-offset+window-1.
             for (gi, pos) in (block_start..block_end).enumerate() {
-                let k_base = pos * kv_dim + kv_base;
+                let k_base = (pos - base_pos) * kv_dim + kv_base;
                 let k_row = &keys[k_base..k_base + head_dim];
                 let row_lo = pos.saturating_sub(offset).min(rows);
                 let row_hi = if window == 0 {
@@ -3795,7 +3944,7 @@ impl OpsToolbox {
             // accumulates its rescaled weight — the head_group× traffic cut
             // is THIS loop's structure.
             for (gi, pos) in (block_start..block_end).enumerate() {
-                let v_base = pos * kv_dim + kv_base;
+                let v_base = (pos - base_pos) * kv_dim + kv_base;
                 let v_row = &values[v_base..v_base + head_dim];
                 let row_lo = pos.saturating_sub(offset).min(rows);
                 let row_hi = if window == 0 {
@@ -3849,6 +3998,8 @@ impl OpsToolbox {
         value_codes: &[i8],
         value_scales: &[f32],
         window: usize,
+        base_pos: usize,
+        floor: usize,
         offset: usize,
         rows: usize,
         q_heads: usize,
@@ -3863,19 +4014,24 @@ impl OpsToolbox {
         let scale = 1.0 / (head_dim as f32).sqrt();
         let kv_base = kv_head * head_dim;
         let span_end = offset + rows;
+        // Mirrors the f32 kernel: `floor` masks the pruned rows out of every
+        // softmax exactly as the -inf window mask would.
         let span_start = if window == 0 {
             0
         } else {
             (offset + 1)
                 .saturating_sub(window)
                 .min(span_end.saturating_sub(1))
+                .max(floor)
         };
         let row_starts: Vec<usize> = (0..rows)
             .map(|row| {
                 if window == 0 {
                     0
                 } else {
-                    (offset + row + 1).saturating_sub(window)
+                    (offset + row + 1)
+                        .saturating_sub(window)
+                        .max(floor)
                 }
             })
             .collect();
@@ -3889,7 +4045,7 @@ impl OpsToolbox {
         while block_start < span_end {
             let block_end = (((block_start / KV_BLOCK) + 1) * KV_BLOCK).min(span_end);
             for (gi, pos) in (block_start..block_end).enumerate() {
-                let code_base = pos * kv_dim + kv_base;
+                let code_base = (pos - base_pos) * kv_dim + kv_base;
                 let row_lo = pos.saturating_sub(offset).min(rows);
                 let row_hi = if window == 0 {
                     rows
@@ -3903,7 +4059,7 @@ impl OpsToolbox {
                         let score = dot_i8_f32(
                             &key_codes[code_base..code_base + head_dim],
                             &q_all[q_base..q_base + head_dim],
-                        ) * key_scales[pos * kv_heads + kv_head]
+                        ) * key_scales[(pos - base_pos) * kv_heads + kv_head]
                             * scale;
                         block_scores[(row * head_group + h) * KV_BLOCK + gi] = score;
                     }
@@ -3932,8 +4088,8 @@ impl OpsToolbox {
                 }
             }
             for (gi, pos) in (block_start..block_end).enumerate() {
-                let code_base = pos * kv_dim + kv_base;
-                let value_scale = value_scales[pos * kv_heads + kv_head];
+                let code_base = (pos - base_pos) * kv_dim + kv_base;
+                let value_scale = value_scales[(pos - base_pos) * kv_heads + kv_head];
                 let row_lo = pos.saturating_sub(offset).min(rows);
                 let row_hi = if window == 0 {
                     rows
@@ -4083,8 +4239,30 @@ impl OpsToolbox {
     /// scales directly, so the prefix cache does not inflate back to f32.
     pub(crate) fn kv_snapshot(&self) -> KvSnapshot {
         let positions = self.kv_k.first().map(KvCache::len).unwrap_or(0);
+        let starts: Vec<usize> = self.kv_k.iter().map(KvCache::start).collect();
+        // The smallest restore request any layer can honor: a pruned window
+        // layer with live floor S and window W reads its oldest retained row
+        // only for continuations at `keep >= S + W - 1` (the continuation's
+        // first query at `keep` reaches back to `keep+1-W`). Full-attention
+        // layers honor any keep. The engine's prefix cache filters with this.
+        let min_restore_keep = self
+            .kv_k
+            .iter()
+            .zip(starts.iter())
+            .enumerate()
+            .map(|(layer, (_, &layer_start))| {
+                let window = self.cfg.window_for_layer(layer);
+                if layer_start == 0 || window == 0 {
+                    0
+                } else {
+                    layer_start + window - 1
+                }
+            })
+            .max()
+            .unwrap_or(0);
         if self.kv_k.first().is_some_and(KvCache::is_q8) {
             let q8 = QuantizedKvSnapshot {
+                starts,
                 kv_k: self
                     .kv_k
                     .iter()
@@ -4106,6 +4284,8 @@ impl OpsToolbox {
             };
             KvSnapshot {
                 positions,
+                min_restore_keep,
+                starts: Vec::new(),
                 kv_k: Vec::new(),
                 kv_v: Vec::new(),
                 q8: Some(q8),
@@ -4113,6 +4293,8 @@ impl OpsToolbox {
         } else {
             KvSnapshot {
                 positions,
+                min_restore_keep,
+                starts,
                 kv_k: self
                     .kv_k
                     .iter()
@@ -4144,26 +4326,73 @@ impl OpsToolbox {
     /// here — the decoder KV-continuation tests pin that property. Snapshots
     /// and caches may use different precisions; the restore converts when
     /// they do (Q8 snapshots into an f32 cache, or vice versa).
-    pub(crate) fn restore_kv_prefix(&mut self, snapshot: &KvSnapshot, positions: usize) {
+    ///
+    /// Returns false WITHOUT touching the caches when `positions` dips below
+    /// a pruned window layer's floor — the continuation would read rows the
+    /// snapshot does not carry (a partial prefix reuse of a pruned
+    /// snapshot). The caller falls back to a full re-prefill; the output
+    /// stays correct, only slower. The engine filters ahead of this with
+    /// `min_restore_keep`, so the refusal is the defensive backstop.
+    pub(crate) fn restore_kv_prefix(
+        &mut self,
+        snapshot: &KvSnapshot,
+        positions: usize,
+    ) -> bool {
         let keep = positions.min(snapshot.positions);
+        let starts: &[usize] = match &snapshot.q8 {
+            Some(q8) => &q8.starts,
+            None => &snapshot.starts,
+        };
+        for (layer, &layer_start) in starts.iter().enumerate() {
+            let window = self.cfg.window_for_layer(layer);
+            if window == 0 {
+                if layer_start > 0 {
+                    return false; // a full-attention layer never prunes; defensive
+                }
+                continue;
+            }
+            // Valid ⟺ the continuation's oldest read (keep+1-window — the
+            // first query at `keep` reaches back that far) sits at or above
+            // the captured floor.
+            if keep.saturating_sub(window - 1) < layer_start {
+                return false;
+            }
+        }
         for cache in self.kv_k.iter_mut().chain(self.kv_v.iter_mut()) {
             cache.clear();
         }
         if let Some(q8) = &snapshot.q8 {
-            for (cache, layer) in self.kv_k.iter_mut().zip(q8.kv_k.iter()) {
-                cache.restore_q8(layer, keep);
+            for (cache, (layer, &layer_start)) in self
+                .kv_k
+                .iter_mut()
+                .zip(q8.kv_k.iter().zip(q8.starts.iter()))
+            {
+                cache.restore_q8(layer, keep, layer_start);
             }
-            for (cache, layer) in self.kv_v.iter_mut().zip(q8.kv_v.iter()) {
-                cache.restore_q8(layer, keep);
+            for (cache, (layer, &layer_start)) in self
+                .kv_v
+                .iter_mut()
+                .zip(q8.kv_v.iter().zip(q8.starts.iter()))
+            {
+                cache.restore_q8(layer, keep, layer_start);
             }
         } else {
-            for (cache, layer) in self.kv_k.iter_mut().zip(snapshot.kv_k.iter()) {
-                cache.restore_f32(layer, keep);
+            for (cache, (layer, &layer_start)) in self
+                .kv_k
+                .iter_mut()
+                .zip(snapshot.kv_k.iter().zip(snapshot.starts.iter()))
+            {
+                cache.restore_f32(layer, keep, layer_start);
             }
-            for (cache, layer) in self.kv_v.iter_mut().zip(snapshot.kv_v.iter()) {
-                cache.restore_f32(layer, keep);
+            for (cache, (layer, &layer_start)) in self
+                .kv_v
+                .iter_mut()
+                .zip(snapshot.kv_v.iter().zip(snapshot.starts.iter()))
+            {
+                cache.restore_f32(layer, keep, layer_start);
             }
         }
+        true
     }
 
     /// Clear every layer's KV cache.
@@ -4906,6 +5135,78 @@ mod tests {
         );
     }
 
+    /// The window-prune state machine: `prune_after` advances the live floor
+    /// without touching `len` (the absolute accounting), the dead front
+    /// compacts in batches, a truncate below the floor collapses the span,
+    /// and an append after the collapse restarts at the truncated position.
+    #[test]
+    fn kv_cache_window_prune_state_machine() {
+        let kv_heads = 2usize;
+        let head_dim = 4usize;
+        let kv_dim = kv_heads * head_dim;
+        let row = |position: usize| -> Vec<f32> {
+            (0..kv_dim)
+                .map(|dim| ((position * 7 + dim * 3) % 19) as f32 * 0.1 - 0.9)
+                .collect()
+        };
+
+        let mut cache = KvCache::new(kv_heads, head_dim, false);
+        for position in 0..6 {
+            cache.append(&row(position));
+        }
+        // A window-4 layer after an attention span ending at 6: rows below
+        // 6+1-4 = 3 are dead.
+        cache.prune_after(4, 6);
+        assert_eq!(cache.len(), 6, "len stays the ABSOLUTE end");
+        assert_eq!(cache.start(), 3);
+        assert_eq!(cache.value_at(3, 0), row(3)[0]);
+        assert_eq!(cache.value_at(5, 2), row(5)[2]);
+        // Full-attention layers never prune.
+        let mut full = KvCache::new(kv_heads, head_dim, false);
+        for position in 0..6 {
+            full.append(&row(position));
+        }
+        full.prune_after(0, 6);
+        assert_eq!(full.start(), 0);
+
+        // Truncate above the floor: the live span [3, 4) survives.
+        cache.truncate(4);
+        assert_eq!(cache.len(), 4);
+        assert_eq!(cache.value_at(3, 1), row(3)[1]);
+
+        // Truncate BELOW the floor: every retained row is dead — collapse.
+        cache.truncate(2);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.start(), 2);
+        // The next append restarts at the truncated position, bit-equivalent
+        // to a fresh append.
+        cache.append(&row(2));
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.value_at(2, 0), row(2)[0]);
+
+        // Compaction: the dead front drains in batches once it crosses the
+        // threshold, and the row-offset identity keeps reads aligned.
+        let mut comp = KvCache::new(kv_heads, head_dim, false);
+        for position in 0..300 {
+            comp.append(&row(position));
+            comp.prune_after(4, position + 1);
+        }
+        assert_eq!(comp.len(), 300);
+        assert_eq!(comp.start(), 297);
+        // The drain is batched: it fired once at dead = 256 (start = 256),
+        // then the remaining 41 dead rows wait for the next batch — the
+        // amortization is the point.
+        assert_eq!(comp.skip, 256);
+        assert_eq!(comp.start() - comp.skip, 41);
+        assert_eq!(comp.value_at(299, 0), row(299)[0]);
+        // The live span never exceeds window + the compaction threshold.
+        let stored_rows = match &comp.storage {
+            KvStorage::F32(values) => values.len() / kv_dim,
+            KvStorage::Q8 { .. } => unreachable!(),
+        };
+        assert!(stored_rows <= 4 + 256, "stored rows {stored_rows}");
+    }
+
     /// Q8 KV cache round trip: per-head int8 quantization stays within half a
     /// code step, and snapshot layers restore bit-for-bit into another Q8
     /// cache (or convert losslessly into f32).
@@ -4947,7 +5248,7 @@ mod tests {
 
         let layer = q8_cache.q8_layer().expect("Q8 cache must snapshot Q8");
         let mut restored_q8 = KvCache::new(kv_heads, head_dim, true);
-        restored_q8.restore_q8(&layer, 3);
+        restored_q8.restore_q8(&layer, 3, 0);
         assert_eq!(restored_q8.len(), 3);
         for position in 0..3 {
             for dim in 0..kv_dim {
@@ -4959,7 +5260,7 @@ mod tests {
         }
 
         let mut restored_f32 = KvCache::new(kv_heads, head_dim, false);
-        restored_f32.restore_q8(&layer, rows.len());
+        restored_f32.restore_q8(&layer, rows.len(), 0);
         for position in 0..rows.len() {
             for dim in 0..kv_dim {
                 assert!(
@@ -4971,7 +5272,7 @@ mod tests {
 
         let values = f32_cache.f32_values().unwrap().to_vec();
         let mut q8_from_f32 = KvCache::new(kv_heads, head_dim, true);
-        q8_from_f32.restore_f32(&values, rows.len());
+        q8_from_f32.restore_f32(&values, rows.len(), 0);
         assert_eq!(q8_from_f32.len(), rows.len());
         assert_eq!(
             q8_from_f32.value_at(4, 7),
@@ -5055,6 +5356,7 @@ mod tests {
                 &q,
                 cache_len,
                 window_start,
+                0,
                 kv_dim,
                 head_group,
                 head_dim,
@@ -5074,6 +5376,7 @@ mod tests {
                 &q,
                 cache_len,
                 window_start,
+                0,
                 kv_dim,
                 kv_heads,
                 head_group,
@@ -5186,6 +5489,7 @@ mod attention_bench {
                             q_row,
                             visible,
                             0,
+                            0,
                             kv_dim,
                             head_group,
                             head_dim,
@@ -5215,6 +5519,8 @@ mod attention_bench {
                 OpsToolbox::attention_rows_online_f32(
                     &keys,
                     &values,
+                    0,
+                    0,
                     0,
                     chunk_offset,
                     chunk_rows,

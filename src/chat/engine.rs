@@ -584,6 +584,11 @@ struct PrefixCacheEntry {
     snapshot: Arc<KvSnapshot>,
     /// Snapshot size in bytes, kept for the eviction budget.
     bytes: usize,
+    /// The smallest reuse point the snapshot honors (the pruned window
+    /// layers' floor; 0 = any). A partial reuse below it would read rows the
+    /// snapshot does not carry, so the hit is suppressed and the prompt
+    /// re-prefills — the output stays correct, only slower.
+    min_restore_keep: usize,
 }
 
 /// At most this many recent prompts are cached.
@@ -613,6 +618,7 @@ impl PrefixCache {
                 .count()
                 .min(prompt.len().saturating_sub(1));
             if shared >= PREFIX_MIN_REUSE_POSITIONS
+                && shared >= entry.min_restore_keep
                 && best.is_none_or(|(best_shared, _)| shared > best_shared)
             {
                 best = Some((shared, index));
@@ -629,10 +635,12 @@ impl PrefixCache {
     /// least-recently-used entries until both budgets hold.
     fn insert(&mut self, tokens: Vec<u32>, snapshot: KvSnapshot) {
         let bytes = snapshot.storage_bytes();
+        let min_restore_keep = snapshot.min_restore_keep;
         self.entries.push_back(PrefixCacheEntry {
             tokens,
             snapshot: Arc::new(snapshot),
             bytes,
+            min_restore_keep,
         });
         let mut total: usize = self.entries.iter().map(|entry| entry.bytes).sum();
         while self.entries.len() > PREFIX_CACHE_MAX_ENTRIES
@@ -3969,6 +3977,8 @@ mod prefix_cache_tests {
     fn snapshot(positions: usize, layers: usize) -> KvSnapshot {
         KvSnapshot {
             positions,
+            starts: vec![0; layers],
+            min_restore_keep: 0,
             kv_k: (0..layers)
                 .map(|layer| {
                     (0..positions * 4)
@@ -4005,9 +4015,12 @@ mod prefix_cache_tests {
         };
         let snapshot = KvSnapshot {
             positions: 2,
+            starts: vec![0],
+            min_restore_keep: 0,
             kv_k: Vec::new(),
             kv_v: Vec::new(),
             q8: Some(crate::chat::registry::QuantizedKvSnapshot {
+                starts: vec![0],
                 kv_k: vec![layer()],
                 kv_v: vec![layer()],
             }),

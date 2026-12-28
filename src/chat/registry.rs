@@ -54,7 +54,18 @@ pub(crate) type PromptRenderer = fn(&[super::ChatMessage], Option<&str>) -> Stri
 pub(crate) struct KvSnapshot {
     /// Number of absolute positions the captured rows cover.
     pub(crate) positions: usize,
-    /// Per-layer key rows, backend-native layout (f32 storage).
+    /// Per-layer absolute position of the oldest captured row. Full-attention
+    /// layers (and unpruned window layers) capture 0; a pruned sliding-window
+    /// layer captures its live floor — the rows below it are dead (never read
+    /// again) and are not carried.
+    pub(crate) starts: Vec<usize>,
+    /// The smallest `positions` any valid restore may request: below it, a
+    /// pruned window layer's continuation would read rows the snapshot does
+    /// not carry. 0 when every layer captured from position 0 (f32-only
+    /// models, short prefills). The prefix cache filters its hits with this.
+    pub(crate) min_restore_keep: usize,
+    /// Per-layer key rows, backend-native layout (f32 storage) — the LIVE
+    /// span `[starts[layer], positions)` per layer.
     pub(crate) kv_k: Vec<Vec<f32>>,
     /// Per-layer value rows, backend-native layout (f32 storage).
     pub(crate) kv_v: Vec<Vec<f32>>,
@@ -63,8 +74,11 @@ pub(crate) struct KvSnapshot {
 }
 
 /// Q8 KV storage captured for every layer: one int8 code per element plus
-/// one f32 scale per `(position, kv_head)`.
+/// one f32 scale per `(position, kv_head)`. Rows are the LIVE span
+/// `[starts[layer], positions)` per layer, mirroring the f32 snapshot.
 pub(crate) struct QuantizedKvSnapshot {
+    /// Per-layer absolute position of the oldest captured row.
+    pub(crate) starts: Vec<usize>,
     /// Per-layer key rows.
     pub(crate) kv_k: Vec<QuantizedKvLayer>,
     /// Per-layer value rows.
