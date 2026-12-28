@@ -1447,6 +1447,58 @@ mod forward_tests {
         assert_eq!(refused.ctx.kv_len(0), 0, "a refused restore clears nothing");
     }
 
+    /// The pruning effect, as a CI-readable measurement: a hybrid model
+    /// (window layers interleaved with full layers) runs a 4k context, and
+    /// the test prints the per-layer-class KV accounting — the rows the
+    /// cache WOULD hold unpruned (the absolute length) vs the rows it DOES
+    /// hold — and pins the invariant. The win is deterministic memory, not
+    /// timing, so this is honest on shared CI runners.
+    #[test]
+    fn window_pruning_effect_measurement() {
+        let fixture = Fixture::new("window_prune_effect", FeedForward::Dense, true);
+        let window = 256usize;
+        let tokens: Vec<u32> = (0..4096).map(|i| (i % 31) as u32).collect();
+        let row_bytes = 8 * std::mem::size_of::<f32>(); // kv_heads 2 x head_dim 4
+        let compact = ops::KV_PRUNE_COMPACT_POSITIONS;
+
+        // The pruned build: a window-256 layer over the 4k context.
+        let mut pruned = LlamaNative::with_store(dense_config(window), Arc::clone(&fixture.store));
+        let logits = pruned.forward(&tokens, 0).unwrap();
+        assert!(logits.iter().all(|value| value.is_finite()));
+        let len = pruned.ctx.kv_len(0);
+        let stored = pruned.ctx.kv_stored_rows(0);
+
+        // The control: the SAME build with the window wide enough that no
+        // row ever dies (floor saturates at 0) — what the cache held before
+        // the pruning existed.
+        let mut control = LlamaNative::with_store(dense_config(0), Arc::clone(&fixture.store));
+        let logits_full = control.forward(&tokens, 0).unwrap();
+        assert!(logits_full.iter().all(|value| value.is_finite()));
+        let control_stored = control.ctx.kv_stored_rows(0);
+        assert_eq!(control_stored, len, "the control never prunes");
+
+        let shed = 100.0 - 100.0 * stored as f64 / len as f64;
+        eprintln!();
+        eprintln!(
+            "=== window-pruning effect: context {len}, window {window}, f32, kv_dim 8 ==="
+        );
+        eprintln!(
+            "before (window=0): {control_stored} rows = {} KB",
+            control_stored * row_bytes / 1024
+        );
+        eprintln!(
+            "after  (window={window}): {stored} rows  = {} KB  ({shed:.1}% shed, {:.2}x smaller)",
+            stored * row_bytes / 1024,
+            control_stored as f64 / stored as f64
+        );
+        eprintln!("(the Q8 KV default halves these bytes again — the ratio above is the pruning's own)");
+        assert!(
+            stored <= window + compact + 1,
+            "window layer: stored {stored} rows exceeds window+threshold"
+        );
+        assert!(shed > 80.0, "the shed ratio regressed: {shed:.1}%");
+    }
+
     /// Parameter chain for the sparse/MoE fields: config first, then the units
     /// manifest, and a sparse manifest without `num_experts_per_tok` fails
     /// loudly instead of silently taking the dense feed-forward path.

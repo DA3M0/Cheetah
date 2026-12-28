@@ -2539,7 +2539,7 @@ pub(crate) struct KvCache {
 /// Dead rows accumulate to this many positions before one batched `drain`
 /// reclaims them (the per-append memmove of an eager drain would cost
 /// O(window) per token per layer).
-const KV_PRUNE_COMPACT_POSITIONS: usize = 256;
+pub(crate) const KV_PRUNE_COMPACT_POSITIONS: usize = 256;
 
 impl KvCache {
     /// Empty cache in the requested storage precision.
@@ -2790,6 +2790,17 @@ impl KvCache {
             }
             KvStorage::F32(_) => None,
         }
+    }
+
+    /// Rows actually held in storage (the live span plus the not-yet-drained
+    /// dead front) — the pruning measurement's "after" number.
+    #[cfg(test)]
+    pub(crate) fn stored_rows(&self) -> usize {
+        let elements = match &self.storage {
+            KvStorage::F32(values) => values.len(),
+            KvStorage::Q8 { codes, .. } => codes.len(),
+        };
+        elements / self.kv_dim.max(1)
     }
 
     /// One dequantized value (tests/diagnostics). `position` is ABSOLUTE;
@@ -4232,6 +4243,13 @@ impl OpsToolbox {
     #[cfg(test)]
     pub(crate) fn kv_len(&self, layer: usize) -> usize {
         self.kv_k[layer].len()
+    }
+
+    /// Rows actually held by one layer's cache (the pruning measurement's
+    /// "after" number; test/diagnostics view).
+    #[cfg(test)]
+    pub(crate) fn kv_stored_rows(&self, layer: usize) -> usize {
+        self.kv_k[layer].stored_rows()
     }
 
     /// Captures the current KV state (all layers, all stored positions) for
