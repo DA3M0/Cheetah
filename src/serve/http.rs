@@ -50,6 +50,16 @@ pub(crate) struct ServerState {
     /// admit against the same remaining budget). Held across the slow
     /// load — admin loads queue up, inference is unaffected.
     pub(crate) load_lock: std::sync::Mutex<()>,
+    /// The tenant-concurrency switch (2.1.0, default off): ON lets
+    /// different-backend tenants generate concurrently (the conflict
+    /// matrix in the queue); OFF = the 2.0.0 global serialization.
+    pub(crate) tenant_concurrency: bool,
+    /// The fairness guard's host-affinity condition: concurrency for a
+    /// CPU-backend tenant is admitted only when the host has spare cores
+    /// beyond the CPU tenant's thread budget + the GPU dispatch reserve
+    /// (computed once at startup; the 2026-12-28 measurement bounds the
+    /// CPU tenant's tax where it passes).
+    pub(crate) cpu_concurrency_allowed: bool,
     pub(crate) default_options: ChatOptions,
     /// The default tenant (the first --model): requests without an
     /// explicit model field route here.
@@ -67,6 +77,30 @@ impl ServerState {
     /// goes to the default tenant (the first --model); a name must match a
     /// loaded tenant exactly, erroring with the available list. Returns
     /// the engine and the tenant id (the response `model` field's value).
+    /// The backend tag a generation carries into the queue: Some(backend)
+    /// under the tenant-concurrency switch (the CPU class additionally
+    /// requires the host-affinity condition — the fairness guard), None
+    /// otherwise (the 2.0.0 serial semantics, bit-identical queue).
+    pub(crate) fn generation_backend_tag(&self, model_id: &str) -> Option<String> {
+        if !self.tenant_concurrency {
+            return None;
+        }
+        let engines = self.engines.read().expect("the tenant registry lock");
+        self.tag_from_backend(engines.get(model_id).map(|entry| entry.backend.clone()))
+    }
+
+    /// Applies the switch + the CPU fairness guard to a backend value.
+    pub(crate) fn tag_from_backend(&self, backend: Option<String>) -> Option<String> {
+        if !self.tenant_concurrency {
+            return None;
+        }
+        let backend = backend?;
+        if backend == "cpu" && !self.cpu_concurrency_allowed {
+            return None;
+        }
+        Some(backend)
+    }
+
     pub(crate) fn route(
         &self,
         model: Option<&str>,
@@ -591,6 +625,7 @@ async fn handle_chat_completions(
         Ok((engine, model_id)) => (engine, model_id),
         Err((status, message)) => return error_response(status.as_u16(), &message),
     };
+    let backend_tag = state.generation_backend_tag(&model_id);
     let mut tool_choice = match resolve_tool_choice(&api_request.tools, &api_request.tool_choice) {
         Ok(choice) => choice,
         Err(error) => return error_response(error.status, &error.message),
@@ -682,7 +717,7 @@ async fn handle_chat_completions(
             // message or the fully-assembled `tool_calls` array — never
             // fragments of an agentic round.
             tokio::task::spawn_blocking(move || {
-                let guard = generation_ticket.acquire();
+                let guard = generation_ticket.acquire_as(backend_tag.clone());
                 let mut buffer = NullSink;
                 let result = generate_tool_chat(
                     &gen_engine,
@@ -745,7 +780,7 @@ async fn handle_chat_completions(
             return response;
         }
         let generation = tokio::task::spawn_blocking(move || {
-            let guard = generation_ticket.acquire();
+            let guard = generation_ticket.acquire_as(backend_tag.clone());
             let mut sink = NullSink;
             generate_tool_chat(&gen_engine, &gen_state, guard, generation_input, &mut sink)
         })
@@ -808,7 +843,7 @@ async fn handle_chat_completions(
         let queue_started = Instant::now();
         let request_total_ms = arrived.elapsed().as_millis();
         tokio::task::spawn_blocking(move || {
-            let guard = generation_ticket.acquire();
+            let guard = generation_ticket.acquire_as(backend_tag.clone());
             let queue_wait_ms = queue_started.elapsed().as_millis();
             let acquired_at = Instant::now();
             let mut sink =
@@ -869,7 +904,7 @@ async fn handle_chat_completions(
         let gen_engine = Arc::clone(&engine);
         let gen_state = Arc::clone(&state);
         let generation = tokio::task::spawn_blocking(move || {
-            let guard = generation_ticket.acquire();
+            let guard = generation_ticket.acquire_as(backend_tag.clone());
             let queue_wait_ms = queue_started.elapsed().as_millis();
             let mut sink = NullSink;
             let result = generate_chat(
@@ -1186,6 +1221,7 @@ async fn handle_completions(
         Ok((engine, model_id)) => (engine, model_id),
         Err((status, message)) => return error_response(status.as_u16(), &message),
     };
+    let backend_tag = state.generation_backend_tag(&model_id);
     if api_request.stream {
         return error_response(
             400,
@@ -1215,7 +1251,7 @@ async fn handle_completions(
     let spawn_engine = Arc::clone(&engine);
     let generation =
         tokio::task::spawn_blocking(move || -> Result<(Generation, ChatOptions), String> {
-            let guard = generation_ticket.acquire();
+            let guard = generation_ticket.acquire_as(backend_tag.clone());
             let mut messages = vec![message];
             let (tokens, _) =
                 spawn_engine.prepare(&mut messages, system.as_deref(), options.max_tokens)?;
@@ -1289,8 +1325,10 @@ async fn handle_mcp(
     let response = tokio::task::spawn_blocking(move || {
         let engines_guard = state.engines.read().expect("the tenant registry lock");
         let default_engine = &engines_guard[&state.model_id].engine;
+        let backend_tag =
+            state.tag_from_backend(Some(engines_guard[&state.model_id].backend.clone()));
         let mut mcp_state =
-            super::mcp::McpServeState::new(default_engine, &state, generation_ticket);
+            super::mcp::McpServeState::new(default_engine, &state, generation_ticket, backend_tag);
         super::mcp::handle_request(&message, &mut mcp_state)
     })
     .await

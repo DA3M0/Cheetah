@@ -33,6 +33,10 @@ pub(crate) fn parse_error_response(error: &serde_json::Error) -> Value {
 /// when a tool call actually generates, so `tools/list` never holds a slot).
 pub(crate) struct McpServeState<'a> {
     engine: &'a Engine,
+    /// The tenant's backend tag (the heterogeneous companion): the
+    /// generation acquires the queue slot under it, so different-device
+    /// tenants share the window under the switch.
+    backend: Option<String>,
     default_options: &'a ChatOptions,
     mcp: Option<&'a Arc<crate::mcp::McpRegistry>>,
     ticket: Option<QueueTicket>,
@@ -48,9 +52,11 @@ impl<'a> McpServeState<'a> {
         engine: &'a Engine,
         state: &'a super::http::ServerState,
         ticket: QueueTicket,
+        backend: Option<String>,
     ) -> Self {
         Self {
             engine,
+            backend,
             default_options: &state.default_options,
             mcp: state.mcp.as_ref(),
             ticket: Some(ticket),
@@ -65,7 +71,10 @@ impl<'a> McpServeState<'a> {
         messages: Vec<ChatMessage>,
         options: &ChatOptions,
     ) -> Result<String, String> {
-        let _guard = self.ticket.take().map(QueueTicket::acquire);
+        let _guard = self
+            .ticket
+            .take()
+            .map(|ticket| ticket.acquire_as(self.backend.clone()));
 
         // When MCP servers are connected, the agentic loop runs (the model
         // calls MCP tools server-side and the results feed back) — the same

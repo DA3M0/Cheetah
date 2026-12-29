@@ -8,24 +8,40 @@ struct QueueState {
     serving: u64,
     active: usize,
     cancelled: BTreeSet<u64>,
+    /// The active generations per backend — tracked only under the
+    /// tenant-concurrency switch (the conflict matrix's input).
+    active_backends: std::collections::HashMap<String, usize>,
 }
 
 pub(crate) struct FifoQueue {
     state: Mutex<QueueState>,
     changed: Condvar,
     max_active: NonZeroUsize,
+    /// The tenant-concurrency switch (2.1.0): when ON, a generation whose
+    /// backend differs from every ACTIVE generation may run in parallel
+    /// (the conflict matrix — different devices never contend for the same
+    /// compute resource, measured 2026-12-28); same-backend generations
+    /// serialize exactly as the 2.0.0 queue did. OFF = the backend tag is
+    /// ignored entirely and the queue is the historical global FIFO.
+    resource_aware: bool,
 }
 
 impl FifoQueue {
     /// Builds the concurrency-limited FIFO queue; a zero limit is rejected
     /// (at least one generation must be able to run).
     pub(crate) fn new(max_active: usize) -> Result<Self, String> {
+        Self::with_mode(max_active, false)
+    }
+
+    /// Builds the queue with the tenant-concurrency switch.
+    pub(crate) fn with_mode(max_active: usize, resource_aware: bool) -> Result<Self, String> {
         let max_active = NonZeroUsize::new(max_active)
             .ok_or_else(|| "Maximum concurrent generations must be greater than 0.".to_string())?;
         Ok(Self {
             state: Mutex::new(QueueState::default()),
             changed: Condvar::new(),
             max_active,
+            resource_aware,
         })
     }
 
@@ -42,20 +58,31 @@ impl FifoQueue {
         }
     }
 
-    /// Blocks until the ticket is at the head AND an active slot is free.
+    /// Blocks until the ticket is at the head AND an active slot is free
+    /// AND (under the switch) no active generation holds the same backend.
     /// Cancelled tickets are skipped only when they reach the head, so later
     /// requests can never jump the queue; every state change wakes all waiters.
-    fn acquire(self: &Arc<Self>, mut ticket: QueueTicket) -> QueueGuard {
+    fn acquire_inner(
+        self: &Arc<Self>,
+        mut ticket: QueueTicket,
+        backend: Option<String>,
+    ) -> QueueGuard {
         let mut state = self.lock_state();
         // Ticket order preserves FIFO fairness while active tracks the configured parallelism limit.
         // 票号顺序保证 FIFO 公平性，active 则记录当前并行推理数量。
-        while state.serving != ticket.number || state.active >= self.max_active.get() {
+        while state.serving != ticket.number
+            || state.active >= self.max_active.get()
+            || self.backend_blocked(&state, &backend)
+        {
             state = self
                 .changed
                 .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
         state.active += 1;
+        if let Some(backend) = &backend {
+            *state.active_backends.entry(backend.clone()).or_insert(0) += 1;
+        }
         state.serving = state.serving.wrapping_add(1);
         advance_cancelled(&mut state);
         ticket.acquired = true;
@@ -63,7 +90,19 @@ impl FifoQueue {
         self.changed.notify_all();
         QueueGuard {
             queue: Arc::clone(self),
+            backend,
         }
+    }
+
+    /// The conflict matrix at acquire time: under the switch, a generation
+    /// waits while another active generation holds its backend (same-device
+    /// tenants serialize — different devices never contend for the same
+    /// compute resource).
+    fn backend_blocked(&self, state: &QueueState, backend: &Option<String>) -> bool {
+        self.resource_aware
+            && backend
+                .as_ref()
+                .is_some_and(|backend| state.active_backends.get(backend).copied().unwrap_or(0) > 0)
     }
 
     /// Marks a ticket cancelled — a head ticket advances immediately, others
@@ -105,10 +144,12 @@ pub(crate) struct QueueTicket {
 
 impl QueueTicket {
     /// Consumes the ticket into a queue guard — the point where the request
-    /// starts holding one active generation slot.
-    pub(crate) fn acquire(self) -> QueueGuard {
+    /// starts holding one active generation slot. None = the historical
+    /// serial semantics (the switch ignores the tag entirely); a Some
+    /// backend opts into the conflict matrix under the switch.
+    pub(crate) fn acquire_as(self, backend: Option<String>) -> QueueGuard {
         let queue = Arc::clone(&self.queue);
-        queue.acquire(self)
+        queue.acquire_inner(self, backend)
     }
 }
 
@@ -124,13 +165,23 @@ impl Drop for QueueTicket {
 
 pub(crate) struct QueueGuard {
     queue: Arc<FifoQueue>,
+    backend: Option<String>,
 }
 
 impl Drop for QueueGuard {
-    /// Releases one active slot and wakes the waiters.
+    /// Releases one active slot (and the backend's conflict-matrix entry)
+    /// and wakes the waiters.
     fn drop(&mut self) {
         let mut state = self.queue.lock_state();
         state.active -= 1;
+        if let Some(backend) = &self.backend {
+            if let Some(count) = state.active_backends.get_mut(backend) {
+                *count -= 1;
+                if *count == 0 {
+                    state.active_backends.remove(backend);
+                }
+            }
+        }
         self.queue.changed.notify_all();
     }
 }
@@ -152,7 +203,7 @@ mod tests {
     fn serves_waiters_in_ticket_order() {
         let queue = Arc::new(FifoQueue::default());
         let first = queue.enqueue();
-        let first_guard = first.acquire();
+        let first_guard = first.acquire_as(None);
         let second = queue.enqueue();
         let third = queue.enqueue();
         let (tx, rx) = mpsc::channel();
@@ -160,11 +211,11 @@ mod tests {
         std::thread::scope(|scope| {
             let second_tx = tx.clone();
             scope.spawn(move || {
-                let _guard = second.acquire();
+                let _guard = second.acquire_as(None);
                 second_tx.send(2).unwrap();
             });
             scope.spawn(move || {
-                let _guard = third.acquire();
+                let _guard = third.acquire_as(None);
                 tx.send(3).unwrap();
             });
             drop(first_guard);
@@ -181,15 +232,15 @@ mod tests {
         let third = queue.enqueue();
         drop(cancelled);
 
-        drop(first.acquire());
-        drop(third.acquire());
+        drop(first.acquire_as(None));
+        drop(third.acquire_as(None));
     }
 
     #[test]
     fn permits_only_the_configured_number_of_active_tickets() {
         let queue = Arc::new(FifoQueue::new(2).unwrap());
-        let first_guard = queue.enqueue().acquire();
-        let second_guard = queue.enqueue().acquire();
+        let first_guard = queue.enqueue().acquire_as(None);
+        let second_guard = queue.enqueue().acquire_as(None);
         let third = queue.enqueue();
         let (started_tx, started_rx) = mpsc::channel();
         let (acquired_tx, acquired_rx) = mpsc::channel();
@@ -197,7 +248,7 @@ mod tests {
         std::thread::scope(|scope| {
             let worker = scope.spawn(move || {
                 started_tx.send(()).unwrap();
-                let _guard = third.acquire();
+                let _guard = third.acquire_as(None);
                 acquired_tx.send(()).unwrap();
             });
             started_rx.recv().unwrap();
@@ -208,6 +259,73 @@ mod tests {
                 .recv_timeout(Duration::from_secs(1))
                 .expect("the third ticket should acquire the released slot");
             drop(second_guard);
+            worker.join().unwrap();
+        });
+    }
+
+    /// The conflict matrix under the switch: two same-backend tenants
+    /// serialize even when a permit is free (the resource they'd contend
+    /// for is the same); the release unblocks the waiter.
+    #[test]
+    fn same_backend_serializes_under_the_switch() {
+        let queue = Arc::new(FifoQueue::with_mode(2, true).unwrap());
+        let first_guard = queue.enqueue().acquire_as(Some("vulkan".into()));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                started_tx.send(()).unwrap();
+                let _guard = queue.enqueue().acquire_as(Some("vulkan".into()));
+                acquired_tx.send(()).unwrap();
+            });
+            started_rx.recv().unwrap();
+            // A free permit exists (max 2, one active) — the same backend
+            // blocks anyway.
+            assert!(acquired_rx.recv_timeout(Duration::from_millis(50)).is_err());
+            drop(first_guard);
+            acquired_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("the release unblocks the same-backend waiter");
+            worker.join().unwrap();
+        });
+    }
+
+    /// Different-backend tenants share the window: both acquire with a
+    /// free permit, no serialization (the measured-zero-interference
+    /// property, encoded).
+    #[test]
+    fn different_backends_share_the_window() {
+        let queue = Arc::new(FifoQueue::with_mode(2, true).unwrap());
+        let first_guard = queue.enqueue().acquire_as(Some("vulkan".into()));
+        let second_guard = queue.enqueue().acquire_as(Some("cpu".into()));
+        // Both hold slots simultaneously — no drop needed to prove it.
+        drop(first_guard);
+        drop(second_guard);
+    }
+
+    /// Switch off: the backend tag is ignored — the historical global FIFO
+    /// (max_active caps everything, backends never bypass).
+    #[test]
+    fn switch_off_keeps_the_global_fifo() {
+        let queue = Arc::new(FifoQueue::with_mode(1, false).unwrap());
+        let first_guard = queue.enqueue().acquire_as(Some("vulkan".into()));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                started_tx.send(()).unwrap();
+                let _guard = queue.enqueue().acquire_as(Some("cpu".into()));
+                acquired_tx.send(()).unwrap();
+            });
+            started_rx.recv().unwrap();
+            // A DIFFERENT backend still waits: the switch is off.
+            assert!(acquired_rx.recv_timeout(Duration::from_millis(50)).is_err());
+            drop(first_guard);
+            acquired_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("the release unblocks the waiter");
             worker.join().unwrap();
         });
     }

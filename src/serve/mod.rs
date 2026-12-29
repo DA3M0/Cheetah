@@ -96,10 +96,17 @@ pub fn serve(
         engines: std::sync::RwLock::new(engines),
         model_dir: options.model_dir.clone(),
         load_lock: std::sync::Mutex::new(()),
+        tenant_concurrency: options.tenant_concurrency,
+        cpu_concurrency_allowed: std::thread::available_parallelism()
+            .map(|cores| cores.get() > chat_options.threads.unwrap_or(0) + 2)
+            .unwrap_or(false),
         default_options: chat_options,
         model_id: primary_id,
         api_key: api_key.clone(),
-        generation_queue: Arc::new(queue::FifoQueue::new(options.max_concurrent_generations)?),
+        generation_queue: Arc::new(queue::FifoQueue::with_mode(
+            options.max_concurrent_generations,
+            options.tenant_concurrency,
+        )?),
         created,
         mcp: mcp.map(std::sync::Arc::new),
     });

@@ -387,8 +387,12 @@ pub fn merge_export(
         );
     }
 
-    std::fs::create_dir_all(output_dir)
-        .map_err(|error| format!("LoRA merge: cannot create '{}': {error}", output_dir.display()))?;
+    std::fs::create_dir_all(output_dir).map_err(|error| {
+        format!(
+            "LoRA merge: cannot create '{}': {error}",
+            output_dir.display()
+        )
+    })?;
 
     // Group the adapted units per shard, then walk the source directory:
     // shards with adapted units are copied AND patched; every other file
@@ -416,10 +420,17 @@ pub fn merge_export(
         merged_units: &mut Vec<MergedUnit>,
     ) -> Result<(), String> {
         std::fs::create_dir_all(target_dir).map_err(|error| {
-            format!("LoRA merge: cannot create '{}': {error}", target_dir.display())
+            format!(
+                "LoRA merge: cannot create '{}': {error}",
+                target_dir.display()
+            )
         })?;
-        let entries = std::fs::read_dir(source_dir)
-            .map_err(|error| format!("LoRA merge: cannot read '{}': {error}", source_dir.display()))?;
+        let entries = std::fs::read_dir(source_dir).map_err(|error| {
+            format!(
+                "LoRA merge: cannot read '{}': {error}",
+                source_dir.display()
+            )
+        })?;
         for entry in entries {
             let entry = entry.map_err(|error| format!("LoRA merge: {error}"))?;
             let source = entry.path();
@@ -707,7 +718,11 @@ mod tests {
         // The store's weights convention: the shards live under
         // .cheetah/weights/ (store.rs's resolution) — the fixture mirrors it.
         std::fs::create_dir_all(base.join(".cheetah").join("weights")).unwrap();
-        std::fs::write(base.join(".cheetah/weights/model-00001.safetensors"), &shard).unwrap();
+        std::fs::write(
+            base.join(".cheetah/weights/model-00001.safetensors"),
+            &shard,
+        )
+        .unwrap();
         let units = serde_json::json!([
             {
                 "unit_id": "model.layers.0.self_attn.q_proj.weight",
@@ -731,18 +746,20 @@ mod tests {
 
         let report = merge_export(&base, &adapter_dir, &out).unwrap();
         assert_eq!(report.merged_units.len(), 1);
-        assert_eq!(report.merged_units[0].unit_id, "model.layers.0.self_attn.q_proj.weight");
+        assert_eq!(
+            report.merged_units[0].unit_id,
+            "model.layers.0.self_attn.q_proj.weight"
+        );
         assert_eq!(report.untouched_units, 1);
 
         // The adapted unit carries w + scale·B·A (scale 2.0); recompute the
         // expectation through the same pure math.
         let set = AdapterSet::open(&adapter_dir).unwrap();
-        let branch = set
-            .get("model.layers.0.self_attn.q_proj.weight")
-            .unwrap();
+        let branch = set.get("model.layers.0.self_attn.q_proj.weight").unwrap();
         let mut expected = q.clone();
         merge_weight(&mut expected, branch);
-        let merged_bytes = std::fs::read(out.join(".cheetah/weights/model-00001.safetensors")).unwrap();
+        let merged_bytes =
+            std::fs::read(out.join(".cheetah/weights/model-00001.safetensors")).unwrap();
         for (index, value) in expected.iter().enumerate() {
             let got = f32::from_le_bytes([
                 merged_bytes[index * 4],

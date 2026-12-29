@@ -414,10 +414,10 @@ fn run_merge_command(args: &[String]) -> Result<(), RunError> {
         }
         index += 1;
     }
-    let model_dir = model_dir
-        .ok_or_else(|| RunError::usage("merge requires the prepared model directory."))?;
-    let adapter_dir = adapter_dir
-        .ok_or_else(|| RunError::usage("merge requires --lora <adapter directory>."))?;
+    let model_dir =
+        model_dir.ok_or_else(|| RunError::usage("merge requires the prepared model directory."))?;
+    let adapter_dir =
+        adapter_dir.ok_or_else(|| RunError::usage("merge requires --lora <adapter directory>."))?;
     let output_dir = output_dir
         .ok_or_else(|| RunError::usage("merge requires --output <destination directory>."))?;
     let report = runtime(chat::merge_export(&model_dir, &adapter_dir, &output_dir))?;

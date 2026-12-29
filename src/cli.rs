@@ -63,6 +63,10 @@ pub struct ServeOptions {
     pub max_concurrent_generations: usize,
     /// When true, print a freshly generated API key and enable auth.
     pub generate_key: bool,
+    /// The tenant-concurrency switch (2.1.0, default off): different-
+    /// backend tenants generate concurrently (the conflict matrix);
+    /// same-backend tenants serialize as always.
+    pub tenant_concurrency: bool,
     /// Explicit API key (`--api-key`); enables auth when set.
     pub api_key: Option<String>,
 }
@@ -79,6 +83,7 @@ impl Default for ServeOptions {
             port: 8080,
             max_concurrent_generations: 1,
             generate_key: false,
+            tenant_concurrency: false,
             api_key: None,
         }
     }
@@ -385,6 +390,14 @@ pub fn parse_serve_args(
                 serve.max_concurrent_generations =
                     parse_positive_option(args, index, "--max-concurrent-generations")?;
                 max_concurrent_generations_specified = true;
+            }
+            "--tenant-concurrency" => {
+                if serve.tenant_concurrency {
+                    return Err(RunError::usage(
+                        "--tenant-concurrency can only be specified once.",
+                    ));
+                }
+                serve.tenant_concurrency = true;
             }
             "--generate-key" => {
                 if serve.generate_key {
