@@ -216,6 +216,13 @@ def main():
 
     print(f"acceptance proxy (pre-train): {acceptance_proxy():.1%}")
 
+    # Keep-best early stopping: the head shipped at the end is the BEST
+    # proxy epoch, not necessarily the last — the 24-epoch control showed
+    # the held-out proxy DEGRADE with extra passes, so the last epoch can
+    # sit past the peak.
+    best_accuracy = -1.0
+    best_state = None
+
     for epoch in range(args.epochs):
         head.train()
         total_loss = 0.0
@@ -245,9 +252,19 @@ def main():
         if device.type == "mps":
             torch.mps.empty_cache()
         print(f"epoch {epoch + 1}/{args.epochs}: train loss {total_loss / max(1, batches):.4f}")
-        print(f"acceptance proxy (epoch {epoch + 1}): {acceptance_proxy():.1%}")
-    accuracy = acceptance_proxy()
-    print(f"acceptance proxy (final): {accuracy:.1%}")
+        epoch_accuracy = acceptance_proxy()
+        print(f"acceptance proxy (epoch {epoch + 1}): {epoch_accuracy:.1%}")
+        # Keep-best early stopping: the head saved at the end is the BEST
+        # proxy epoch, not necessarily the last — the 24-epoch control
+        # showed the held-out proxy DEGRADE with extra passes, so the last
+        # epoch can sit past the peak.
+        if epoch_accuracy > best_accuracy:
+            best_accuracy = epoch_accuracy
+            best_state = {key: value.detach().clone() for key, value in head.state_dict().items()}
+    if best_state is not None:
+        head.load_state_dict(best_state)
+    accuracy = best_accuracy
+    print(f"acceptance proxy (final): {accuracy:.1%} (the shipped checkpoint is the best epoch)")
 
     # The acceptance proxy: the head's argmax matching the target's argmax
     # on the held-out windows — the honest predictor of the runtime
