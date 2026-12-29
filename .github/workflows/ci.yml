@@ -162,7 +162,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build (the metal capability: the substrate compiles + links)
+      - name: "Build (the metal capability: the substrate compiles + links)"
         run: cargo build --release --features metal
 
   linux-image:
