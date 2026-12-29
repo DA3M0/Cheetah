@@ -196,6 +196,26 @@ def main():
 
     print("Training (the teacher is frozen; only the head learns)...")
     batch_size = args.batch
+    # The acceptance proxy: the head's argmax matching the target's argmax
+    # on the held-out windows — the honest predictor of the runtime
+    # acceptance length. Evaluated per epoch: the epoch-wise curve is the
+    # convergence data (the 24-epoch control showed the held-out proxy
+    # DEGRADE with passes on a small corpus — the curve distinguishes
+    # underfitting from memorization).
+    def acceptance_proxy() -> float:
+        head.eval()
+        correct = 0
+        total = 0
+        with torch.no_grad():
+            for start in range(0, len(eval_seqs), batch_size):
+                batch = eval_seqs[start:start + batch_size]
+                _, batch_correct, batch_total = run_batch(batch, train=False)
+                correct += batch_correct
+                total += batch_total
+        return correct / max(1, total)
+
+    print(f"acceptance proxy (pre-train): {acceptance_proxy():.1%}")
+
     for epoch in range(args.epochs):
         head.train()
         total_loss = 0.0
@@ -225,22 +245,18 @@ def main():
         if device.type == "mps":
             torch.mps.empty_cache()
         print(f"epoch {epoch + 1}/{args.epochs}: train loss {total_loss / max(1, batches):.4f}")
+        print(f"acceptance proxy (epoch {epoch + 1}): {acceptance_proxy():.1%}")
+    accuracy = acceptance_proxy()
+    print(f"acceptance proxy (final): {accuracy:.1%}")
 
     # The acceptance proxy: the head's argmax matching the target's argmax
     # on the held-out windows — the honest predictor of the runtime
     # acceptance length (the real number measures in cheetah via
-    # CHEETAH_SPEC_STATS after a real head trains).
-    head.eval()
-    correct = 0
-    total = 0
-    with torch.no_grad():
-        for start in range(0, len(eval_seqs), batch_size):
-            batch = eval_seqs[start:start + batch_size]
-            _, batch_correct, batch_total = run_batch(batch, train=False)
-            correct += batch_correct
-            total += batch_total
-    accuracy = correct / max(1, total)
-    print(f"acceptance proxy: the head's argmax matches the teacher on {accuracy:.1%} of the held-out positions")
+    # CHEETAH_SPEC_STATS after a real head trains). Evaluated per epoch:
+    # the epoch-wise curve is the convergence data (the 24-epoch control
+    # showed the held-out proxy DEGRADE with passes on a small corpus —
+    # the curve distinguishes underfitting from memorization).
+
 
     os.makedirs(args.output, exist_ok=True)
     config = {
