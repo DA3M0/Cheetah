@@ -98,6 +98,7 @@ fn run(args: Vec<String>) -> Result<(), RunError> {
             runtime(serve::serve(serve_options, chat_options, &mcp_options))
         }
         "ppl" => run_ppl_command(&args[1..]),
+        "merge" => run_merge_command(&args[1..]),
         value if !value.starts_with('-') => {
             let (path, options, context_options, mcp_options) = cli::parse_chat_args(&args)?;
             run_chat(&path, options, context_options, mcp_options)
@@ -378,6 +379,69 @@ fn run_context_command(
 /// the standard engine load — device selection, Ant plan, and the
 /// quantization environment all apply, so the same command measures FP16
 /// vs Q8/Q4 by toggling `CHEETAH_QUANT_Q8`/`CHEETAH_QUANT_Q4`.
+/// `cheetah merge <model-dir> --lora <adapter-dir> -o <output-dir>`:
+/// bakes the adapter into a copy of the prepared model (the LoRA v1
+/// merge-style export) — the result loads as a standalone model dir.
+fn run_merge_command(args: &[String]) -> Result<(), RunError> {
+    let mut model_dir: Option<std::path::PathBuf> = None;
+    let mut adapter_dir: Option<std::path::PathBuf> = None;
+    let mut output_dir: Option<std::path::PathBuf> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--lora" => {
+                index += 1;
+                adapter_dir = Some(std::path::PathBuf::from(
+                    args.get(index)
+                        .ok_or_else(|| RunError::usage("--lora requires a directory."))?,
+                ));
+            }
+            "--output" | "-o" => {
+                index += 1;
+                output_dir = Some(std::path::PathBuf::from(
+                    args.get(index)
+                        .ok_or_else(|| RunError::usage("--output requires a directory."))?,
+                ));
+            }
+            value if !value.starts_with('-') => {
+                model_dir = Some(std::path::PathBuf::from(value));
+            }
+            other => {
+                return Err(RunError::usage(format!(
+                    "Unknown option '{other}' for merge. Run `cheetah help` for usage."
+                )));
+            }
+        }
+        index += 1;
+    }
+    let model_dir = model_dir
+        .ok_or_else(|| RunError::usage("merge requires the prepared model directory."))?;
+    let adapter_dir = adapter_dir
+        .ok_or_else(|| RunError::usage("merge requires --lora <adapter directory>."))?;
+    let output_dir = output_dir
+        .ok_or_else(|| RunError::usage("merge requires --output <destination directory>."))?;
+    let report = runtime(chat::merge_export(&model_dir, &adapter_dir, &output_dir))?;
+    println!(
+        "{}",
+        color::stdout(
+            &format!(
+                "merged {} unit(s) into '{}' ({} unit(s) untouched) — the output loads as a standalone model directory",
+                report.merged_units.len(),
+                report.output_dir.display(),
+                report.untouched_units
+            ),
+            color::Color::Green
+        )
+    );
+    for unit in &report.merged_units {
+        println!(
+            "  {} [{} × {} elements]",
+            unit.unit_id, unit.dtype, unit.elements
+        );
+    }
+    Ok(())
+}
+
 fn run_ppl_command(args: &[String]) -> Result<(), RunError> {
     let (path, options) = cli::parse_ppl_args(args)?;
     let settings = resolve_ant_settings(&path)?;
@@ -443,6 +507,7 @@ fn print_help() {
     cheetah load <model-path> [options]       Compatibility alias for inspect\n\
     cheetah init <source-dir> <destination-dir>  Prepare aligned static model shards\n\
     cheetah prepare <source-dir> <destination-dir>  Alias for init\n\
+    cheetah merge <model-dir> --lora <adapter-dir> -o <dir>  Bake a LoRA adapter into a copy of the prepared model\n\
     cheetah ppl <model-path> --corpus <file> [options]  Measure perplexity over a text corpus\n\
     cheetah context list [--context-dir <path>]  List saved contexts\n\
     cheetah context delete <name> [--context-dir <path>]  Delete a context\n\

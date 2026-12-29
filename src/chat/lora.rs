@@ -237,6 +237,222 @@ pub(crate) fn from_env() -> Option<AdapterSet> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// LoRA v1: the merge-style export (2.1.0 Wave 1 ③)
+// ---------------------------------------------------------------------------
+
+/// One merged unit's outcome (the report line).
+pub struct MergedUnit {
+    pub unit_id: String,
+    pub dtype: String,
+    pub elements: usize,
+}
+
+/// The merge-export report: what was baked in and where.
+pub struct MergeReport {
+    pub output_dir: std::path::PathBuf,
+    pub merged_units: Vec<MergedUnit>,
+    pub untouched_units: usize,
+}
+
+/// Decode one prepared-shard element (the store's exact widening: bf16 is
+/// the zero-cost exponent widening, f16 rides the `half` crate).
+fn decode_prepared(dtype: &str, bytes: &[u8]) -> Result<Vec<f32>, String> {
+    match dtype {
+        "F32" | "f32" => Ok(bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()),
+        "BF16" | "bf16" => Ok(bytes
+            .chunks_exact(2)
+            .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
+            .collect()),
+        "F16" | "f16" => Ok(bytes
+            .chunks_exact(2)
+            .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect()),
+        other => Err(format!("LoRA merge: unsupported prepared dtype '{other}'.")),
+    }
+}
+
+/// Encode f32 back into the unit's storage dtype (one rounding step — the
+/// same contract as init's storage write).
+fn encode_prepared(dtype: &str, values: &[f32]) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::with_capacity(values.len() * 2);
+    match dtype {
+        "F32" | "f32" => {
+            bytes.reserve(values.len() * 4);
+            for value in values {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        "BF16" | "bf16" => {
+            for value in values {
+                bytes.extend_from_slice(&half::bf16::from_f32(*value).to_bits().to_le_bytes());
+            }
+        }
+        "F16" | "f16" => {
+            for value in values {
+                bytes.extend_from_slice(&half::f16::from_f32(*value).to_bits().to_le_bytes());
+            }
+        }
+        other => return Err(format!("LoRA merge: unsupported prepared dtype '{other}'.")),
+    }
+    Ok(bytes)
+}
+
+/// The merge math (pure): `w += scale · B·A` in place — w is the base
+/// weight's f32 view `[out × in]` row-major; the branch carries B `[out ×
+/// r]` and A `[r × in]`. Unit-testable without files.
+pub fn merge_weight(w: &mut [f32], branch: &AdapterBranch) {
+    debug_assert_eq!(w.len(), branch.out_dim * branch.in_dim);
+    for out in 0..branch.out_dim {
+        let b_row = &branch.b[out * branch.r..(out + 1) * branch.r];
+        for k in 0..branch.r {
+            let b_ik = b_row[k] * branch.scale;
+            if b_ik == 0.0 {
+                continue;
+            }
+            let a_row = &branch.a[k * branch.in_dim..(k + 1) * branch.in_dim];
+            let w_row = &mut w[out * branch.in_dim..(out + 1) * branch.in_dim];
+            for (w_ij, a_kj) in w_row.iter_mut().zip(a_row) {
+                *w_ij += b_ik * a_kj;
+            }
+        }
+    }
+}
+
+/// The merge-style export (2.1.0 Wave 1 ③): bake the adapter into a COPY
+/// of the prepared model directory. The merged tensors keep their exact
+/// shapes, so the shard layout survives byte-for-byte — only the adapted
+/// units' byte ranges are patched; everything else copies verbatim, and
+/// the manifests stay valid without rewriting.
+///
+/// Guards: the output must not already exist; the base must be a prepared
+/// directory (the units manifest present); a branch whose dims disagree
+/// with the unit's shape is a loud error.
+pub fn merge_export(
+    model_dir: &Path,
+    adapter_dir: &Path,
+    output_dir: &Path,
+) -> Result<MergeReport, String> {
+    if output_dir.exists() {
+        return Err(format!(
+            "LoRA merge: the output directory '{}' already exists — remove it or choose another.",
+            output_dir.display()
+        ));
+    }
+    let manifest_path = model_dir.join("cheetah_units.json");
+    let manifest_bytes = std::fs::read(&manifest_path).map_err(|error| {
+        format!(
+            "LoRA merge: '{}' is not a prepared model directory ({}: {error}).",
+            model_dir.display(),
+            manifest_path.display()
+        )
+    })?;
+    let units: Vec<crate::ant::AntUnit> = serde_json::from_slice(&manifest_bytes)
+        .map_err(|error| format!("LoRA merge: invalid units manifest: {error}"))?;
+
+    let adapter = AdapterSet::open(adapter_dir)?;
+    let mut merged_units = Vec::new();
+    let mut untouched_units = 0usize;
+    // unit_id → (branch, shard file, offset, dtype) for the adapted set.
+    let mut adapted: HashMap<&str, (&AdapterBranch, &crate::ant::AntUnit)> = HashMap::new();
+    for unit in &units {
+        if let Some(branch) = adapter.get(&unit.unit_id) {
+            let (rows, cols) = match unit.shape.as_slice() {
+                [rows, cols] => (*rows as usize, *cols as usize),
+                other => {
+                    return Err(format!(
+                        "LoRA merge: unit '{}' has shape {other:?} — expected a 2-D projection.",
+                        unit.unit_id
+                    ));
+                }
+            };
+            if branch.out_dim != rows || branch.in_dim != cols {
+                return Err(format!(
+                    "LoRA merge: unit '{}' is {rows}×{cols} but the adapter carries {}×{}.",
+                    unit.unit_id, branch.out_dim, branch.in_dim
+                ));
+            }
+            adapted.insert(unit.unit_id.as_str(), (branch, unit));
+        } else {
+            untouched_units += 1;
+        }
+    }
+    if adapted.is_empty() {
+        return Err(
+            "LoRA merge: the adapter touches no unit in this model (the target modules and the units manifest share nothing)."
+                .into(),
+        );
+    }
+
+    std::fs::create_dir_all(output_dir)
+        .map_err(|error| format!("LoRA merge: cannot create '{}': {error}", output_dir.display()))?;
+
+    // Group the adapted units per shard, then walk the source directory:
+    // shards with adapted units are copied AND patched; every other file
+    // copies verbatim (the manifests stay byte-valid — the shapes and
+    // offsets are unchanged).
+    let mut per_shard: HashMap<&str, Vec<&&crate::ant::AntUnit>> = HashMap::new();
+    for (_, unit) in adapted.values() {
+        per_shard.entry(unit.source_file.as_str()).or_default().push(unit);
+    }
+
+    let entries = std::fs::read_dir(model_dir)
+        .map_err(|error| format!("LoRA merge: cannot read '{}': {error}", model_dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("LoRA merge: {error}"))?;
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        let source = entry.path();
+        if !source.is_file() {
+            continue;
+        }
+        let target = output_dir.join(&file_name);
+        let Some(units_in_shard) = per_shard.get(name.as_ref()) else {
+            std::fs::copy(&source, &target).map_err(|error| {
+                format!("LoRA merge: cannot copy '{}': {error}", source.display())
+            })?;
+            continue;
+        };
+        let mut bytes = std::fs::read(&source)
+            .map_err(|error| format!("LoRA merge: cannot read '{}': {error}", source.display()))?;
+        for unit in units_in_shard {
+            let branch = adapted[unit.unit_id.as_str()].0;
+            let offset = unit.source_offset as usize;
+            let len = unit.bytes as usize;
+            let (rows, cols) = (branch.out_dim, branch.in_dim);
+            let mut w = decode_prepared(&unit.dtype, &bytes[offset..offset + len])?;
+            if w.len() != rows * cols {
+                return Err(format!(
+                    "LoRA merge: unit '{}' declares {} elements but its byte range holds {}.",
+                    unit.unit_id,
+                    rows * cols,
+                    w.len()
+                ));
+            }
+            merge_weight(&mut w, branch);
+            let encoded = encode_prepared(&unit.dtype, &w)?;
+            bytes[offset..offset + len].copy_from_slice(&encoded);
+            merged_units.push(MergedUnit {
+                unit_id: unit.unit_id.clone(),
+                dtype: unit.dtype.clone(),
+                elements: rows * cols,
+            });
+        }
+        std::fs::write(&target, &bytes)
+            .map_err(|error| format!("LoRA merge: cannot write '{}': {error}", target.display()))?;
+    }
+
+    merged_units.sort_by(|a, b| a.unit_id.cmp(&b.unit_id));
+    Ok(MergeReport {
+        output_dir: output_dir.to_path_buf(),
+        merged_units,
+        untouched_units,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,6 +489,12 @@ mod tests {
     }
 
     fn sample_set() -> AdapterSet {
+        AdapterSet::open(&sample_adapter_dir()).unwrap()
+    }
+
+    /// Writes the sample adapter fixture (r=4, alpha=8 → scale 2.0; one
+    /// q_proj branch, in=6/out=6) and returns its directory.
+    fn sample_adapter_dir() -> std::path::PathBuf {
         static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir =
@@ -304,7 +526,7 @@ mod tests {
             ),
         ]);
         std::fs::write(dir.join("adapter_model.safetensors"), data).unwrap();
-        AdapterSet::open(&dir).unwrap()
+        dir
     }
 
     /// The PEFT keys map to cheetah unit ids: the `base_model.model.`
@@ -397,5 +619,111 @@ mod tests {
         std::fs::write(dir.join("adapter_model.safetensors"), data).unwrap();
         let error = AdapterSet::open(&dir).unwrap_err();
         assert!(error.contains("unpaired"), "{error}");
+    }
+    /// The merge math: w += scale·B·A, verified against a hand-computed
+    /// rank-1 case and a rank-2 identity case.
+    #[test]
+    fn merge_weight_adds_the_scaled_low_rank_product() {
+        // Rank 1: A=[[2,3]] (r=1, in=2), B=[[5],[7]] (out=2, r=1), scale 0.5.
+        // delta = 0.5 · outer([5,7],[2,3]) = [[5, 7.5], [7, 10.5]].
+        let branch = AdapterBranch {
+            a: vec![2.0, 3.0],
+            b: vec![5.0, 7.0],
+            r: 1,
+            in_dim: 2,
+            out_dim: 2,
+            scale: 0.5,
+        };
+        let mut w = vec![0.0; 4];
+        merge_weight(&mut w, &branch);
+        assert_eq!(w, vec![5.0, 7.5, 7.0, 10.5]);
+        // Accumulating twice doubles it (the merge is a pure add).
+        merge_weight(&mut w, &branch);
+        assert_eq!(w, vec![10.0, 15.0, 14.0, 21.0]);
+    }
+
+    /// The directory export: the adapted unit's bytes carry the merged
+    /// values, the untouched unit stays byte-identical, the manifest files
+    /// copy verbatim, and a second merge into the same output refuses.
+    #[test]
+    fn merge_export_patches_adapted_units_and_copies_the_rest() {
+        let adapter_dir = sample_adapter_dir();
+        let base = std::env::temp_dir().join(format!(
+            "cheetah-merge-base-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let out = base.parent().unwrap().join("cheetah-merge-out");
+        std::fs::create_dir_all(&base).unwrap();
+
+        // The prepared dir: one shard, two F32 units — the adapted q_proj
+        // (6×6 = 36 elements, offset 0) and an untouched o_proj (2×2 =
+        // 4 elements, offset 144).
+        let q: Vec<f32> = (0..36).map(|i| (i % 9) as f32 - 4.0).collect();
+        let o: Vec<f32> = vec![1.5, -2.5, 3.25, -0.75];
+        let mut shard = Vec::new();
+        for value in q.iter().chain(o.iter()) {
+            shard.extend_from_slice(&value.to_le_bytes());
+        }
+        std::fs::write(base.join("model-00001.safetensors"), &shard).unwrap();
+        let units = serde_json::json!([
+            {
+                "unit_id": "model.layers.0.self_attn.q_proj.weight",
+                "name": "q", "dtype": "F32", "shape": [6, 6],
+                "bytes": 144, "source_file": "model-00001.safetensors",
+                "source_offset": 0, "shard": "s", "layer_id": 0
+            },
+            {
+                "unit_id": "model.layers.0.self_attn.o_proj.weight",
+                "name": "o", "dtype": "F32", "shape": [2, 2],
+                "bytes": 16, "source_file": "model-00001.safetensors",
+                "source_offset": 144, "shard": "s", "layer_id": 0
+            }
+        ]);
+        std::fs::write(
+            base.join("cheetah_units.json"),
+            serde_json::to_string(&units).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(base.join("config.json"), "{}").unwrap();
+
+        let report = merge_export(&base, &adapter_dir, &out).unwrap();
+        assert_eq!(report.merged_units.len(), 1);
+        assert_eq!(report.merged_units[0].unit_id, "model.layers.0.self_attn.q_proj.weight");
+        assert_eq!(report.untouched_units, 1);
+
+        // The adapted unit carries w + scale·B·A (scale 2.0); recompute the
+        // expectation through the same pure math.
+        let set = AdapterSet::open(&adapter_dir).unwrap();
+        let branch = set
+            .get("model.layers.0.self_attn.q_proj.weight")
+            .unwrap();
+        let mut expected = q.clone();
+        merge_weight(&mut expected, branch);
+        let merged_bytes = std::fs::read(out.join("model-00001.safetensors")).unwrap();
+        for (index, value) in expected.iter().enumerate() {
+            let got = f32::from_le_bytes([
+                merged_bytes[index * 4],
+                merged_bytes[index * 4 + 1],
+                merged_bytes[index * 4 + 2],
+                merged_bytes[index * 4 + 3],
+            ]);
+            assert_eq!(got, *value, "element {index}");
+        }
+        // The untouched unit: byte-identical to the source.
+        assert_eq!(&merged_bytes[144..160], &shard[144..160]);
+        // The manifest files copy verbatim.
+        assert_eq!(
+            std::fs::read(out.join("config.json")).unwrap(),
+            std::fs::read(base.join("config.json")).unwrap()
+        );
+
+        // A second merge into the same output refuses (no clobber).
+        assert!(merge_export(&base, &adapter_dir, &out).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+        std::fs::remove_dir_all(&out).unwrap();
     }
 }
