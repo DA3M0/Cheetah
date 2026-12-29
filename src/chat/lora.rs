@@ -394,56 +394,85 @@ pub fn merge_export(
     // shards with adapted units are copied AND patched; every other file
     // copies verbatim (the manifests stay byte-valid — the shapes and
     // offsets are unchanged).
-    let mut per_shard: HashMap<&str, Vec<&&crate::ant::AntUnit>> = HashMap::new();
+    // The shards live under the store's weights convention:
+    // `<model_dir>/.cheetah/weights/<source_file>` (store.rs's resolution).
+    // The patch set keys on that RESOLVED path; the copy walks the whole
+    // tree (the weights subdir included) so the output is a complete,
+    // loadable model directory.
+    let weights_dir = model_dir.join(".cheetah").join("weights");
+    let mut per_shard: HashMap<std::path::PathBuf, Vec<&&crate::ant::AntUnit>> = HashMap::new();
     for (_, unit) in adapted.values() {
-        per_shard.entry(unit.source_file.as_str()).or_default().push(unit);
+        per_shard
+            .entry(weights_dir.join(&unit.source_file))
+            .or_default()
+            .push(unit);
     }
 
-    let entries = std::fs::read_dir(model_dir)
-        .map_err(|error| format!("LoRA merge: cannot read '{}': {error}", model_dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|error| format!("LoRA merge: {error}"))?;
-        let file_name = entry.file_name();
-        let name = file_name.to_string_lossy();
-        let source = entry.path();
-        if !source.is_file() {
-            continue;
-        }
-        let target = output_dir.join(&file_name);
-        let Some(units_in_shard) = per_shard.get(name.as_ref()) else {
-            std::fs::copy(&source, &target).map_err(|error| {
-                format!("LoRA merge: cannot copy '{}': {error}", source.display())
-            })?;
-            continue;
-        };
-        let mut bytes = std::fs::read(&source)
-            .map_err(|error| format!("LoRA merge: cannot read '{}': {error}", source.display()))?;
-        for unit in units_in_shard {
-            let branch = adapted[unit.unit_id.as_str()].0;
-            let offset = unit.source_offset as usize;
-            let len = unit.bytes as usize;
-            let (rows, cols) = (branch.out_dim, branch.in_dim);
-            let mut w = decode_prepared(&unit.dtype, &bytes[offset..offset + len])?;
-            if w.len() != rows * cols {
-                return Err(format!(
-                    "LoRA merge: unit '{}' declares {} elements but its byte range holds {}.",
-                    unit.unit_id,
-                    rows * cols,
-                    w.len()
-                ));
+    fn walk(
+        source_dir: &Path,
+        target_dir: &Path,
+        per_shard: &HashMap<std::path::PathBuf, Vec<&&crate::ant::AntUnit>>,
+        adapted: &HashMap<&str, (&AdapterBranch, &crate::ant::AntUnit)>,
+        merged_units: &mut Vec<MergedUnit>,
+    ) -> Result<(), String> {
+        std::fs::create_dir_all(target_dir).map_err(|error| {
+            format!("LoRA merge: cannot create '{}': {error}", target_dir.display())
+        })?;
+        let entries = std::fs::read_dir(source_dir)
+            .map_err(|error| format!("LoRA merge: cannot read '{}': {error}", source_dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("LoRA merge: {error}"))?;
+            let source = entry.path();
+            let target = target_dir.join(entry.file_name());
+            if source.is_dir() {
+                walk(&source, &target, per_shard, adapted, merged_units)?;
+                continue;
             }
-            merge_weight(&mut w, branch);
-            let encoded = encode_prepared(&unit.dtype, &w)?;
-            bytes[offset..offset + len].copy_from_slice(&encoded);
-            merged_units.push(MergedUnit {
-                unit_id: unit.unit_id.clone(),
-                dtype: unit.dtype.clone(),
-                elements: rows * cols,
-            });
+            let Some(units_in_shard) = per_shard.get(&source) else {
+                std::fs::copy(&source, &target).map_err(|error| {
+                    format!("LoRA merge: cannot copy '{}': {error}", source.display())
+                })?;
+                continue;
+            };
+            let mut bytes = std::fs::read(&source).map_err(|error| {
+                format!("LoRA merge: cannot read '{}': {error}", source.display())
+            })?;
+            for unit in units_in_shard {
+                let branch = adapted[unit.unit_id.as_str()].0;
+                let offset = unit.source_offset as usize;
+                let len = unit.bytes as usize;
+                let (rows, cols) = (branch.out_dim, branch.in_dim);
+                let mut w = decode_prepared(&unit.dtype, &bytes[offset..offset + len])?;
+                if w.len() != rows * cols {
+                    return Err(format!(
+                        "LoRA merge: unit '{}' declares {} elements but its byte range holds {}.",
+                        unit.unit_id,
+                        rows * cols,
+                        w.len()
+                    ));
+                }
+                merge_weight(&mut w, branch);
+                let encoded = encode_prepared(&unit.dtype, &w)?;
+                bytes[offset..offset + len].copy_from_slice(&encoded);
+                merged_units.push(MergedUnit {
+                    unit_id: unit.unit_id.clone(),
+                    dtype: unit.dtype.clone(),
+                    elements: rows * cols,
+                });
+            }
+            std::fs::write(&target, &bytes).map_err(|error| {
+                format!("LoRA merge: cannot write '{}': {error}", target.display())
+            })?;
         }
-        std::fs::write(&target, &bytes)
-            .map_err(|error| format!("LoRA merge: cannot write '{}': {error}", target.display()))?;
+        Ok(())
     }
+    walk(
+        model_dir,
+        output_dir,
+        &per_shard,
+        &adapted,
+        &mut merged_units,
+    )?;
 
     merged_units.sort_by(|a, b| a.unit_id.cmp(&b.unit_id));
     Ok(MergeReport {
@@ -656,7 +685,14 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let out = base.parent().unwrap().join("cheetah-merge-out");
+        let out = std::env::temp_dir().join(format!(
+            "cheetah-merge-out-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         std::fs::create_dir_all(&base).unwrap();
 
         // The prepared dir: one shard, two F32 units — the adapted q_proj
@@ -668,7 +704,10 @@ mod tests {
         for value in q.iter().chain(o.iter()) {
             shard.extend_from_slice(&value.to_le_bytes());
         }
-        std::fs::write(base.join("model-00001.safetensors"), &shard).unwrap();
+        // The store's weights convention: the shards live under
+        // .cheetah/weights/ (store.rs's resolution) — the fixture mirrors it.
+        std::fs::create_dir_all(base.join(".cheetah").join("weights")).unwrap();
+        std::fs::write(base.join(".cheetah/weights/model-00001.safetensors"), &shard).unwrap();
         let units = serde_json::json!([
             {
                 "unit_id": "model.layers.0.self_attn.q_proj.weight",
@@ -703,7 +742,7 @@ mod tests {
             .unwrap();
         let mut expected = q.clone();
         merge_weight(&mut expected, branch);
-        let merged_bytes = std::fs::read(out.join("model-00001.safetensors")).unwrap();
+        let merged_bytes = std::fs::read(out.join(".cheetah/weights/model-00001.safetensors")).unwrap();
         for (index, value) in expected.iter().enumerate() {
             let got = f32::from_le_bytes([
                 merged_bytes[index * 4],
