@@ -86,6 +86,9 @@ bf16 = ["neon"]
 dotprod = ["neon"]
 i8mm = ["neon"]
 sve = ["neon"]     # DEFERRED — the scalable vectors; needs a Graviton-class device
+sme = ["neon"]     # DEFERRED — the tile matrix extension (ARMv9.2, Apple M4+):
+                   # the AMX counterpart — a DIFFERENT kernel class (the tile
+                   # load/store/matmul, not SIMD); needs an M4-class device
 
 # ── The platform (2.0 — Part Q) ────────────────────────────────────────
 # mac = []          (the macOS substrate: the platform-header branch + the
