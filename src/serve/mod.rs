@@ -54,55 +54,13 @@ pub fn serve(
     // admission, so the residents' sum can never exceed the machine.
     let mut declared: Vec<String> = vec![options.model.clone()];
     declared.extend(options.extra_models.iter().cloned());
-    let mut tenants: Vec<(String, Engine)> = Vec::new();
+    let mut tenants: Vec<(String, Engine, String)> = Vec::new();
     let mut total_resident = 0u64;
     for spec in &declared {
-        let (model_path, model_id) = resolve_model_spec(spec, &options.model_dir)?;
-        // Ant: resolve the effective settings against the resolved model
-        // directory — the preset file written at init (or a hand-tuned
-        // one) wins, otherwise the built-in defaults; the later tenants
-        // plan against the budget the earlier ones left.
-        let mut ant_settings =
-            crate::resolve_ant_settings(&model_path).map_err(|error| error.to_string())?;
-        if total_resident > 0 {
-            ant_settings.vram_pool_bytes =
-                ant_settings.vram_pool_bytes.saturating_sub(total_resident);
-            ant_settings.ram_budget_bytes =
-                ant_settings.ram_budget_bytes.saturating_sub(total_resident);
-            if ant_settings.vram_pool_bytes == 0 && ant_settings.ram_budget_bytes == 0 {
-                return Err(format!(
-                    "Multi-tenant admission: no budget remains for `{model_id}` — the earlier tenants hold {total_resident} resident bytes."
-                ));
-            }
-            eprintln!(
-                "{}",
-                color::stderr(
-                    &format!(
-                        "Multi-tenant admission: {total_resident} bytes already resident; `{model_id}` plans against the remainder."
-                    ),
-                    Color::Yellow
-                )
-            );
-        }
-        eprintln!(
-            "{}",
-            color::stderr(
-                &format!("Loading model: {}", model_path.display()),
-                Color::Cyan
-            )
-        );
-        let engine = crate::chat::load_engine_with_progress(
-            &model_path,
-            chat_options.threads,
-            chat_options.ctx_size,
-            Some(&ant_settings),
-        )?;
-        // Warm up before the listener binds: the first request must not pay the
-        // mmap cold start.
-        eprintln!("{}", color::stderr("Warming up model...", Color::Cyan));
-        engine.warmup()?;
+        let (model_id, engine, backend) =
+            load_tenant(spec, &options.model_dir, total_resident, &chat_options)?;
         total_resident += engine.ant_resident_bytes();
-        tenants.push((model_id, engine));
+        tenants.push((model_id, engine, backend));
     }
     let api_key = resolve_api_key(&options)?;
 
@@ -116,18 +74,28 @@ pub fn serve(
     // 请求线程共享不可变模型状态；生成队列独立控制推理并发上限。
     let mut engines = std::collections::HashMap::new();
     let mut primary_id = String::new();
-    for (index, (id, engine)) in tenants.into_iter().enumerate() {
-        if index == 0 {
+    for (index, (id, engine, backend)) in tenants.into_iter().enumerate() {
+        let primary = index == 0;
+        if primary {
             primary_id = id.clone();
         }
         println!(
             "{}",
             color::stdout(&format!("Loaded model: {id}"), Color::Green)
         );
-        engines.insert(id, Arc::new(engine));
+        engines.insert(
+            id,
+            http::TenantEntry {
+                engine: Arc::new(engine),
+                backend,
+                primary,
+            },
+        );
     }
     let state = Arc::new(http::ServerState {
-        engines,
+        engines: std::sync::RwLock::new(engines),
+        model_dir: options.model_dir.clone(),
+        load_lock: std::sync::Mutex::new(()),
         default_options: chat_options,
         model_id: primary_id,
         api_key: api_key.clone(),
@@ -203,7 +171,7 @@ fn resolve_model(options: &ServeOptions) -> Result<(PathBuf, String), String> {
 /// file, a prepared model directory, or a name match inside
 /// `--model-dir`; ambiguous and missing names error with the available
 /// models listed.
-fn resolve_model_spec(
+pub(crate) fn resolve_model_spec(
     spec: &str,
     model_dir: &std::path::Path,
 ) -> Result<(PathBuf, String), String> {
@@ -295,6 +263,96 @@ fn resolve_model_spec(
         )
     };
     Err(id)
+}
+
+/// The selected backend for a tenant at load time (the heterogeneous
+/// companion's reserved field): `CHEETAH_DEVICE` is process-wide today —
+/// the per-tenant override syntax defers to the concurrency switch.
+fn selected_backend() -> String {
+    std::env::var("CHEETAH_DEVICE")
+        .unwrap_or_else(|_| "cpu".into())
+        .to_lowercase()
+}
+
+/// Whether two tenants may generate CONCURRENTLY (the conflict matrix, pure):
+/// different backends never contend for the same compute resource; same-
+/// backend tenants serialize exactly as the 2.0.0 queue did. The host-
+/// affinity condition (the fairness guards) evaluates in the switch, not
+/// here.
+#[allow(dead_code)] // reserved for the tenant-concurrency switch (same wave, after this landing)
+pub(crate) fn concurrency_eligible(a: &str, b: &str) -> bool {
+    a != b
+}
+
+/// The multi-tenant admission math (pure): decrement the candidate's
+/// budgets by the residents the earlier tenants hold, refusing when
+/// nothing remains. The suite tests it without models; the CI multi-
+/// tenant run stays the live validation.
+pub(crate) fn admission_check(
+    total_resident: u64,
+    settings: &mut crate::ant::AntSettings,
+    model_id: &str,
+) -> Result<(), String> {
+    if total_resident == 0 {
+        return Ok(());
+    }
+    settings.vram_pool_bytes = settings.vram_pool_bytes.saturating_sub(total_resident);
+    settings.ram_budget_bytes = settings.ram_budget_bytes.saturating_sub(total_resident);
+    if settings.vram_pool_bytes == 0 && settings.ram_budget_bytes == 0 {
+        return Err(format!(
+            "Multi-tenant admission: no budget remains for `{model_id}` — the earlier tenants hold {total_resident} resident bytes."
+        ));
+    }
+    Ok(())
+}
+
+/// Loads ONE tenant (the shared path of the startup loop and the admin
+/// load endpoint): resolve the spec, admit against `total_resident`,
+/// load with progress, warm up. Returns the resolved id, the engine and
+/// the selected backend.
+pub(crate) fn load_tenant(
+    spec: &str,
+    model_dir: &std::path::Path,
+    total_resident: u64,
+    chat_options: &crate::options::ChatOptions,
+) -> Result<(String, crate::chat::Engine, String), String> {
+    let (model_path, model_id) = resolve_model_spec(spec, model_dir)?;
+    // Ant: resolve the effective settings against the resolved model
+    // directory — the preset file written at init (or a hand-tuned
+    // one) wins, otherwise the built-in defaults; the later tenants
+    // plan against the budget the earlier ones left.
+    let mut ant_settings =
+        crate::resolve_ant_settings(&model_path).map_err(|error| error.to_string())?;
+    admission_check(total_resident, &mut ant_settings, &model_id)?;
+    if total_resident > 0 {
+        eprintln!(
+            "{}",
+            color::stderr(
+                &format!(
+                    "Multi-tenant admission: {total_resident} bytes already resident; `{model_id}` plans against the remainder."
+                ),
+                Color::Yellow
+            )
+        );
+    }
+    eprintln!(
+        "{}",
+        color::stderr(
+            &format!("Loading model: {}", model_path.display()),
+            Color::Cyan
+        )
+    );
+    let engine = crate::chat::load_engine_with_progress(
+        &model_path,
+        chat_options.threads,
+        chat_options.ctx_size,
+        Some(&ant_settings),
+    )?;
+    // Warm up before the tenant becomes routable: the first request must
+    // not pay the mmap cold start.
+    eprintln!("{}", color::stderr("Warming up model...", Color::Cyan));
+    engine.warmup()?;
+    Ok((model_id, engine, selected_backend()))
 }
 
 /// Strips directories and the `.safetensors` suffix down to the matchable
@@ -398,6 +456,41 @@ fn display_url(host: &str, port: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_check_decrements_and_refuses_when_empty() {
+        let mut settings = crate::ant::AntSettings::default();
+        // No residents: the settings pass through untouched.
+        admission_check(0, &mut settings, "m").unwrap();
+        assert_eq!(
+            settings.vram_pool_bytes,
+            crate::ant::AntSettings::default().vram_pool_bytes
+        );
+        // Residents shrink both budgets.
+        admission_check(3_000_000_000, &mut settings, "m").unwrap();
+        assert_eq!(
+            settings.vram_pool_bytes,
+            crate::ant::AntSettings::default().vram_pool_bytes - 3_000_000_000
+        );
+        // Residents covering everything: the loud refusal.
+        let mut settings = crate::ant::AntSettings::default();
+        let error = admission_check(
+            settings.vram_pool_bytes.max(settings.ram_budget_bytes) + 1,
+            &mut settings,
+            "m",
+        )
+        .unwrap_err();
+        assert!(error.contains("no budget remains"), "{error}");
+        assert!(error.contains("m"), "the refusal names the tenant");
+    }
+
+    #[test]
+    fn concurrency_eligible_splits_by_backend() {
+        assert!(concurrency_eligible("vulkan", "cpu"));
+        assert!(concurrency_eligible("cpu", "vulkan"));
+        assert!(!concurrency_eligible("cpu", "cpu"));
+        assert!(!concurrency_eligible("vulkan", "vulkan"));
+    }
 
     #[test]
     fn model_name_strips_safetensors() {

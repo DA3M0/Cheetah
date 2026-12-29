@@ -25,11 +25,31 @@ const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(4);
 /// Request-body cap (parity with the former unlimited `read_to_end`).
 const BODY_LIMIT: usize = usize::MAX;
 
+/// One tenant in the registry: the engine plus the metadata the multi-
+/// model v1 surface needs. `backend` is the heterogeneous companion's
+/// reserved field (the conflict matrix reads it); `primary` marks the
+/// default route, which cannot be unloaded.
+pub(crate) struct TenantEntry {
+    pub(crate) engine: Arc<Engine>,
+    pub(crate) backend: String,
+    pub(crate) primary: bool,
+}
+
 pub(crate) struct ServerState {
     /// The tenants by model id: the multi-model serve (2.0) loads one
     /// engine per declared model; a single --model yields exactly one
-    /// tenant and every behavior is unchanged.
-    pub(crate) engines: HashMap<String, Arc<Engine>>,
+    /// tenant and every behavior is unchanged. The write side is the
+    /// runtime load/unload (2.1.0): reads take the read lock per request,
+    /// writes happen once per load/unload under `load_lock`.
+    pub(crate) engines: std::sync::RwLock<HashMap<String, TenantEntry>>,
+    /// The model-dir the admin load endpoint resolves tenant specs
+    /// against (the serve option, retained for runtime loads).
+    pub(crate) model_dir: std::path::PathBuf,
+    /// Serializes ADMISSIONS: the budget check + the insert must be
+    /// atomic per admission (two concurrent loads could otherwise both
+    /// admit against the same remaining budget). Held across the slow
+    /// load — admin loads queue up, inference is unaffected.
+    pub(crate) load_lock: std::sync::Mutex<()>,
     pub(crate) default_options: ChatOptions,
     /// The default tenant (the first --model): requests without an
     /// explicit model field route here.
@@ -50,21 +70,22 @@ impl ServerState {
     pub(crate) fn route(
         &self,
         model: Option<&str>,
-    ) -> Result<(&Arc<Engine>, String), (StatusCode, String)> {
+    ) -> Result<(Arc<Engine>, String), (StatusCode, String)> {
         let name = match model {
             Some(name) if !name.is_empty() => name.to_owned(),
             _ => {
-                let engine = self
-                    .engines
+                let engines = self.engines.read().expect("the tenant registry lock");
+                let entry = engines
                     .get(&self.model_id)
                     .expect("the default tenant is always loaded");
-                return Ok((engine, self.model_id.clone()));
+                return Ok((Arc::clone(&entry.engine), self.model_id.clone()));
             }
         };
-        match self.engines.get(name.as_str()) {
-            Some(engine) => Ok((engine, name)),
+        let engines = self.engines.read().expect("the tenant registry lock");
+        match engines.get(name.as_str()) {
+            Some(entry) => Ok((Arc::clone(&entry.engine), name)),
             None => {
-                let mut available: Vec<&str> = self.engines.keys().map(String::as_str).collect();
+                let mut available: Vec<&str> = engines.keys().map(String::as_str).collect();
                 available.sort_unstable();
                 Err((
                     StatusCode::NOT_FOUND,
@@ -141,11 +162,17 @@ pub(crate) async fn handle_any(state: Arc<ServerState>, request: Request) -> Res
             json_response(StatusCode::OK, body)
         }
         Ok(RouteEnum::GetModel(id)) => {
-            if state.engines.contains_key(&id) {
+            if state
+                .engines
+                .read()
+                .expect("the tenant registry lock")
+                .contains_key(&id)
+            {
                 let body = single_model_string(&state, &id);
                 json_response(StatusCode::OK, body)
             } else {
-                let mut available: Vec<&str> = state.engines.keys().map(String::as_str).collect();
+                let engines_guard = state.engines.read().expect("the tenant registry lock");
+                let mut available: Vec<&str> = engines_guard.keys().map(String::as_str).collect();
                 available.sort_unstable();
                 error_response(
                     404,
@@ -154,6 +181,18 @@ pub(crate) async fn handle_any(state: Arc<ServerState>, request: Request) -> Res
                         available.join(", ")
                     ),
                 )
+            }
+        }
+        Ok(RouteEnum::ListTenants) => {
+            let body = tenants_table_string(&state);
+            json_response(StatusCode::OK, body)
+        }
+        Ok(RouteEnum::LoadTenant) => handle_tenants_load(state, request).await,
+        Ok(RouteEnum::UnloadTenant(id)) => {
+            let unloaded = unload_tenant_endpoint(&state, &id);
+            match unloaded {
+                Ok(descriptor) => json_response(StatusCode::OK, descriptor),
+                Err((status, message)) => error_response(status.as_u16(), &message),
             }
         }
         Ok(RouteEnum::ChatCompletions) => {
@@ -188,6 +227,9 @@ enum RouteEnum {
     Health,
     ListModels,
     GetModel(String),
+    ListTenants,
+    LoadTenant,
+    UnloadTenant(String),
     ChatCompletions,
     Completions,
     Embeddings,
@@ -211,6 +253,19 @@ fn route(method: &Method, path: &str) -> Result<RouteEnum, StatusCode> {
     {
         return Ok(RouteEnum::GetModel(id.to_string()));
     }
+    if method == Method::GET && path == "/v1/tenants" {
+        return Ok(RouteEnum::ListTenants);
+    }
+    if method == Method::POST && path == "/v1/tenants" {
+        return Ok(RouteEnum::LoadTenant);
+    }
+    if method == Method::DELETE
+        && let Some(id) = path.strip_prefix("/v1/tenants/")
+        && !id.is_empty()
+        && !id.contains('/')
+    {
+        return Ok(RouteEnum::UnloadTenant(id.to_string()));
+    }
     if method == Method::POST && path == "/v1/chat/completions" {
         return Ok(RouteEnum::ChatCompletions);
     }
@@ -230,6 +285,10 @@ fn route(method: &Method, path: &str) -> Result<RouteEnum, StatusCode> {
     let known = path == "/health"
         || path == "/v1/models"
         || path.starts_with("/v1/models/")
+        || path == "/v1/tenants"
+        || path
+            .strip_prefix("/v1/tenants/")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
         || path == "/v1/chat/completions"
         || path == "/v1/completions"
         || path == "/v1/embeddings"
@@ -331,9 +390,149 @@ fn health_body() -> String {
     r#"{"status":"ok"}"#.to_string()
 }
 
+/// The admin load request: the tenant spec plus an optional explicit id.
+#[derive(serde::Deserialize)]
+struct TenantLoadRequest {
+    model: String,
+    id: Option<String>,
+}
+
+/// The one-tenant descriptor shared by the load/unload/list responses.
+fn tenant_descriptor(id: &str, entry: &TenantEntry) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "backend": entry.backend,
+        "primary": entry.primary,
+        "resident_bytes": entry.engine.ant_resident_bytes(),
+    })
+}
+
+/// Serializes the admin tenant table (the multi-model v1 surface; the
+/// OpenAI `/v1/models` list stays unchanged).
+fn tenants_table_string(state: &ServerState) -> String {
+    let engines = state.engines.read().expect("the tenant registry lock");
+    let mut ids: Vec<&String> = engines.keys().collect();
+    ids.sort();
+    let tenants: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|id| tenant_descriptor(id, &engines[*id]))
+        .collect();
+    serde_json::json!({ "tenants": tenants }).to_string()
+}
+
+/// The POST /v1/tenants handler: the body extraction follows the other
+/// POST handlers' shape; the admission + load run on the blocking pool.
+async fn handle_tenants_load(state: Arc<ServerState>, request: Request) -> Response {
+    let body = match axum::body::to_bytes(request.into_body(), BODY_LIMIT).await {
+        Ok(body) => body,
+        Err(error) => {
+            return error_response(400, &format!("Failed to read request body: {error}"));
+        }
+    };
+    let request: TenantLoadRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(error) => {
+            return error_response(400, &format!("Request body is not valid JSON: {error}"));
+        }
+    };
+    let loaded = tokio::task::spawn_blocking(move || load_tenant_endpoint(&state, request))
+        .await
+        .expect("tenant load task panicked");
+    match loaded {
+        Ok(descriptor) => json_response(StatusCode::CREATED, descriptor),
+        Err((status, message)) => error_response(status.as_u16(), &message),
+    }
+}
+
+/// The POST /v1/tenants handler's blocking core: admission + load + warmup
+/// + insert, serialized by the state's load lock. The tenant becomes
+/// routable only after its warmup (the map insert is the last step).
+fn load_tenant_endpoint(
+    state: &ServerState,
+    request: TenantLoadRequest,
+) -> Result<String, (StatusCode, String)> {
+    let _admission = state.load_lock.lock().expect("the load lock");
+    let engines = state.engines.read().expect("the tenant registry lock");
+    let total_resident: u64 = engines
+        .values()
+        .map(|entry| entry.engine.ant_resident_bytes())
+        .sum();
+    drop(engines);
+    let resolved = super::resolve_model_spec(&request.model, &state.model_dir)
+        .map_err(|error| (StatusCode::NOT_FOUND, error))?;
+    let id = request.id.unwrap_or(resolved.1);
+    {
+        let engines = state.engines.read().expect("the tenant registry lock");
+        if engines.contains_key(&id) {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("Tenant '{id}' is already loaded; unload it first or pick another id."),
+            ));
+        }
+    }
+    let (id, engine, backend) = super::load_tenant(
+        &request.model,
+        &state.model_dir,
+        total_resident,
+        &state.default_options,
+    )
+    .map_err(|error| (StatusCode::CONFLICT, error))?;
+    let entry = TenantEntry {
+        engine: Arc::new(engine),
+        backend: backend.clone(),
+        primary: false,
+    };
+    let descriptor = tenant_descriptor(&id, &entry);
+    state
+        .engines
+        .write()
+        .expect("the tenant registry lock")
+        .insert(id, entry);
+    Ok(descriptor.to_string())
+}
+
+/// The DELETE /v1/tenants/{id} handler's core: the primary refuses (it is
+/// the default route), everything else unloads — drain-by-Arc (in-flight
+/// requests finish; the engine and its KV state drop with the last
+/// reference) and the freed budget returns via the next admission's
+/// recomputation.
+fn unload_tenant_endpoint(state: &ServerState, id: &str) -> Result<String, (StatusCode, String)> {
+    if id == state.model_id {
+        return Err((
+            StatusCode::CONFLICT,
+            "The primary tenant is the default route; it cannot be unloaded.".to_string(),
+        ));
+    }
+    let removed = state
+        .engines
+        .write()
+        .expect("the tenant registry lock")
+        .remove(id);
+    match removed {
+        Some(entry) => {
+            let mut descriptor = tenant_descriptor(id, &entry);
+            descriptor["unloaded"] = serde_json::Value::Bool(true);
+            Ok(descriptor.to_string())
+        }
+        None => {
+            let engines = state.engines.read().expect("the tenant registry lock");
+            let mut available: Vec<&str> = engines.keys().map(String::as_str).collect();
+            available.sort_unstable();
+            Err((
+                StatusCode::NOT_FOUND,
+                format!(
+                    "Tenant '{id}' is not loaded; the loaded tenants are: {}.",
+                    available.join(", ")
+                ),
+            ))
+        }
+    }
+}
+
 /// Serializes the OpenAI `/v1/models` list over ALL loaded tenants.
 fn model_list_string(state: &ServerState) -> String {
-    let mut ids: Vec<&String> = state.engines.keys().collect();
+    let engines_guard = state.engines.read().expect("the tenant registry lock");
+    let mut ids: Vec<&String> = engines_guard.keys().collect();
     ids.sort();
     let data = ids
         .iter()
@@ -389,7 +588,7 @@ async fn handle_chat_completions(
         }
     };
     let (engine, model_id) = match state.route(Some(api_request.model.as_str())) {
-        Ok((engine, model_id)) => (Arc::clone(engine), model_id),
+        Ok((engine, model_id)) => (engine, model_id),
         Err((status, message)) => return error_response(status.as_u16(), &message),
     };
     let mut tool_choice = match resolve_tool_choice(&api_request.tools, &api_request.tool_choice) {
@@ -846,7 +1045,7 @@ async fn handle_embeddings(state: Arc<ServerState>, request: Request) -> Respons
         }
     };
     let (engine, model_id) = match state.route(api_request.model.as_deref()) {
-        Ok((engine, model_id)) => (Arc::clone(engine), model_id),
+        Ok((engine, model_id)) => (engine, model_id),
         Err((status, message)) => return error_response(status.as_u16(), &message),
     };
     let inputs = match api_request.input {
@@ -913,7 +1112,7 @@ async fn handle_rerank(state: Arc<ServerState>, request: Request) -> Response {
         }
     };
     let (engine, model_id) = match state.route(api_request.model.as_deref()) {
-        Ok((engine, model_id)) => (Arc::clone(engine), model_id),
+        Ok((engine, model_id)) => (engine, model_id),
         Err((status, message)) => return error_response(status.as_u16(), &message),
     };
     if api_request.documents.is_empty() {
@@ -984,7 +1183,7 @@ async fn handle_completions(
         }
     };
     let (engine, model_id) = match state.route(Some(api_request.model.as_str())) {
-        Ok((engine, model_id)) => (Arc::clone(engine), model_id),
+        Ok((engine, model_id)) => (engine, model_id),
         Err((status, message)) => return error_response(status.as_u16(), &message),
     };
     if api_request.stream {
@@ -1088,7 +1287,10 @@ async fn handle_mcp(
         }
     };
     let response = tokio::task::spawn_blocking(move || {
-        let mut mcp_state = super::mcp::McpServeState::new(&state, generation_ticket);
+        let engines_guard = state.engines.read().expect("the tenant registry lock");
+        let default_engine = &engines_guard[&state.model_id].engine;
+        let mut mcp_state =
+            super::mcp::McpServeState::new(default_engine, &state, generation_ticket);
         super::mcp::handle_request(&message, &mut mcp_state)
     })
     .await
@@ -1488,6 +1690,38 @@ mod tests {
             route(&Method::POST, "/v1/completions"),
             Ok(RouteEnum::Completions)
         ));
+    }
+
+    #[test]
+    fn routes_the_tenant_admin_surface() {
+        assert!(matches!(
+            route(&Method::GET, "/v1/tenants"),
+            Ok(RouteEnum::ListTenants)
+        ));
+        assert!(matches!(
+            route(&Method::POST, "/v1/tenants"),
+            Ok(RouteEnum::LoadTenant)
+        ));
+        assert!(matches!(
+            route(&Method::DELETE, "/v1/tenants/qwen2"),
+            Ok(RouteEnum::UnloadTenant(id)) if id == "qwen2"
+        ));
+        // Wrong methods are 405; sub-paths are 404 (the route contract).
+        assert_eq!(
+            route(&Method::DELETE, "/v1/tenants"),
+            Err(StatusCode::METHOD_NOT_ALLOWED)
+        );
+        // GET on a tenant id: the id path space is known (DELETE lives
+        // there), so a wrong method is 405 — the same convention as
+        // /v1/models/{id} (prefix-known, method-checked).
+        assert_eq!(
+            route(&Method::GET, "/v1/tenants/qwen2"),
+            Err(StatusCode::METHOD_NOT_ALLOWED)
+        );
+        assert_eq!(
+            route(&Method::DELETE, "/v1/tenants/a/b"),
+            Err(StatusCode::NOT_FOUND)
+        );
     }
 
     #[test]

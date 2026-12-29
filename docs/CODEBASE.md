@@ -72,7 +72,7 @@ cheetah/
 │   │       └── weights.rs      shared weight layer + precision-registry dispatch
 │   ├── mcp.rs                  ★ MCP client: server configs, tool registry, stdio transport (src/mcp/client.rs; docs/MCP.md)
 │   ├── native.rs               FFI: init/manifest update + Rust wrappers over cheetah_*.c
-│   ├── serve/                  OpenAI-compatible API + MCP endpoint (mod/http/mcp/openai/queue; axum)
+│   ├── serve/                  OpenAI-compatible API + MCP endpoint + the multi-tenant admin surface (mod/http/mcp/openai/queue; axum; runtime load/unload under the RwLock registry + the load lock)
 │   ├── inspect.rs              model inspection (load/inspect command)
 │   ├── color.rs, options.rs    CLI coloring, ChatOptions
 │   └── context.rs              (see above)
