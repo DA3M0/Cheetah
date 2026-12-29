@@ -96,6 +96,9 @@ sme = ["neon"]     # DEFERRED — the tile matrix extension (ARMv9.2, Apple M4+)
 metal = []         # (2.1.0 Wave 2 ⑤ — the native Metal substrate: macOS-only,
                    #  the Ant-UMA affinity's executor; the MSL kernels ride the
                    #  second segment)
+ant-uma = []       # (2.1.0 Wave 2 ⑥ — the Ant-UMA memory capability: the
+                   #  {Unified, Disk} ladder's execution, the topology gate lift,
+                   #  the unified budget semantics; the schema v2's named variant)
 
 # ── The capability features (L0: optional, dependency-carrying) ────────
 # The `image` capability (Part E / CAPABILITIES.md): vision tower +

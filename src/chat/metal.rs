@@ -5,6 +5,14 @@
 
 #![allow(non_camel_case_types)]
 
+/// The .metal shader sources (the repo files are the source of truth;
+/// include_str! embeds them — the runtime makeLibrary compiles what the
+/// Rust side passes; the .mm carries no MSL text).
+pub const MATMUL_SOURCE: &str = include_str!("../substrate/metal/shaders/matmul.metal");
+pub const GEMV_SOURCE: &str = include_str!("../substrate/metal/shaders/gemv.metal");
+pub const QUANTIZED_SOURCE: &str =
+    include_str!("../substrate/metal/shaders/quantized_matmul.metal");
+
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod ffi {
     use std::os::raw::{c_int, c_void};
@@ -13,6 +21,11 @@ mod ffi {
         pub fn init_metal_device() -> c_int;
         pub fn shutdown_metal_device();
         pub fn mt_ready() -> c_int;
+        /// os_proc_available_memory: the bytes this process may allocate
+        /// before the system pressure — the Ant-UMA budget hook's macOS
+        /// source (the pressure-response legs consult it).
+        pub fn mt_os_available_memory() -> u64;
+        pub fn mt_load_library(source: *const std::os::raw::c_char) -> c_int;
         pub fn mt_matmul_checked(a: *const f32, b: *const f32, c: *mut f32,
                                  m: c_int, k: c_int, n: c_int) -> c_int;
         pub fn mt_matmul_bf16_checked(a: *const f32, b: *const u16, c: *mut f32,
@@ -33,6 +46,21 @@ mod parity {
     #[test]
     fn metal_matmul_f32_matches_cpu() {
         assert_eq!(unsafe { init_metal_device() }, 0, "the Metal device init");
+        for source in [MATMUL_SOURCE, GEMV_SOURCE, QUANTIZED_SOURCE] {
+            assert_eq!(
+                unsafe { mt_load_library(source.as_ptr() as *const _) }, 0,
+                "the MSL library load");
+        }
+        for source in [MATMUL_SOURCE, GEMV_SOURCE, QUANTIZED_SOURCE] {
+            assert_eq!(
+                unsafe { mt_load_library(source.as_ptr() as *const _) }, 0,
+                "the MSL library load");
+        }
+        for source in [MATMUL_SOURCE, GEMV_SOURCE, QUANTIZED_SOURCE] {
+            assert_eq!(
+                unsafe { mt_load_library(source.as_ptr() as *const _) }, 0,
+                "the MSL library load");
+        }
         assert_eq!(unsafe { mt_ready() }, 1);
         let (m, k, n) = (4usize, 8usize, 4usize);
         let a: Vec<f32> = (0..m * k).map(|i| (i % 7) as f32 - 3.0).collect();

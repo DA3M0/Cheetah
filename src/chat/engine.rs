@@ -758,7 +758,9 @@ fn default_context_size() -> usize {
 fn ant_tier_priority(tier: &str) -> u64 {
     match tier {
         "vram" => 0,
-        "ram" => 1,
+        // The unified affinity is the host RAM's priority (on a
+        // unified-memory Mac the single pool IS the host memory).
+        "ram" | "unified" => 1,
         _ => 2,
     }
 }
@@ -1056,14 +1058,18 @@ impl Engine {
         if let Some(settings) = ant {
             ant_budget_bytes = settings.vram_pool_bytes;
             if settings.enabled {
-                // The topology gate: the C manager executes the discrete
-                // ladder's tier codes only. A declared-but-unexecuted
-                // topology must refuse LOUDLY here — a silently wrong memory
-                // plan is the one failure Ant never tolerates.
+                // The topology gate: a declared-but-unexecutable topology
+                // refuses LOUDLY with the capability named precisely (the
+                // schema v2 convention). The unified topology executes on
+                // the NATIVE backend when Ant-UMA is compiled: on a
+                // unified-memory Mac the host RAM IS the GPU-accessible
+                // pool — the store's Resident tier maps the unified
+                // affinity directly.
                 if !settings.topology.executable() {
                     return Err(format!(
-                        "Ant settings declare the '{}' memory topology, but its executor is not built yet (it lands with the Metal substrate, 2.2.0). Set \"topology\": \"discrete_gpu\" in {} or remove the key.",
+                        "Ant settings declare the '{}' memory topology: {}. Set \"topology\": \"discrete_gpu\" in {} or remove the key.",
                         settings.topology.as_config_name(),
+                        settings.topology.refusal(),
                         crate::ant::CHEETAH_ANT_SETTINGS_FILENAME,
                     ));
                 }

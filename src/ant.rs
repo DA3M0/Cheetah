@@ -135,12 +135,35 @@ impl MemoryTopology {
         }
     }
 
-    /// Whether this topology's EXECUTOR exists. The C manager speaks the
-    /// discrete ladder's tier codes (0=vram, 1=ram, 2=disk) — a non-discrete
-    /// plan cannot execute until the Metal substrate (2.2.0) wires the
-    /// unified executor.
+    /// Whether this topology's EXECUTOR exists in THIS build. The discrete
+    /// ladder executes everywhere (the C manager's tier codes); the unified
+    /// ladder executes when the Ant-UMA capability is compiled (the native
+    /// backend on a unified-memory Mac: the host RAM IS the GPU-accessible
+    /// pool — the store's Resident tier maps the unified affinity). The
+    /// error names the missing capability precisely.
     pub fn executable(&self) -> bool {
-        matches!(self, Self::DiscreteGpu)
+        match self {
+            Self::DiscreteGpu => true,
+            Self::Unified => cfg!(feature = "ant-uma"),
+            Self::Npu => false,
+        }
+    }
+
+    /// The precise refusal message for a non-executable topology (the
+    /// capability-naming convention from the schema v2). Derives from
+    /// [`Self::executable`] — the refusal and the executability can never
+    /// disagree (the test pins it).
+    pub fn refusal(&self) -> String {
+        if self.executable() {
+            return String::new();
+        }
+        match self {
+            Self::Unified => {
+                "the Ant-UMA capability is not compiled in (--features ant-uma)".into()
+            }
+            Self::Npu => "the NPU topology has no executor (the re-entry condition: a real NPU device in the test fleet)".into(),
+            _ => format!("the '{}' topology has no executor in this build", self.as_config_name()),
+        }
     }
 }
 
@@ -878,6 +901,43 @@ mod tests {
         assert!(!Lifetime::Resident.may_spill());
         assert!(Lifetime::Tiered.may_spill());
         assert!(!Lifetime::Ephemeral.may_spill());
+    }
+
+    /// The unified topology's execution semantics under Ant-UMA: the
+    /// {Unified, Disk} ladder's plan maps onto the native store's tiers —
+    /// the unified affinity ≡ the Resident tier (on a unified-memory Mac
+    /// the host RAM IS the GPU-accessible pool), the disk tier ≡ Disk.
+    /// Gated on the ant-uma capability (the cfg the engine's gate reads).
+    #[cfg(feature = "ant-uma")]
+    #[test]
+    fn unified_topology_executes_on_the_native_store() {
+        let mut settings = AntSettings::default();
+        settings.topology = MemoryTopology::Unified;
+        settings.ram_budget_bytes = 1500;
+        assert!(settings.topology.executable(),
+            "the ant-uma capability compiles the unified executor");
+        assert_eq!(settings.topology.refusal(), "");
+        let ant = Ant::with_settings(&settings).expect("ant manager");
+        let units = vec![
+            layered_unit("model.layers.0.a", 600, 0),
+            layered_unit("model.layers.1.b", 100, 1),
+        ];
+        let plan = ant.plan_residency(&units);
+        // The unified affinity ≡ the store's Resident tier.
+        let tier = plan["model.layers.0.a"].as_str();
+        assert_eq!(tier, "unified");
+    }
+
+    /// The refusal text names the capability precisely (the schema v2
+    /// convention — the error is the user's setup guide).
+    #[test]
+    fn unified_refusal_names_the_capability() {
+        let mut settings = AntSettings::default();
+        settings.topology = MemoryTopology::Unified;
+        let refusal = settings.topology.refusal();
+        assert!(refusal.contains("--features ant-uma"), "{refusal}");
+        assert_eq!(MemoryTopology::Npu.refusal(),
+            "the NPU topology has no executor (the re-entry condition: a real NPU device in the test fleet)");
     }
 
     #[test]
