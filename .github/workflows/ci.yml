@@ -105,12 +105,9 @@ jobs:
   linux-install-arm:
     name: Linux — install.sh on aarch64 (the portable build; non-gating until P1 #9)
     runs-on: ubuntu-24.04-arm
-    # The ARM tiers landed (2.1.0 Wave 2 ④): the lane now runs the NEON
-    # self-gated kernel tests on real ARM plus the installer's compile
-    # check. Non-gating for one more cycle — promote to gating after the
-    # first green (the tier-map probe needs a re-check against the new
-    # feature names).
-    continue-on-error: true
+    # The ARM tiers landed (2.1.0 Wave 2 ④) and the lane went green with
+    # the probe + the self-gated NEON tests (run 52510263797) — the lane
+    # is a GATING leg now (the complete-ARM Phase A's CI contract).
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

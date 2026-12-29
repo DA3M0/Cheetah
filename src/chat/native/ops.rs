@@ -327,6 +327,18 @@ pub fn test_dot_i8_f32_neon(codes: &[i8], x: &[f32]) -> f32 {
     dot_i8_f32_neon(codes, x)
 }
 
+#[doc(hidden)]
+#[cfg(all(test, target_arch = "aarch64", feature = "neon"))]
+pub fn test_dot_row_bf16_neon_multi(
+    row: &[u8],
+    x: &[f32],
+    token_start: usize,
+    token_count: usize,
+    out: &mut [f32],
+) {
+    dot_row_bf16_neon_multi(row, x, token_start, token_count, out)
+}
+
 
 // ---- aarch64 feature probes (the ARM ladder's runtime side — RESERVED) ----
 // The base NEON kernels are compile-gated (opt-in, the avx2 philosophy:
@@ -466,6 +478,94 @@ fn dot_i8_f32_neon(codes: &[i8], x: &[f32]) -> f32 {
         tail_total += *code as f32 * x[full.len() * 8 + index];
     }
     total + tail_total
+}
+
+/// NEON multi-token bf16 row dot: one weight row against up to 4 input
+/// rows — the ARM mirror of `dot_row_bf16_avx2_multi`. Per 8-bf16 chunk
+/// ONE uint16x8 weight load serves the whole token group (the load and
+/// its widening amortize across the group — the multi kernel's reason to
+/// exist); each token holds two 4-lane accumulator chains (the uint16x8's
+/// low/high halves), so the per-token accumulation order is IDENTICAL to
+/// [`dot_row_bf16_neon`]'s — the chunked prefill and the per-position
+/// decode paths stay bit-equal on ARM (the speculative lossless
+/// contract's ARM leg). SAFE code: aarch64 SIMD intrinsics.
+#[cfg(all(target_arch = "aarch64", feature = "neon"))]
+fn dot_row_bf16_neon_multi(
+    row: &[u8],
+    x: &[f32],
+    token_start: usize,
+    token_count: usize,
+    out: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+
+    let cols = row.len() / 2;
+    let (full, tail) = row.as_chunks::<16>(); // 16 bytes = 8 bf16 per chunk
+    // Two 4-lane accumulator chains per token lane, unrolled — the same
+    // register-residency reasoning as the AVX2 kernel's comment.
+    let (mut a00, mut a01, mut a10, mut a11, mut a20, mut a21, mut a30, mut a31) = (
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+    );
+    // x row bases for the (up to) four lanes; inactive lanes reuse lane 0
+    // — the extra FMAs land in accumulators never reduced into `out`.
+    let base0 = x.as_ptr().add(token_start * cols);
+    let base1 = if token_count > 1 {
+        x.as_ptr().add((token_start + 1) * cols)
+    } else {
+        base0
+    };
+    let base2 = if token_count > 2 {
+        x.as_ptr().add((token_start + 2) * cols)
+    } else {
+        base0
+    };
+    let base3 = if token_count > 3 {
+        x.as_ptr().add((token_start + 3) * cols)
+    } else {
+        base0
+    };
+    for (chunk_index, chunk) in full.iter().enumerate() {
+        let w = vld1q_u16(chunk.as_ptr() as *const u16);
+        let f_lo = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(w)), 16));
+        let f_hi = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_high_u16(w)), 16));
+        let base = chunk_index * 8;
+        a00 = vfmaq_f32(a00, f_lo, vld1q_f32(base0.add(base)));
+        a01 = vfmaq_f32(a01, f_hi, vld1q_f32(base0.add(base + 4)));
+        a10 = vfmaq_f32(a10, f_lo, vld1q_f32(base1.add(base)));
+        a11 = vfmaq_f32(a11, f_hi, vld1q_f32(base1.add(base + 4)));
+        a20 = vfmaq_f32(a20, f_lo, vld1q_f32(base2.add(base)));
+        a21 = vfmaq_f32(a21, f_hi, vld1q_f32(base2.add(base + 4)));
+        a30 = vfmaq_f32(a30, f_lo, vld1q_f32(base3.add(base)));
+        a31 = vfmaq_f32(a31, f_hi, vld1q_f32(base3.add(base + 4)));
+    }
+    fn horizontal4(value: float32x4_t) -> f32 {
+        let paired = vpaddq_f32(value, value);
+        vgetq_lane_f32(paired, 0) + vgetq_lane_f32(paired, 1)
+    }
+    let full_count = full.len() * 8;
+    let tails = tail.as_chunks::<2>().0;
+    let accs = [[a00, a01], [a10, a11], [a20, a21], [a30, a31]];
+    // Only the active lanes reduce: inactive lanes' accumulators hold
+    // recomputed lane-0 values and their x rows may not exist.
+    for (token_in_group, slot) in out[..token_count].iter_mut().enumerate() {
+        let x_row = &x
+            [(token_start + token_in_group) * cols..(token_start + token_in_group + 1) * cols];
+        let mut tail_total = 0f32;
+        for (index, byte_pair) in tails.iter().enumerate() {
+            let x_index = full_count + index;
+            tail_total += widen_bf16(byte_pair[0], byte_pair[1]) * x_row[x_index];
+        }
+        *slot = horizontal4(accs[token_in_group][0])
+            + horizontal4(accs[token_in_group][1])
+            + tail_total;
+    }
 }
 
 /// Row-parallel matrix-vector `y = W · x` over stored-precision weight bytes.
@@ -973,6 +1073,13 @@ fn dot_row_bf16_multi_fused(
                 return dot_row_bf16_avx2_multi(row, x, token_start, token_count, out);
             }
         }
+    }
+    #[cfg(all(target_arch = "aarch64", feature = "neon"))]
+    {
+        // SAFE: aarch64 SIMD intrinsics (see the single-token dispatch note).
+        // The weight load + widening amortize across the token group — the
+        // reason the multi kernel exists.
+        return dot_row_bf16_neon_multi(row, x, token_start, token_count, out);
     }
     let cols = row.len() / WeightDType::Bf16.element_size();
     for (index, slot) in out.iter_mut().enumerate() {
@@ -4756,6 +4863,51 @@ mod neon_kernels {
                 (got - expected).abs() <= 1e-4 * scale * (cols as f32).sqrt(),
                 "cols {cols}: got {got} want {expected}"
             );
+        }
+    }
+
+    /// The multi-token kernel vs the per-token kernel: BIT-EQUAL on every
+    /// token (the chunked prefill and the per-position decode paths must
+    /// agree on ARM — the speculative lossless contract's ARM leg). The
+    /// per-token path is itself tolerance-checked against the portable
+    /// reference above.
+    #[test]
+    fn dot_row_bf16_neon_multi_matches_per_token_bit_exact() {
+        let mut state = 0x5eed_0001u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 16) as f32 / u16::MAX as f32 - 0.5) / 16.0
+        };
+        for cols in [1usize, 7, 16, 31, 64, 896] {
+            let mut row_bytes = Vec::with_capacity(cols * 2 + 2);
+            for &value in &(0..cols).map(|_| next()).collect::<Vec<f32>>() {
+                let bits = (value.to_bits() >> 16) as u16;
+                row_bytes.extend_from_slice(&bits.to_le_bytes());
+            }
+            let tokens = 4usize;
+            let x: Vec<f32> = (0..cols * tokens).map(|_| next()).collect();
+            for token_start in 0..tokens {
+                let count = tokens - token_start; // covers the full 1..=GEMM_TOKEN_GROUP range
+                let mut multi = vec![0f32; count];
+                crate::chat::native::ops::test_dot_row_bf16_neon_multi(
+                    &row_bytes,
+                    &x,
+                    token_start,
+                    count,
+                    &mut multi,
+                );
+                for token_in_group in 0..count {
+                    let token = token_start + token_in_group;
+                    let single = crate::chat::native::ops::test_dot_row_bf16_neon(
+                        &row_bytes,
+                        &x[token * cols..(token + 1) * cols],
+                    );
+                    assert_eq!(
+                        multi[token_in_group], single,
+                        "cols {cols} token {token}: the multi and per-token kernels diverged"
+                    );
+                }
+            }
         }
     }
 

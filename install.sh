@@ -104,10 +104,40 @@ trap 'exit 143' TERM
 # avx-vnni > avx2; each cargo feature implies its lower, so one name
 # carries the stack) — probed via /proc/cpuinfo on Linux and sysctl on
 # macOS (the flags print uppercase there; the match is case-blind).
-# aarch64: the instruction map is PROBED and reported — the
-# fp16/dotprod/i8mm/sve counterparts of the x86 tiers — but the portable
-# scalar default builds today (the ARM tiers land in 1.6.1+, P1 #9).
+# aarch64: the instruction map is PROBED and SELECTED — the fp16/bf16/
+# dotprod/i8mm counterparts of the x86 tiers build for this machine
+# (2.1.0 Wave 2 Phase A; neon is the universal baseline).
 detect_tier() {
+    # aarch64 (2.1.0 Wave 2 Phase A): neon is the ARMv8-A baseline (universal),
+    # the higher tiers probe per machine — the x86 build-for-this-machine
+    # contract, mirrored. The binary then requires this machine's tiers.
+    if [ "$ARCH" = "aarch64" ]; then
+        tier="neon"
+        if [ "$OS" = "Linux" ] && [ -r "$CPUINFO" ]; then
+            arm_features=$(grep -m1 '^Features' "$CPUINFO" || true)
+            case "$arm_features" in
+                *asimdhp*|*fphp*)   tier="$tier fp16" ;;
+            esac
+            case "$arm_features" in
+                *bf16*)             tier="$tier bf16" ;;
+            esac
+            case "$arm_features" in
+                *asimddp*)          tier="$tier dotprod" ;;
+            esac
+            case "$arm_features" in
+                *i8mm*)             tier="$tier i8mm" ;;
+            esac
+        fi
+        if [ "$OS" = "Darwin" ]; then
+            for pair in "hw.optional.arm.FEAT_FP16:fp16" "hw.optional.arm.FEAT_BF16:bf16" "hw.optional.arm.FEAT_DotProd:dotprod" "hw.optional.arm.FEAT_I8MM:i8mm"; do
+                key=${pair%%:*}
+                name=${pair##*:}
+                [ "$(sysctl -n "$key" 2>/dev/null)" = "1" ] && tier="$tier $name"
+            done
+        fi
+        echo "$tier"
+        return 0
+    fi
     [ "$ARCH" = "x86_64" ] || return 0
     if [ "$OS" = "Linux" ] && [ -r "$CPUINFO" ]; then
         if grep -q ' avx512_vnni' "$CPUINFO"; then
@@ -138,9 +168,9 @@ detect_tier() {
 # THIS cpu carries (report-only — the portable default builds today).
 report_arm_map() {
     [ "$ARCH" = "aarch64" ] || return 0
-    log "cheetah installer: aarch64 — the portable scalar build (the ARM tiers land in 1.6.1+, P1 #9)"
+    log "cheetah installer: aarch64 — the tier features build for THIS machine (the x86 contract mirrored; 2.1.0 Wave 2 Phase A)"
     if [ "$OS" != "Linux" ] || [ ! -r "$CPUINFO" ]; then
-        log "  neon is the aarch64 baseline (Apple Silicon carries the fp16/dotprod set — the probe reports per-os)"
+        log "  the Darwin aarch64 tiers probe via hw.optional.arm.FEAT_* (detect_tier selects the build set)"
         return 0
     fi
     arm_features=$(grep -m1 '^Features' "$CPUINFO" || true)
@@ -151,7 +181,7 @@ report_arm_map() {
     echo "$arm_features" | grep -q 'i8mm' && future="$future i8mm"
     echo "$arm_features" | grep -q 'sve' && future="$future sve"
     if [ -n "$future" ]; then
-        log "  the tiers this cpu would take once 1.6.1+ unlocks them:$future (neon is the aarch64 baseline)"
+        log "  the higher tiers this cpu carries (detect_tier already selected them):$future"
     else
         log "  neon is the aarch64 baseline; no higher extensions probed"
     fi
