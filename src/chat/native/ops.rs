@@ -5278,7 +5278,7 @@ mod neon_kernels {
 
     #[test]
     fn dot_row_f16_neon_multi_matches_per_token_bit_exact() {
-        let mut state = 0x5eed_00f16u32;
+        let mut state = 0x5eed_00f1u32;
         let mut next = move || {
             state = state.wrapping_mul(1664525).wrapping_add(1013904223);
             ((state >> 16) as f32 / u16::MAX as f32 - 0.5) / 16.0
