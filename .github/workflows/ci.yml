@@ -105,13 +105,17 @@ jobs:
   linux-install-arm:
     name: Linux — install.sh on aarch64 (the portable build; non-gating until P1 #9)
     runs-on: ubuntu-24.04-arm
-    # The aarch64 compile check: the installer's ARM branch runs for real —
-    # the provisioned aarch64 toolchain, the tier-map probe, the portable
-    # scalar build. Non-gating until the ARM tiers land (P1 #9): a red here
-    # is the port's to-do list, not a release blocker.
+    # The ARM tiers landed (2.1.0 Wave 2 ④): the lane now runs the NEON
+    # self-gated kernel tests on real ARM plus the installer's compile
+    # check. Non-gating for one more cycle — promote to gating after the
+    # first green (the tier-map probe needs a re-check against the new
+    # feature names).
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: "Test (the NEON tier: the self-gated kernels on real ARM — 2.1.0 Wave 2 ④)"
+        run: cargo test --release --features neon --bin cheetah neon_kernels
       - name: The in-checkout path — the provisioned aarch64 toolchain + the probe + the release build
         run: |
           sh install.sh

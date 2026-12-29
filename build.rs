@@ -111,6 +111,32 @@ fn main() {
         println!("cargo:rustc-flag=-C");
         println!("cargo:rustc-flag=target-feature=+avx512vnni");
     }
+    // The ARM performance tiers (2.1.0 Wave 2 ④): the aarch64 mirror of
+    // the x86 gates — opt-in, crate-wide, the binary requires the feature
+    // at runtime. The implication chain rides the Cargo feature deps
+    // (fp16/bf16/dotprod/i8mm all imply neon, so NEON emits too).
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+        if env::var_os("CARGO_FEATURE_NEON").is_some() {
+            println!("cargo:rustc-flag=-C");
+            println!("cargo:rustc-flag=target-feature=+neon");
+        }
+        if env::var_os("CARGO_FEATURE_FP16").is_some() {
+            println!("cargo:rustc-flag=-C");
+            println!("cargo:rustc-flag=target-feature=+fp16");
+        }
+        if env::var_os("CARGO_FEATURE_BF16").is_some() {
+            println!("cargo:rustc-flag=-C");
+            println!("cargo:rustc-flag=target-feature=+bf16");
+        }
+        if env::var_os("CARGO_FEATURE_DOTPROD").is_some() {
+            println!("cargo:rustc-flag=-C");
+            println!("cargo:rustc-flag=target-feature=+dotprod");
+        }
+        if env::var_os("CARGO_FEATURE_I8MM").is_some() {
+            println!("cargo:rustc-flag=-C");
+            println!("cargo:rustc-flag=target-feature=+i8mm");
+        }
+    }
     if env::var_os("CARGO_FEATURE_AVX_VNNI").is_some() {
         println!("cargo:rustc-flag=-C");
         println!("cargo:rustc-flag=target-feature=+avxvnni");

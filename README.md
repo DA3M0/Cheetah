@@ -122,6 +122,11 @@ cheetah init /tmp/qwen-0.5b /tmp/qwen-0.5b-prepared
 # build stays runtime-dispatched (runs everywhere, ~85-95% of peak).
 RUSTFLAGS="-C target-cpu=native" cargo build --release --features avx2
 
+# On aarch64 (Apple silicon, Graviton, Ampere): the NEON tier — the bf16
+# and int8 dot kernels on the decode hot path; the higher tiers (fp16,
+# bf16, dotprod, i8mm) compile the ladder for hardware that has them.
+cargo build --release --features neon
+
 # Chat with the prepared model
 cheetah /tmp/qwen-0.5b-prepared
 ```

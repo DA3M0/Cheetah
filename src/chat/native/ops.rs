@@ -171,6 +171,14 @@ fn dot_row_bf16_fused(row: &[u8], x: &[f32]) -> f32 {
             unsafe { return dot_row_bf16_avx2(row, x) }
         }
     }
+    #[cfg(all(target_arch = "aarch64", feature = "neon"))]
+    {
+        // The NEON path is SAFE code: aarch64 SIMD intrinsics cannot fault
+        // on an aarch64 target, and the `neon` feature makes them compile
+        // crate-wide (build.rs). The tree reduction mirrors this kernel's
+        // own family — the per-position and chunked ARM paths share it.
+        return dot_row_bf16_neon(row, x)
+    }
     dot_row_bf16_fused_portable(row, x)
 }
 
@@ -305,6 +313,159 @@ pub unsafe fn test_dot_i8i8_vnni_avx512(a: &[i8], b: &[i8]) -> f32 {
 #[cfg(all(test, target_arch = "x86_64", feature = "avx-vnni"))]
 pub unsafe fn test_dot_i8i8_vnni_avx(a: &[i8], b: &[i8]) -> f32 {
     unsafe { dot_i8i8_vnni_avx(a, b) }
+}
+
+#[doc(hidden)]
+#[cfg(all(test, target_arch = "aarch64", feature = "neon"))]
+pub fn test_dot_row_bf16_neon(row: &[u8], x: &[f32]) -> f32 {
+    dot_row_bf16_neon(row, x)
+}
+
+#[doc(hidden)]
+#[cfg(all(test, target_arch = "aarch64", feature = "neon"))]
+pub fn test_dot_i8_f32_neon(codes: &[i8], x: &[f32]) -> f32 {
+    dot_i8_f32_neon(codes, x)
+}
+
+
+// ---- aarch64 feature probes (the ARM ladder's runtime side — RESERVED) ----
+// The base NEON kernels are compile-gated (opt-in, the avx2 philosophy:
+// the default aarch64 build stays scalar). The probes exist for the
+// future auto-selection and the tier-map reporting; the fp16/dotprod/
+// i8mm slots reserve the paired-quantized domain (the x86 VNNI
+// precedent — the current dots are mixed i8×f32, those instructions
+// need int8×int8).
+
+/// Runtime NEON availability: statically true under the `neon` compile
+/// feature, otherwise the standard runtime detection — aarch64 only.
+#[cfg(target_arch = "aarch64")]
+#[allow(dead_code)] // reserved: the future auto-selection + the tier-map reporting
+pub(crate) fn has_neon() -> bool {
+    #[cfg(feature = "neon")]
+    {
+        true
+    }
+    #[cfg(all(not(feature = "neon"), target_arch = "aarch64"))]
+    {
+        std::arch::is_aarch64_feature_detected!("neon")
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(dead_code)] // reserved: the future auto-selection + the tier-map reporting
+pub(crate) fn has_fp16() -> bool {
+    #[cfg(feature = "fp16")]
+    {
+        true
+    }
+    #[cfg(all(not(feature = "fp16"), target_arch = "aarch64"))]
+    {
+        std::arch::is_aarch64_feature_detected!("fp16")
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(dead_code)] // reserved: the future auto-selection + the tier-map reporting
+pub(crate) fn has_dotprod() -> bool {
+    #[cfg(feature = "dotprod")]
+    {
+        true
+    }
+    #[cfg(all(not(feature = "dotprod"), target_arch = "aarch64"))]
+    {
+        std::arch::is_aarch64_feature_detected!("dotprod")
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(dead_code)] // reserved: the future auto-selection + the tier-map reporting
+pub(crate) fn has_i8mm() -> bool {
+    #[cfg(feature = "i8mm")]
+    {
+        true
+    }
+    #[cfg(all(not(feature = "i8mm"), target_arch = "aarch64"))]
+    {
+        std::arch::is_aarch64_feature_detected!("i8mm")
+    }
+}
+
+// ---- aarch64 NEON kernels (the `neon` compile feature — SAFE code) ----
+// The decode hot path's ARM mirror of the AVX2 kernels: the same chunked
+// loads, the same widen-shift bf16 trick, the same multi-chain FMA
+// structure against a tolerance-tested portable reference.
+
+/// NEON bf16 row dot: each uint16x8 load carries 8 bf16 lanes; each
+/// 4-lane half widens (vmovl) then shifts left 16 — exactly `bf16 << 16`,
+/// bit-casting to the f32 value — and FMA accumulates against x. Two
+/// 4-lane accumulator chains per 8 lanes; the tree reduction runs once
+/// per row.
+#[cfg(all(target_arch = "aarch64", feature = "neon"))]
+fn dot_row_bf16_neon(row: &[u8], x: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+
+    let (full, tail) = row.as_chunks::<16>(); // 16 bytes = 8 bf16 per chunk
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    for (index, chunk) in full.iter().enumerate() {
+        let w = vld1q_u16(chunk.as_ptr() as *const u16);
+        // u16 → u32 zero-extend, then << 16: the lane bit-casts to f32.
+        let f_lo = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(w)), 16));
+        let f_hi = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_high_u16(w)), 16));
+        let base = index * 8;
+        // SAFETY-free: the caller's row/x lengths agree; the loads read
+        // exactly the 8-wide window.
+        let x0 = vld1q_f32(x.as_ptr().add(base));
+        let x1 = vld1q_f32(x.as_ptr().add(base + 4));
+        acc0 = vfmaq_f32(acc0, f_lo, x0);
+        acc1 = vfmaq_f32(acc1, f_hi, x1);
+    }
+    // The tree reduction mirrors the x86 `horizontal_sum`'s pairing
+    // ((l0+l1) + (l2+l3) per accumulator), once per row — negligible next
+    // to the FMA loop.
+    fn horizontal4(value: float32x4_t) -> f32 {
+        let paired = vpaddq_f32(value, value); // [l0+l1, l2+l3, l0+l1, l2+l3]
+        vgetq_lane_f32(paired, 0) + vgetq_lane_f32(paired, 1)
+    }
+    let total = horizontal4(acc0) + horizontal4(acc1);
+    let mut tail_total = 0f32;
+    for (index, byte_pair) in tail.as_chunks::<2>().0.iter().enumerate() {
+        let x_index = full.len() * 8 + index;
+        tail_total += widen_bf16(byte_pair[0], byte_pair[1]) * x[x_index];
+    }
+    total + tail_total
+}
+
+/// NEON int8 dot: eight codes widen s8 → s16 → s32 → f32 per step, so the
+/// weight traffic is a quarter of the f32 path. Two 4-lane FMA chains per
+/// 8 codes, four per 32 — the AVX2 kernel's multi-chain structure (the
+/// FMA latency bound) on NEON.
+#[cfg(all(target_arch = "aarch64", feature = "neon"))]
+fn dot_i8_f32_neon(codes: &[i8], x: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+
+    let (full, tail) = codes.as_chunks::<8>();
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    for (index, chunk) in full.iter().enumerate() {
+        let raw = vld1_s8(chunk.as_ptr());
+        let wide = vmovl_s8(raw); // i16x8
+        let f_lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(wide)));
+        let f_hi = vcvtq_f32_s32(vmovl_s16(vget_high_s16(wide)));
+        let base = index * 8;
+        acc0 = vfmaq_f32(acc0, f_lo, vld1q_f32(x.as_ptr().add(base)));
+        acc1 = vfmaq_f32(acc1, f_hi, vld1q_f32(x.as_ptr().add(base + 4)));
+    }
+    fn horizontal4(value: float32x4_t) -> f32 {
+        let paired = vpaddq_f32(value, value);
+        vgetq_lane_f32(paired, 0) + vgetq_lane_f32(paired, 1)
+    }
+    let total = horizontal4(acc0) + horizontal4(acc1);
+    let mut tail_total = 0f32;
+    for (index, code) in tail.iter().enumerate() {
+        tail_total += *code as f32 * x[full.len() * 8 + index];
+    }
+    total + tail_total
 }
 
 /// Row-parallel matrix-vector `y = W · x` over stored-precision weight bytes.
@@ -973,6 +1134,11 @@ fn dot_i8_f32(codes: &[i8], x: &[f32]) -> f32 {
             // slices have equal length, so every load stays in bounds.
             unsafe { return dot_i8_f32_avx2(codes, x) }
         }
+    }
+    #[cfg(all(target_arch = "aarch64", feature = "neon"))]
+    {
+        // SAFE: aarch64 SIMD intrinsics (see the bf16 dispatch note).
+        return dot_i8_f32_neon(codes, x)
     }
     codes
         .iter()
@@ -4545,6 +4711,63 @@ mod avx512_kernels {
             let x: Vec<f32> = (0..cols).map(|i| ((i % 31) as f32 - 15.0) / 32.0).collect();
             let expected: f32 = codes.iter().zip(x.iter()).map(|(c, v)| *c as f32 * v).sum();
             let got = unsafe { crate::chat::native::ops::test_dot_i8_avx512(&codes, &x) };
+            let scale = expected.abs().max(1.0);
+            assert!(
+                (got - expected).abs() <= 1e-4 * scale * (cols as f32).sqrt(),
+                "cols {cols}: got {got} want {expected}"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64", feature = "neon"))]
+mod neon_kernels {
+    /// The NEON kernels vs the portable scalar reference on random data.
+    /// Self-gating: a neon-featured binary on aarch64 runs exactly where
+    /// the kernels execute (the aarch64 CI lane's ARM hardware). The
+    /// tolerance mirrors the avx512 pair — the bit-exactness contract is
+    /// internal to each kernel family (the per-position and chunked ARM
+    /// paths share these kernels).
+    #[test]
+    fn dot_row_bf16_neon_matches_portable() {
+        let mut state = 0x1234_5678u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 16) as f32 / u16::MAX as f32 - 0.5) / 16.0
+        };
+        for cols in [1usize, 7, 16, 31, 64, 129, 896] {
+            let mut row_bytes = Vec::with_capacity(cols * 2 + 2);
+            let reference: Vec<f32> = (0..cols).map(|_| next()).collect();
+            for &value in &reference {
+                let bits = (value.to_bits() >> 16) as u16;
+                row_bytes.extend_from_slice(&bits.to_le_bytes());
+            }
+            let x: Vec<f32> = (0..cols).map(|_| next()).collect();
+            let dequant: Vec<f32> = row_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| f32::from_bits((u16::from_le_bytes([pair[0], pair[1]]) as u32) << 16))
+                .collect();
+            let expected: f32 = dequant.iter().zip(x.iter()).map(|(w, v)| w * v).sum();
+            let got = crate::chat::native::ops::test_dot_row_bf16_neon(&row_bytes, &x);
+            let scale = expected.abs().max(1.0);
+            assert!(
+                (got - expected).abs() <= 1e-4 * scale * (cols as f32).sqrt(),
+                "cols {cols}: got {got} want {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn dot_i8_neon_matches_portable() {
+        let mut state = 0x8765_4321u32;
+        let next = move || (state.wrapping_mul(1664525).wrapping_add(1013904223) >> 24) as i8;
+        for cols in [1usize, 7, 16, 31, 64, 129, 896] {
+            let codes: Vec<i8> = (0..cols).map(|_| next()).collect();
+            let x: Vec<f32> = (0..cols).map(|i| ((i % 31) as f32 - 15.0) / 32.0).collect();
+            let expected: f32 = codes.iter().zip(x.iter()).map(|(c, v)| *c as f32 * v).sum();
+            let got = crate::chat::native::ops::test_dot_i8_f32_neon(&codes, &x);
             let scale = expected.abs().max(1.0);
             assert!(
                 (got - expected).abs() <= 1e-4 * scale * (cols as f32).sqrt(),

@@ -75,13 +75,17 @@ avx-vnni = ["avx2"]
 # the old Cortexes are NEON-only. The default aarch64 build = the
 # scalar fallback; the features unlock the kernels. SVE defers until a
 # Graviton-class device joins the fleet.
-# arm = []           (the aarch64 dispatch structure — the 1.6 ARM port)
-# neon = ["arm"]     (the base SIMD tier — the avx2 equivalent)
-# fp16 = ["neon"]    (the fp16 arithmetic — the F16 checkpoint compute)
-# bf16 = ["neon"]    (the BF16 arithmetic)
-# dotprod = ["neon"] (the SDOT/UDOT int8 GEMV — the VNNI equivalent)
-# i8mm = ["neon"]    (the int8 matrix multiply — the quantized GEMM accelerator)
-# sve = ["neon"]     (DEFERRED — the scalable vectors; needs a Graviton-class device)
+# ACTIVATED (2.1.0 Wave 2 ④): the base NEON kernels are in — the bf16 row
+# dot and the int8 dot on the decode hot path; the higher tiers compile
+# the ladder (probes + the reserved slots for the paired-quantized domain,
+# mirroring the x86 VNNI precedent).
+arm = []
+neon = ["arm"]
+fp16 = ["neon"]
+bf16 = ["neon"]
+dotprod = ["neon"]
+i8mm = ["neon"]
+sve = ["neon"]     # DEFERRED — the scalable vectors; needs a Graviton-class device
 
 # ── The platform (2.0 — Part Q) ────────────────────────────────────────
 # mac = []          (the macOS substrate: the platform-header branch + the
