@@ -339,6 +339,42 @@ pub fn test_dot_row_bf16_neon_multi(
     dot_row_bf16_neon_multi(row, x, token_start, token_count, out)
 }
 
+#[doc(hidden)]
+#[cfg(all(test, target_arch = "aarch64", feature = "fp16"))]
+pub fn test_dot_row_f16_neon(row: &[u8], x: &[f32]) -> f32 {
+    dot_row_f16_neon(row, x)
+}
+
+#[doc(hidden)]
+#[cfg(all(test, target_arch = "aarch64", feature = "fp16"))]
+pub fn test_dot_row_f16_neon_multi_handle(
+    row: &[u8],
+    x: &[f32],
+    token_start: usize,
+    token_count: usize,
+    out: &mut [f32],
+) {
+    dot_row_f16_neon_multi(row, x, token_start, token_count, out)
+}
+
+#[doc(hidden)]
+#[cfg(all(test, target_arch = "aarch64", feature = "bf16"))]
+pub fn test_dot_bf16_pair_neon(a: &[u8], b: &[u8]) -> f32 {
+    dot_bf16_pair_neon(a, b)
+}
+
+#[doc(hidden)]
+#[cfg(all(test, target_arch = "aarch64", feature = "dotprod"))]
+pub fn test_dot_i8i8_dotprod_neon(a: &[i8], b: &[i8]) -> i32 {
+    dot_i8i8_dotprod_neon(a, b)
+}
+
+#[doc(hidden)]
+#[cfg(all(test, target_arch = "aarch64", feature = "i8mm"))]
+pub fn test_i8mm_tile_neon(a: &[i8], b: &[i8]) -> [i32; 4] {
+    i8mm_tile_neon(a, b)
+}
+
 
 // ---- aarch64 feature probes (the ARM ladder's runtime side — RESERVED) ----
 // The base NEON kernels are compile-gated (opt-in, the avx2 philosophy:
@@ -568,6 +604,222 @@ fn dot_row_bf16_neon_multi(
     }
 }
 
+/// NEON F16 row dot (the `fp16` compile tier — the F16 checkpoint
+/// compute): each uint16x8 load carries 8 f16 lanes; `vcvtq_f32_f16`
+/// widens (exact — f16 to f32 is loss-free) and FMA accumulates against
+/// x. The production hook is the F16-stored units' prefill path.
+#[cfg(all(target_arch = "aarch64", feature = "fp16"))]
+fn dot_row_f16_neon(row: &[u8], x: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+
+    let (full, tail) = row.as_chunks::<16>(); // 16 bytes = 8 f16 per chunk
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    for (index, chunk) in full.iter().enumerate() {
+        let w = vld1q_f16(chunk.as_ptr() as *const f16);
+        let f_lo = vcvtq_f32_f16(vget_low_f16(w));
+        let f_hi = vcvtq_f32_f16(vget_high_f16(w));
+        let base = index * 8;
+        let x0 = vld1q_f32(x.as_ptr().add(base));
+        let x1 = vld1q_f32(x.as_ptr().add(base + 4));
+        acc0 = vfmaq_f32(acc0, f_lo, x0);
+        acc1 = vfmaq_f32(acc1, f_hi, x1);
+    }
+    fn horizontal4(value: float32x4_t) -> f32 {
+        let paired = vpaddq_f32(value, value);
+        vgetq_lane_f32(paired, 0) + vgetq_lane_f32(paired, 1)
+    }
+    let total = horizontal4(acc0) + horizontal4(acc1);
+    let mut tail_total = 0f32;
+    for (index, byte_pair) in tail.as_chunks::<2>().0.iter().enumerate() {
+        let x_index = full.len() * 8 + index;
+        let bits = u16::from_le_bytes([byte_pair[0], byte_pair[1]]);
+        tail_total += half::f16::from_bits(bits).to_f32() * x[x_index];
+    }
+    total + tail_total
+}
+
+/// NEON F16 multi-token row dot: the fp16 mirror of
+/// [`dot_row_bf16_neon_multi`] — one f16 weight load serves the 4-token
+/// group; the per-token accumulation order matches
+/// [`dot_row_f16_neon`]'s (the prefill/decode bit-equality, the same
+/// contract the bf16 pair holds).
+#[cfg(all(target_arch = "aarch64", feature = "fp16"))]
+fn dot_row_f16_neon_multi(
+    row: &[u8],
+    x: &[f32],
+    token_start: usize,
+    token_count: usize,
+    out: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+
+    let cols = row.len() / 2;
+    let (full, tail) = row.as_chunks::<16>();
+    let (mut a00, mut a01, mut a10, mut a11, mut a20, mut a21, mut a30, mut a31) = (
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+    );
+    let base0 = x.as_ptr().add(token_start * cols);
+    let base1 = if token_count > 1 {
+        x.as_ptr().add((token_start + 1) * cols)
+    } else {
+        base0
+    };
+    let base2 = if token_count > 2 {
+        x.as_ptr().add((token_start + 2) * cols)
+    } else {
+        base0
+    };
+    let base3 = if token_count > 3 {
+        x.as_ptr().add((token_start + 3) * cols)
+    } else {
+        base0
+    };
+    for (chunk_index, chunk) in full.iter().enumerate() {
+        let w = vld1q_f16(chunk.as_ptr() as *const f16);
+        let f_lo = vcvtq_f32_f16(vget_low_f16(w));
+        let f_hi = vcvtq_f32_f16(vget_high_f16(w));
+        let base = chunk_index * 8;
+        a00 = vfmaq_f32(a00, f_lo, vld1q_f32(base0.add(base)));
+        a01 = vfmaq_f32(a01, f_hi, vld1q_f32(base0.add(base + 4)));
+        a10 = vfmaq_f32(a10, f_lo, vld1q_f32(base1.add(base)));
+        a11 = vfmaq_f32(a11, f_hi, vld1q_f32(base1.add(base + 4)));
+        a20 = vfmaq_f32(a20, f_lo, vld1q_f32(base2.add(base)));
+        a21 = vfmaq_f32(a21, f_hi, vld1q_f32(base2.add(base + 4)));
+        a30 = vfmaq_f32(a30, f_lo, vld1q_f32(base3.add(base)));
+        a31 = vfmaq_f32(a31, f_hi, vld1q_f32(base3.add(base + 4)));
+    }
+    fn horizontal4(value: float32x4_t) -> f32 {
+        let paired = vpaddq_f32(value, value);
+        vgetq_lane_f32(paired, 0) + vgetq_lane_f32(paired, 1)
+    }
+    let full_count = full.len() * 8;
+    let tails = tail.as_chunks::<2>().0;
+    let accs = [[a00, a01], [a10, a11], [a20, a21], [a30, a31]];
+    for (token_in_group, slot) in out[..token_count].iter_mut().enumerate() {
+        let x_row = &x
+            [(token_start + token_in_group) * cols..(token_start + token_in_group + 1) * cols];
+        let mut tail_total = 0f32;
+        for (index, byte_pair) in tails.iter().enumerate() {
+            let x_index = full_count + index;
+            let bits = u16::from_le_bytes([byte_pair[0], byte_pair[1]]);
+            tail_total += half::f16::from_bits(bits).to_f32() * x_row[x_index];
+        }
+        *slot = horizontal4(accs[token_in_group][0])
+            + horizontal4(accs[token_in_group][1])
+            + tail_total;
+    }
+}
+
+/// NEON BF16 paired dot (the `bf16` compile tier — RESERVED for the
+/// paired-quantized domain): `vbfdotq_f32` multiplies bf16×bf16 pairs into
+/// f32 accumulators. The production dots today are mixed (bf16 weights ×
+/// f32 activations — the plain widening kernels cover those), so this
+/// kernel has no production call site yet — the x86 VNNI precedent: the
+/// instruction's kernel + its exactness test land with the domain.
+#[cfg(all(target_arch = "aarch64", feature = "bf16"))]
+fn dot_bf16_pair_neon(a: &[u8], b: &[u8]) -> f32 {
+    use std::arch::aarch64::*;
+
+    let (a_full, a_tail) = a.as_chunks::<16>();
+    let mut acc = vdupq_n_f32(0.0);
+    for (index, chunk) in a_full.iter().enumerate() {
+        let wa = vld1q_u16(chunk.as_ptr() as *const u16);
+        let wb = vld1q_u16(b[index * 16..(index + 1) * 16].as_ptr() as *const u16);
+        // vbfdotq takes the bf16 payloads as u16 vectors — the reinterpret
+        // is the dtype, not a conversion.
+        acc = vbfdotq_f32(
+            acc,
+            vreinterpretq_f16_u16(wa),
+            vreinterpretq_f16_u16(wb),
+        );
+    }
+    fn horizontal4(value: float32x4_t) -> f32 {
+        let paired = vpaddq_f32(value, value);
+        vgetq_lane_f32(paired, 0) + vgetq_lane_f32(paired, 1)
+    }
+    let total = horizontal4(acc);
+    let mut tail_total = 0f32;
+    let pairs = a_tail.as_chunks::<2>().0;
+    for (index, pair) in pairs.iter().enumerate() {
+        let wa = half::bf16::from_bits(u16::from_le_bytes([pair[0], pair[1]])).to_f32();
+        let bp = b[a_full.len() * 16 + index * 2..a_full.len() * 16 + index * 2 + 2]
+            .try_into()
+            .expect("two bytes");
+        let wb = half::bf16::from_bits(u16::from_le_bytes(bp)).to_f32();
+        tail_total += wa * wb;
+    }
+    total + tail_total
+}
+
+/// NEON DotProd int8×int8 dot (the `dotprod` compile tier — RESERVED for
+/// the paired-quantized domain): `vsdotq_s32` does four-way signed int8
+/// products into i32 lanes; the accumulation is EXACT int32 (the i64
+/// scalar reference compares exactly, the VNNI test's style). Reserved:
+/// the production dots today are mixed i8×f32.
+#[cfg(all(target_arch = "aarch64", feature = "dotprod"))]
+fn dot_i8i8_dotprod_neon(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::aarch64::*;
+
+    let (full, tail) = a.as_chunks::<16>();
+    let mut acc = vdupq_n_s32(0);
+    for (index, chunk) in full.iter().enumerate() {
+        let va = vld1q_s8(chunk.as_ptr());
+        let vb = vld1q_s8(b[index * 16..(index + 1) * 16].as_ptr());
+        acc = vsdotq_s32(acc, va, vb);
+    }
+    // Exact int32 horizontal sum (the i32 lane tree — no rounding exists).
+    let pairs = vpaddq_s32(acc, acc);
+    let quad = vpaddq_s32(pairs, pairs);
+    let mut total = vgetq_lane_s32(quad, 0);
+    for (index, code) in tail.iter().enumerate() {
+        total += *code as i32 * b[full.len() * 16 + index] as i32;
+    }
+    total
+}
+
+/// NEON I8MM 2×8×2 int8 matmul tile (the `i8mm` compile tier — RESERVED
+/// for the paired-quantized domain): `vmmlaq_s32` multiplies A (2 rows ×
+/// 8 cols) by B (8 rows × 2 cols) into a 2×2 i32 tile per instruction —
+/// the quantized-GEMM accelerator x86 lacks. The packing makes the
+/// layout explicit: A rows contiguous, B columns interleaved (the SMMLA
+/// operand convention). RESERVED: no production call site yet.
+#[cfg(all(target_arch = "aarch64", feature = "i8mm"))]
+fn i8mm_tile_neon(a: &[i8], b: &[i8]) -> [i32; 4] {
+    use std::arch::aarch64::*;
+
+    debug_assert_eq!(a.len(), 16); // 2 rows × 8 cols
+    debug_assert_eq!(b.len(), 16); // 8 rows × 2 cols
+    let mut a_packed = [0i8; 16];
+    a_packed[..8].copy_from_slice(&a[..8]); // A row 0
+    a_packed[8..].copy_from_slice(&a[8..16]); // A row 1
+    let mut b_packed = [0i8; 16];
+    for (col, out) in b_packed.chunks_exact_mut(2).enumerate() {
+        out[0] = b[col * 2]; // B row `col`, column 0
+        out[1] = b[col * 2 + 1]; // B row `col`, column 1
+    }
+    let acc = vdupq_n_s32(0);
+    let result = vmmlaq_s32(
+        acc,
+        vld1q_s8(a_packed.as_ptr()),
+        vld1q_s8(b_packed.as_ptr()),
+    );
+    // The SMMLA lane order: [row0·col0, row1·col0, row0·col1, row1·col1].
+    let mut out = [0i32; 4];
+    out[0] = vgetq_lane_s32(result, 0);
+    out[1] = vgetq_lane_s32(result, 2);
+    out[2] = vgetq_lane_s32(result, 1);
+    out[3] = vgetq_lane_s32(result, 3);
+    out
+}
+
 /// Row-parallel matrix-vector `y = W · x` over stored-precision weight bytes.
 ///
 /// BF16 rows take the fused widening kernel (AVX2+FMA when the CPU supports
@@ -604,6 +856,31 @@ pub fn gemv(weight: &[u8], dtype: WeightDType, rows: usize, cols: usize, x: &[f3
         return;
     }
     // f16/f32: one dequant scratch per sequential call or per rayon chunk.
+    // The NEON fp16 tier dots the f16 row DIRECTLY (the vcvt widening is
+    // exact and skips the scratch round-trip); the F32 dtype keeps the
+    // scratch path.
+    #[cfg(all(target_arch = "aarch64", feature = "fp16"))]
+    if matches!(dtype, WeightDType::F16) {
+        let dot_row = |row_bytes: &[u8]| -> f32 { dot_row_f16_neon(row_bytes, x) };
+        if rows <= GEMV_CHUNK_ROWS {
+            for (row, y_value) in y.iter_mut().enumerate() {
+                let row_bytes = &weight[row * row_stride..(row + 1) * row_stride];
+                *y_value = dot_row(row_bytes);
+            }
+            return;
+        }
+        y.par_chunks_mut(GEMV_CHUNK_ROWS)
+            .enumerate()
+            .for_each(|(chunk, out)| {
+                let row_start = chunk * GEMV_CHUNK_ROWS;
+                for (index_in_chunk, y_value) in out.iter_mut().enumerate() {
+                    let row = row_start + index_in_chunk;
+                    let row_bytes = &weight[row * row_stride..(row + 1) * row_stride];
+                    *y_value = dot_row(row_bytes);
+                }
+            });
+        return;
+    }
     let dot_row = |row_bytes: &[u8], scratch: &mut [f32]| -> f32 {
         dequant_row(row_bytes, dtype, scratch);
         dot_f32(scratch, x)
@@ -737,6 +1014,29 @@ fn gemm_row_block(
     out: &mut [f32],
 ) {
     if matches!(dtype, WeightDType::F16) {
+        #[cfg(all(target_arch = "aarch64", feature = "fp16"))]
+        {
+            // The NEON fp16 tier: one f16 weight load serves the token
+            // group (the bf16 block's structure mirrored exactly).
+            let row_stride = cols * WeightDType::F16.element_size();
+            for token_start in (0..n).step_by(GEMM_TOKEN_GROUP) {
+                let token_count = GEMM_TOKEN_GROUP.min(n - token_start);
+                for index_in_block in 0..block_rows {
+                    let row = row_start + index_in_block;
+                    let row_bytes = &weight[row * row_stride..(row + 1) * row_stride];
+                    let out_row = &mut out[index_in_block * n..(index_in_block + 1) * n];
+                    dot_row_f16_neon_multi(
+                        row_bytes,
+                        x,
+                        token_start,
+                        token_count,
+                        &mut out_row[token_start..token_start + token_count],
+                    );
+                }
+            }
+            return;
+        }
+        #[allow(unreachable_code)]
         return gemm_row_block_f16(weight, cols, x, n, row_start, block_rows, out);
     }
     debug_assert!(matches!(dtype, WeightDType::Bf16));
@@ -4905,6 +5205,159 @@ mod neon_kernels {
                     assert_eq!(
                         multi[token_in_group], single,
                         "cols {cols} token {token}: the multi and per-token kernels diverged"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The fp16 tier: the single dot tolerance vs the half-exact reference,
+    /// and the multi kernel vs the single kernel BIT-EQUAL (the same
+    /// contract the bf16 pair holds).
+    #[test]
+    fn dot_row_f16_neon_matches_portable() {
+        let mut state = 0xa11c_e5ed_u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 16) as f32 / u16::MAX as f32 - 0.5) / 16.0
+        };
+        for cols in [1usize, 7, 16, 31, 64, 129, 896] {
+            let mut row_bytes = Vec::with_capacity(cols * 2 + 2);
+            let half_reference: Vec<f32> = (0..cols).map(|_| next()).collect();
+            for &value in &half_reference {
+                let bits = half::f16::from_f32(value).to_bits();
+                row_bytes.extend_from_slice(&bits.to_le_bytes());
+            }
+            let x: Vec<f32> = (0..cols).map(|_| next()).collect();
+            let dequant: Vec<f32> = row_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| half::f16::from_bits(u16::from_le_bytes([pair[0], pair[1]])).to_f32())
+                .collect();
+            let expected: f32 = dequant.iter().zip(x.iter()).map(|(w, v)| w * v).sum();
+            let got = crate::chat::native::ops::test_dot_row_f16_neon(&row_bytes, &x);
+            let scale = expected.abs().max(1.0);
+            assert!(
+                (got - expected).abs() <= 1e-4 * scale * (cols as f32).sqrt(),
+                "cols {cols}: got {got} want {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn dot_row_f16_neon_multi_matches_per_token_bit_exact() {
+        let mut state = 0x5eed_00f16u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 16) as f32 / u16::MAX as f32 - 0.5) / 16.0
+        };
+        for cols in [1usize, 7, 16, 31, 896] {
+            let mut row_bytes = Vec::with_capacity(cols * 2 + 2);
+            for &value in &(0..cols).map(|_| next()).collect::<Vec<f32>>() {
+                let bits = half::f16::from_f32(value).to_bits();
+                row_bytes.extend_from_slice(&bits.to_le_bytes());
+            }
+            let tokens = 4usize;
+            let x: Vec<f32> = (0..cols * tokens).map(|_| next()).collect();
+            for token_start in 0..tokens {
+                let count = tokens - token_start;
+                let mut multi = vec![0f32; count];
+                crate::chat::native::ops::test_dot_row_f16_neon_multi_handle(
+                    &row_bytes,
+                    &x,
+                    token_start,
+                    count,
+                    &mut multi,
+                );
+                for token_in_group in 0..count {
+                    let token = token_start + token_in_group;
+                    let single = crate::chat::native::ops::test_dot_row_f16_neon(
+                        &row_bytes,
+                        &x[token * cols..(token + 1) * cols],
+                    );
+                    assert_eq!(
+                        multi[token_in_group], single,
+                        "cols {cols} token {token}: the f16 multi and per-token kernels diverged"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The bf16 paired dot: tolerance vs the f32-of-bf16 scalar reference.
+    #[test]
+    fn dot_bf16_pair_neon_matches_portable() {
+        let mut state = 0xbf16_0001u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 16) as f32 / u16::MAX as f32 - 0.5) / 16.0
+        };
+        for cols in [1usize, 7, 16, 31, 64, 896] {
+            let a: Vec<f32> = (0..cols).map(|_| next()).collect();
+            let b: Vec<f32> = (0..cols).map(|_| next()).collect();
+            let mut a_bytes = Vec::with_capacity(cols * 2);
+            let mut b_bytes = Vec::with_capacity(cols * 2);
+            for (first, second) in a.iter().zip(b.iter()) {
+                a_bytes.extend_from_slice(&half::bf16::from_f32(*first).to_bits().to_le_bytes());
+                b_bytes.extend_from_slice(&half::bf16::from_f32(*second).to_bits().to_le_bytes());
+            }
+            let expected: f32 = a
+                .iter()
+                .zip(b.iter())
+                .map(|(x, y)| half::bf16::from_f32(*x).to_f32() * half::bf16::from_f32(*y).to_f32())
+                .sum();
+            let got = crate::chat::native::ops::test_dot_bf16_pair_neon(&a_bytes, &b_bytes);
+            let scale = expected.abs().max(1.0);
+            assert!(
+                (got - expected).abs() <= 1e-3 * scale * (cols as f32).sqrt(),
+                "cols {cols}: got {got} want {expected}"
+            );
+        }
+    }
+
+    /// The DotProd int8×int8 dot: EXACT vs the i64 scalar reference (the
+    /// int32 accumulation has no rounding — the VNNI test's style).
+    #[test]
+    fn dot_i8i8_dotprod_neon_matches_scalar() {
+        let state = 0xfeed_d070u32;
+        let next = move |index: usize| {
+            let s = state.wrapping_add((index as u32).wrapping_mul(1013904223));
+            (s.wrapping_mul(1664525) >> 24) as i8
+        };
+        for cols in [1usize, 15, 16, 17, 63, 64, 65, 1024] {
+            let a: Vec<i8> = (0..cols).map(|i| next(i)).collect();
+            let b: Vec<i8> = (0..cols).map(|i| next(i + 1000)).collect();
+            let expected: i64 = a
+                .iter()
+                .zip(b.iter())
+                .map(|(x, y)| *x as i64 * *y as i64)
+                .sum();
+            let got = crate::chat::native::ops::test_dot_i8i8_dotprod_neon(&a, &b);
+            assert_eq!(got as i64, expected, "cols {cols}: dotprod diverged");
+        }
+    }
+
+    /// The I8MM 2×8×2 tile: EXACT vs the scalar triple loop (the lane
+    /// mapping is the test's subject — a wrong SMMLA decode fails here).
+    #[test]
+    fn i8mm_tile_neon_matches_scalar() {
+        let mut state = 0x18aa_0001u32;
+        let next = move || (state.wrapping_mul(1664525) >> 24) as i8;
+        for _case in 0..8 {
+            let a: Vec<i8> = (0..16).map(|i| next(i)).collect(); // 2 rows × 8
+            let b: Vec<i8> = (0..16).map(|i| next(i + 31)).collect(); // 8 × 2
+            let tile = crate::chat::native::ops::test_i8mm_tile_neon(&a, &b);
+            // The mapping the kernel documents: [r0c0, r0c1, r1c0, r1c1].
+            for row in 0..2usize {
+                for col in 0..2usize {
+                    let expected: i32 = (0..8usize)
+                        .map(|k| a[row * 8 + k] as i32 * b[k * 2 + col] as i32)
+                        .sum();
+                    assert_eq!(
+                        tile[row * 2 + col],
+                        expected,
+                        "row {row} col {col}: the SMMLA lane decode diverged"
                     );
                 }
             }

@@ -134,8 +134,11 @@ jobs:
           rustc -O /tmp/probe/main.rs -o /tmp/probe/probe
           /tmp/probe/probe
           grep -oE "fphp|asimdhp|bf16|asimddp|i8mm|sve" /proc/cpuinfo | sort -u || true
-      - name: "Test (the NEON tier: the self-gated kernels on real ARM — 2.1.0 Wave 2 ④)"
-        run: cargo test --release --features neon --bin cheetah neon_kernels
+      - name: "Test (the NEON + fp16 tiers: the self-gated kernels on real ARM — 2.1.0 Wave 2 ④)"
+        run: cargo test --release --features neon,fp16 --bin cheetah neon_kernels
+      - name: "Test (the higher tiers: bf16/dotprod/i8mm — the exact-math mappings, non-gating until green)"
+        run: cargo test --release --features neon,fp16,bf16,dotprod,i8mm --bin cheetah neon_kernels
+        continue-on-error: true
       - name: The in-checkout path — the provisioned aarch64 toolchain + the probe + the release build
         run: |
           sh install.sh
