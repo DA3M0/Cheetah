@@ -17,11 +17,14 @@
 #   sh install.sh                        # from a clone: builds the checkout
 #
 # Environment (all optional):
-#   CHEETAH_VERSION       the source tag for the curl|sh path (default
-#                         v1.6.0; "main" tracks the branch)
+#   CHEETAH_VERSION       the source tag override (default: the LATEST
+#                         GitHub release, resolved live; "main" tracks the
+#                         branch). The interactive mode lists the releases
+#                         and asks.
 #   CHEETAH_SRC           build a local source tree instead of downloading
 #   CHEETAH_SRC_URL       build from an arbitrary source tarball URL
-#   CHEETAH_RUST_VERSION  the toolchain pin (default 1.98.0)
+#   CHEETAH_RUST_VERSION  the toolchain pin (default: the CURRENT stable,
+#                         resolved live from the Rust channel manifest)
 #   CHEETAH_RUST_MIRROR   the Rust dist mirror base (e.g.
 #                         https://mirrors.tuna.tsinghua.edu.cn/rustup)
 #   CHEETAH_VULKAN=1      opt into the Vulkan backend (needs a GLSL compiler
@@ -40,8 +43,8 @@
 # Disk: ~3 GB free in TMPDIR during the build (cleaned after).
 set -eu
 
-RUST_VERSION="${CHEETAH_RUST_VERSION:-1.98.0}"
-CHEETAH_VERSION="${CHEETAH_VERSION:-v1.6.0}"
+RUST_VERSION="${CHEETAH_RUST_VERSION:-}"
+CHEETAH_VERSION="${CHEETAH_VERSION:-}"
 REPO="DA3M0/Cheetah"
 INSTALL_DIR="${HOME}/.local/bin"
 CPUINFO="/proc/cpuinfo"
@@ -98,6 +101,74 @@ cleanup() { [ "${CHEETAH_KEEP:-0}" = "1" ] || rm -rf "$WORK"; }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# ── the version resolution (the releases-driven flow) ──────────────────
+# The available cheetah releases, newest first (the GitHub API; no auth —
+# the 60/hr anonymous budget is ample for an installer). A piped stdin
+# (curl | sh) skips the interactive pick and takes the newest.
+fetch_releases() {
+    fetch /tmp/cheetah-releases.json "https://api.github.com/repos/${REPO}/releases?per_page=10" \
+        || return 1
+    # The tag names in arrival order, the v-prefixed semver-ish only.
+    grep -o '"tag_name": *"[^"]*"' /tmp/cheetah-releases.json \
+        | sed 's/"tag_name": *"//; s/"$//' \
+        | grep '^v[0-9]' || true
+}
+
+select_version() {
+    # $1 = the newline-separated tag list; echoes the chosen tag.
+    releases="$1"
+    latest=$(printf '%s' "$releases" | head -n 1)
+    if [ -z "$latest" ]; then
+        latest="${CHEETAH_VERSION:-v2.1.0}"
+        log "cheetah installer: the releases query failed — falling back to ${latest}"
+        CHEETAH_VERSION="$latest"
+        return 0
+    fi
+    if [ ! -t 0 ]; then
+        log "cheetah installer: the non-interactive install — the latest release (${latest})"
+        CHEETAH_VERSION="$latest"
+        return 0
+    fi
+    # The interactive pick (a TTY): the list + the numbered prompt.
+    log "cheetah installer: the detected platform — ${OS} / ${ARCH} (the CPU tier: ${TIER:-scalar})"
+    index=0
+    printf '%s' "$releases" | while IFS= read -r tag; do
+        index=$((index + 1))
+        marker=""
+        [ "$index" = "1" ] && marker=" (latest)"
+        echo "  ${index}) ${tag}${marker}"
+    done
+    printf "Install which version? [1]: "
+    read -r choice || choice="1"
+    [ -z "$choice" ] && choice="1"
+    case "$choice" in
+        *[!0-9]*|'') choice="1" ;;
+    esac
+    chosen=$(printf '%s' "$releases" | sed -n "${choice}p")
+    [ -n "$chosen" ] || chosen="$latest"
+    log "cheetah installer: installing ${chosen}"
+    CHEETAH_VERSION="$chosen"
+}
+
+# The current stable toolchain, resolved live from the Rust channel
+# manifest (no hardcoded pin — the installer always builds with the
+# toolchain the release expects: the CURRENT stable).
+detect_rust_version() {
+    [ -n "${CHEETAH_RUST_VERSION:-}" ] && { echo "$CHEETAH_RUST_VERSION"; return 0; }
+    manifest=$(fetch - "https://static.rust-lang.org/dist/channel-rust-stable.toml" && cat /tmp/cheetah-rust-channel.toml 2>/dev/null) || true
+    # `fetch -` streams to stdout in some fetchers; do the two-step for the
+    # file-based one.
+    if [ -z "$manifest" ]; then
+        fetch /tmp/cheetah-rust-channel.toml "https://static.rust-lang.org/dist/channel-rust-stable.toml" || true
+        manifest=$(cat /tmp/cheetah-rust-channel.toml 2>/dev/null || true)
+    fi
+    # The manifest's FIRST version field is cargo's — anchor on the
+    # [pkg.rust] section and strip the hash parenthetical (the tarball
+    # needs the bare version).
+    version=$(printf '%s' "$manifest" | awk '/^\[pkg\.rust\]/{found=1; next} found && /^version/{gsub(/^version = "/, ""); sub(/ .*/, ""); print; exit}')
+    [ -n "$version" ] && echo "$version" || echo ""
+}
 
 # ── the CPU tier detection ─────────────────────────────────────────────
 # x86_64: the extension tiers, highest first (avx512-vnni > avx512 >
@@ -236,6 +307,22 @@ if [ -z "$SRC" ] && [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/Cargo.toml" ]; the
     log "the source: the checkout at $SRC"
 fi
 if [ -z "$SRC" ]; then
+    # The version resolution (v2): the releases-driven, no hardcoded pins.
+    # The platform summary prints first (the user sees what was detected),
+    # then the release list (interactive on a TTY, the latest when piped),
+    # then the toolchain resolves live from the Rust channel manifest.
+    if [ -z "$CHEETAH_VERSION" ]; then
+        releases=$(fetch_releases || true)
+        TIER="$(detect_tier 2>/dev/null || true)"
+        select_version "$releases"
+    fi
+    if [ -z "$RUST_VERSION" ]; then
+        RUST_VERSION="$(detect_rust_version)"
+        if [ -z "$RUST_VERSION" ]; then
+            fail "the Rust toolchain version could not be resolved (set CHEETAH_RUST_VERSION to pin one)"
+        fi
+    fi
+    log "cheetah installer: the toolchain — stable ${RUST_VERSION} (resolved live)"
     if [ -n "${CHEETAH_SRC_URL:-}" ]; then
         URL="$CHEETAH_SRC_URL"
     elif [ "$CHEETAH_VERSION" = "main" ]; then
