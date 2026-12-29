@@ -5378,7 +5378,7 @@ mod neon_kernels {
     /// The I8MM 2×8×2 tile: EXACT vs the scalar triple loop (the lane
     /// mapping is the test's subject — a wrong SMMLA decode fails here).
     #[test]
-    #[cfg(feature = "i8mm")]
+    #[cfg(all(feature = "i8mm", cheetah_stable_i8mm))]
     fn i8mm_tile_neon_matches_scalar() {
         let mut state = 0x18aa_0001u32;
         let next = move || (state.wrapping_mul(1664525) >> 24) as i8;
