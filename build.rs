@@ -137,6 +137,53 @@ fn main() {
             println!("cargo:rustc-flag=target-feature=+i8mm");
         }
     }
+    // The aarch64 nightly-gated intrinsics probe (2.1.0 Wave 2): the bf16
+    // (vbfdotq) and i8mm (vmmlaq) intrinsics are gated behind the nightly
+    // `stdarch_neon_bf16`/`stdarch_neon_i8mm` features — compile a probe
+    // and emit the cfg so the kernels activate only where the toolchain
+    // supports them (stable builds skip cleanly; the features become
+    // documented no-ops until Rust stabilizes the gates).
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+        let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        for (name, intrinsic) in [
+            ("cheetah_stable_bf16", "vbfdotq_f32"),
+            ("cheetah_stable_i8mm", "vmmlaq_s32"),
+            ("cheetah_stable_dotprod", "vsdotq_s32"),
+        ] {
+            let probe_dir = std::env::temp_dir().join(format!("cheetah-isa-{}", name));
+            let _ = std::fs::create_dir_all(&probe_dir);
+            let probe_src = probe_dir.join("probe.rs");
+            std::fs::write(
+                &probe_src,
+                format!(
+                    "#[cfg(target_arch = \"aarch64\")]\npub fn probe() {{\n    use std::arch::aarch64::*;\n    unsafe {{\n        let acc = vdupq_n_f32(0.0);\n        let a = vld1q_u8([0u8; 16].as_ptr());\n        let b = vld1q_u8([0u8; 16].as_ptr());\n        let _ = {intrinsic}(acc, a, b);\n    }}\n}}\n"
+                ),
+            )
+            .ok();
+            let out = probe_dir.join("probe.rlib");
+            let compiled = std::process::Command::new(&rustc)
+                .args([
+                    "--edition",
+                    "2021",
+                    "--target",
+                    "aarch64-unknown-linux-gnu",
+                    "--crate-type",
+                    "lib",
+                    "-C",
+                    "target-feature=+neon,+bf16,+i8mm",
+                    "-o",
+                ])
+                .arg(&out)
+                .arg(&probe_src)
+                .output();
+            if let Ok(output) = compiled {
+                if output.status.success() {
+                    println!("cargo:rustc-cfg={name}");
+                }
+            }
+            let _ = std::fs::remove_dir_all(&probe_dir);
+        }
+    }
     if env::var_os("CARGO_FEATURE_AVX_VNNI").is_some() {
         println!("cargo:rustc-flag=-C");
         println!("cargo:rustc-flag=target-feature=+avxvnni");
