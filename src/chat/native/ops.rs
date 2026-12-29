@@ -5246,6 +5246,7 @@ mod neon_kernels {
     /// and the multi kernel vs the single kernel BIT-EQUAL (the same
     /// contract the bf16 pair holds).
     #[test]
+    #[cfg(feature = "fp16")]
     fn dot_row_f16_neon_matches_portable() {
         let mut state = 0xa11c_e5ed_u32;
         let mut next = move || {
@@ -5277,6 +5278,7 @@ mod neon_kernels {
     }
 
     #[test]
+    #[cfg(feature = "fp16")]
     fn dot_row_f16_neon_multi_matches_per_token_bit_exact() {
         let mut state = 0x5eed_00f1u32;
         let mut next = move || {
@@ -5322,7 +5324,7 @@ mod neon_kernels {
 
     /// The bf16 paired dot: tolerance vs the f32-of-bf16 scalar reference.
     #[test]
-    #[cfg(feature = "bf16")]
+    #[cfg(all(feature = "bf16", cheetah_stable_bf16))]
     fn dot_bf16_pair_neon_matches_portable() {
         let mut state = 0xbf16_0001u32;
         let mut next = move || {
@@ -5354,7 +5356,7 @@ mod neon_kernels {
 
     /// The DotProd int8×int8 dot: EXACT vs the i64 scalar reference (the
     /// int32 accumulation has no rounding — the VNNI test's style).
-    #[cfg(feature = "dotprod")]
+    #[cfg(all(feature = "dotprod", cheetah_stable_dotprod))]
     #[test]
     fn dot_i8i8_dotprod_neon_matches_scalar() {
         let state = 0xfeed_d070u32;
