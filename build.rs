@@ -95,6 +95,30 @@ fn main() {
         .extra_warnings(true)
         .compile("cheetah_init");
 
+    // The Metal substrate (2.1.0 Wave 2 ⑤): macOS-only, behind the `metal`
+    // feature. The Objective-C++ implementation (.mm) compiles natively on
+    // macOS (Xcode's clang handles the .mm + the Metal framework links);
+    // non-macOS builds skip it entirely (the feature is a documented no-op
+    // off macOS).
+    let is_macos = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
+    if env::var_os("CARGO_FEATURE_METAL").is_some() {
+        if !is_macos {
+            println!("cargo:warning=the metal capability is macOS-only — the feature is a no-op on this target");
+        } else {
+            println!("cargo:rerun-if-changed=substrate/metal/cheetah_metal.h");
+            println!("cargo:rerun-if-changed=substrate/metal/cheetah_metal.mm");
+            let mut build = cc::Build::new();
+            build
+                .file("substrate/metal/cheetah_metal.mm")
+                .include("substrate/metal")
+                .warnings(true)
+                .extra_warnings(true)
+                .compile("cheetah_metal");
+            println!("cargo:rustc-link-lib=framework=Metal");
+            println!("cargo:rustc-link-lib=framework=Foundation");
+        }
+    }
+
     // Compile-time CPU feature gates (v1.3.4): `avx2` / `avx512-vnni` enable
     // the target features crate-wide — the kernels' runtime detection
     // short-circuits (see `ops::has_avx2`) and LLVM can auto-vectorize the

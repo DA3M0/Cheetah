@@ -150,6 +150,21 @@ jobs:
   # The macOS install check lives in macos-install.yml — dispatch-only,
   # after the two in-matrix attempts died runnerless (macos-14 placement).
 
+  macos-metal-skeleton:
+    name: macOS — the Metal substrate compile check (the skeleton segment)
+    runs-on: macos-latest
+    # The Metal skeleton (2.1.0 Wave 2 ⑤): the .mm substrate compiles on
+    # the runner's Xcode toolchain and the Metal/Foundation frameworks
+    # link. Non-gating for the first cycle (the compile is the segment's
+    # gate; the MSL port + the device parity ride the Mac runner's free
+    # windows after the head farm).
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build (the metal capability: the substrate compiles + links)
+        run: cargo build --release --features metal
+
   linux-image:
     name: Linux — image feature (the vision tower)
     runs-on: ubuntu-latest
