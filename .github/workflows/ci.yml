@@ -137,7 +137,7 @@ jobs:
           echo "host model: $(sysctl -n hw.model 2>/dev/null || echo '?')"
           echo "host chip: $(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo '?')"
           echo "host cores: $(sysctl -n hw.ncpu 2>/dev/null || echo '?')"
-          echo "host memory bytes: $(sysctl -n hw.memsize 2>/dev/null || echo '?')
+          echo "host memory bytes: $(sysctl -n hw.memsize 2>/dev/null || echo '?')"
       - name: "Test (the NEON + fp16 tiers: the self-gated kernels on real ARM — 2.1.0 Wave 2 ④)"
         run: cargo test --release --features neon,fp16 --bin cheetah neon_kernels
       - name: "Test (the FULL suite on real ARM — the aarch64 regression gate)"
