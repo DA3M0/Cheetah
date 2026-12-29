@@ -35,10 +35,17 @@ void mt_free_vram(void *pointer);
  * the MSL kernels port lands. */
 int mt_ready(void);
 
-/* Computes row-major C[M,N] = A[M,K] * B[K,N]. The SKELETON: returns -1
- * with a stderr note (the MSL kernels port pending). */
+/* Computes row-major C[M,N] = A[M,K] * B[K,N]. REAL (the segment 2
+ * dispatch): the MSL kernel compiles at runtime (makeLibrary), the
+ * transient buffers ride the shared pool's semantics, the dispatch is
+ * synchronous (waitUntilCompleted — the v0; the async batching rides
+ * later). Returns 0 on success, -1 on any failure (c is unchanged). */
 int mt_matmul_checked(const float *a, const float *b, float *c,
                       int m, int k, int n);
+/* Same operation with a row-major BF16 matrix B (the uint16 lanes are the
+ * bf16 payloads — the same contract as vk_matmul_bf16_checked). */
+int mt_matmul_bf16_checked(const float *a, const uint16_t *b, float *c,
+                           int m, int k, int n);
 
 #ifdef __cplusplus
 }

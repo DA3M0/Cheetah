@@ -7,6 +7,8 @@ pub(crate) mod grammar;
 #[cfg(feature = "image")]
 pub(crate) mod image;
 pub(crate) mod lora;
+#[cfg(feature = "metal")]
+pub(crate) mod metal;
 pub(crate) use lora::merge_export;
 pub(crate) mod moe;
 pub(crate) mod native;
