@@ -23,82 +23,88 @@
 // matmul_bf16.comp — the GLSL structure translated 1:1: the 16×16
 // threadgroups, the bounds guard, the naive indexed accumulation, the
 // transpose/bf16-packed semantics verbatim) ─────────────────────────────
-static NSString *const kMatmulF32Source = @"\
-#include <metal_stdlib>\n\
-using namespace metal;\n\
-\n\
-struct Dimensions {\n\
-    uint m;\n\
-    uint k;\n\
-    uint n;\n\
-    uint transpose_b;\n\
-};\n\
-\n\
-kernel void matmul_f32(device const float* a [[buffer(0)]],\n\
-                       device const float* b [[buffer(1)]],\n\
-                       device float* c [[buffer(2)]],\n\
-                       constant Dimensions& dimensions [[buffer(3)]],\n\
-                       uint2 gid [[thread_position_in_grid]]) {\n\
-    uint row = gid.y;\n\
-    uint column = gid.x;\n\
-    if (row >= dimensions.m || column >= dimensions.n) {\n\
-        return;\n\
-    }\n\
-    float sum = 0.0;\n\
-    for (uint index = 0; index < dimensions.k; ++index) {\n\
-        uint b_index = dimensions.transpose_b == 0u\n\
-                           ? index * dimensions.n + column\n\
-                           : column * dimensions.k + index;\n\
-        sum += a[row * dimensions.k + index] * b[b_index];\n\
-    }\n\
-    c[row * dimensions.n + column] = sum;\n\
-}\n";
+// ── the MSL kernel sources (the segment 2 port of matmul.comp and
+// matmul_bf16.comp — the GLSL structure translated 1:1: the 16×16
+// threadgroups, the bounds guard, the naive indexed accumulation, the
+// transpose/bf16-packed semantics verbatim). The RAW-STRING embedding
+// (C++11 R"MSL(...)MSL") — zero escape issues; the runtime makeLibrary
+// compiles it (every Mac ships the compiler — the decided design). The
+// remaining shader families port as the documented continuation.
+static const char *const kMatmulF32Source = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
 
-static NSString *const kMatmulBf16Source = @"\
-#include <metal_stdlib>\n\
-using namespace metal;\n\
-\n\
-struct Dimensions {\n\
-    uint m;\n\
-    uint k;\n\
-    uint n;\n\
-    uint transpose_b;\n\
-};\n\
-\n\
-// The GLSL load_bf16 translated: the packed uint read, the component
-// select, the bf16<<16 bit-cast (and the FP16-packed variant for the
-// transpose_b bit 2 — as_type<half2> mirrors unpackHalf2x16 exactly).\n\
-static inline float load_bf16(device const uint* b, uint index,\n\
-                              constant Dimensions& dimensions) {\n\
-    uint packed = b[index >> 1];\n\
-    uint component = index & 1u;\n\
-    if ((dimensions.transpose_b & 2u) != 0u) {\n\
-        half2 half_values = as_type<half2>(packed);\n\
-        return component == 0u ? float(half_values.x) : float(half_values.y);\n\
-    }\n\
-    uint value = component == 0u ? (packed & 0xffffu) : (packed >> 16u);\n\
-    return as_type<float>(value << 16u);\n\
-}\n\
-\n\
-kernel void matmul_bf16(device const float* a [[buffer(0)]],\n\
-                        device const uint* b [[buffer(1)]],\n\
-                        device float* c [[buffer(2)]],\n\
-                        constant Dimensions& dimensions [[buffer(3)]],\n\
-                        uint2 gid [[thread_position_in_grid]]) {\n\
-    uint row = gid.y;\n\
-    uint column = gid.x;\n\
-    if (row >= dimensions.m || column >= dimensions.n) {\n\
-        return;\n\
-    }\n\
-    float sum = 0.0;\n\
-    for (uint index = 0; index < dimensions.k; ++index) {\n\
-        uint b_index = (dimensions.transpose_b & 1u) == 0u\n\
-                           ? index * dimensions.n + column\n\
-                           : column * dimensions.k + index;\n\
-        sum += a[row * dimensions.k + index] * load_bf16(b, b_index, dimensions);\n\
-    }\n\
-    c[row * dimensions.n + column] = sum;\n\
-}\n";
+struct Dimensions {
+    uint m;
+    uint k;
+    uint n;
+    uint transpose_b;
+};
+
+kernel void matmul_f32(device const float* a [[buffer(0)]],
+                       device const float* b [[buffer(1)]],
+                       device float* c [[buffer(2)]],
+                       constant Dimensions& dimensions [[buffer(3)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+    uint row = gid.y;
+    uint column = gid.x;
+    if (row >= dimensions.m || column >= dimensions.n) {
+        return;
+    }
+    float sum = 0.0;
+    for (uint index = 0; index < dimensions.k; ++index) {
+        uint b_index = dimensions.transpose_b == 0u
+                           ? index * dimensions.n + column
+                           : column * dimensions.k + index;
+        sum += a[row * dimensions.k + index] * b[b_index];
+    }
+    c[row * dimensions.n + column] = sum;
+}
+)MSL";
+
+static const char *const kMatmulBf16Source = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct Dimensions {
+    uint m;
+    uint k;
+    uint n;
+    uint transpose_b;
+};
+
+static inline float load_bf16(device const uint* b, uint index,
+                              constant Dimensions& dimensions) {
+    uint packed = b[index >> 1];
+    uint component = index & 1u;
+    if ((dimensions.transpose_b & 2u) != 0u) {
+        half2 half_values = as_type<half2>(packed);
+        return component == 0u ? float(half_values.x) : float(half_values.y);
+    }
+    uint value = component == 0u ? (packed & 0xffffu) : (packed >> 16u);
+    return as_type<float>(value << 16u);
+}
+
+kernel void matmul_bf16(device const float* a [[buffer(0)]],
+                        device const uint* b [[buffer(1)]],
+                        device float* c [[buffer(2)]],
+                        constant Dimensions& dimensions [[buffer(3)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    uint row = gid.y;
+    uint column = gid.x;
+    if (row >= dimensions.m || column >= dimensions.n) {
+        return;
+    }
+    float sum = 0.0;
+    for (uint index = 0; index < dimensions.k; ++index) {
+        uint b_index = (dimensions.transpose_b & 1u) == 0u
+                           ? index * dimensions.n + column
+                           : column * dimensions.k + index;
+        sum += a[row * dimensions.k + index] * load_bf16(b, b_index, dimensions);
+    }
+    c[row * dimensions.n + column] = sum;
+}
+)MSL";
 
 namespace {
 
@@ -284,14 +290,14 @@ extern "C" int mt_matmul_checked(const float *a, const float *b, float *c,
                                  int m, int k, int n) {
     // The b side: F32 row-major, the transpose handled by the kernel's
     // b_index selection (the GLSL verbatim).
-    return dispatch_matmul(kMatmulF32Source, @"matmul_f32", &g_pipeline_f32,
+    return dispatch_matmul([NSString stringWithUTF8String:kMatmulF32Source], @"matmul_f32", &g_pipeline_f32,
                            a, b, c, m, k, n, /*transpose_b*/ 0,
                            static_cast<size_t>(k) * n * sizeof(float));
 }
 
 extern "C" int mt_matmul_bf16_checked(const float *a, const uint16_t *b,
                                       float *c, int m, int k, int n) {
-    return dispatch_matmul(kMatmulBf16Source, @"matmul_bf16", &g_pipeline_bf16,
+    return dispatch_matmul([NSString stringWithUTF8String:kMatmulBf16Source], @"matmul_bf16", &g_pipeline_bf16,
                            a, b, c, m, k, n, /*transpose_b*/ 1,
                            static_cast<size_t>(k) * n * sizeof(uint16_t));
 }
