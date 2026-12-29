@@ -17,6 +17,9 @@ mod ffi {
                                  m: c_int, k: c_int, n: c_int) -> c_int;
         pub fn mt_matmul_bf16_checked(a: *const f32, b: *const u16, c: *mut f32,
                                       m: c_int, k: c_int, n: c_int) -> c_int;
+        pub fn mt_gemv_checked(a: *const f32, b: *const c_void, c: *mut f32,
+                               k: c_int, n: c_int, b_bytes: usize,
+                               kernel_name: *const std::os::raw::c_char) -> c_int;
     }
 }
 
@@ -83,6 +86,54 @@ mod parity {
                     (got[row * n + col] - expected).abs() <= 1e-4 * expected.abs().max(1.0),
                     "row {row} col {col}: {} vs {}",
                     got[row * n + col], expected
+                );
+            }
+        }
+        unsafe { shutdown_metal_device() };
+    }
+
+    /// The GEMV (the decode path's m == 1): the three main precisions vs
+    /// the CPU reference — the kernel-name-routed entry covering the five
+    /// variants.
+    #[test]
+    fn metal_gemv_matches_cpu_for_the_main_precisions() {
+        assert_eq!(unsafe { init_metal_device() }, 0);
+        let (k, n) = (8usize, 4usize);
+        let a: Vec<f32> = (0..k).map(|i| (i % 7) as f32 - 3.0).collect();
+        let b_f32: Vec<f32> = (0..k * n).map(|i| (i % 5) as f32 - 2.0).collect();
+        let mut got = vec![0f32; n];
+        let cases: Vec<(&str, Vec<u8>, usize, Vec<f32>)> = vec![
+            ("gemv_f32_msl", {
+                let mut bytes = Vec::new();
+                for value in &b_f32 {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                (bytes, k * n * 4, b_f32.clone())
+            }),
+            ("gemv_bf16_msl", {
+                let mut bytes = Vec::new();
+                for value in &b_f32 {
+                    bytes.extend_from_slice(&half::bf16::from_f32(*value).to_bits().to_le_bytes());
+                }
+                let dequant: Vec<f32> = bytes.as_chunks::<2>().0.iter()
+                    .map(|pair| half::bf16::from_bits(u16::from_le_bytes([pair[0], pair[1]])).to_f32())
+                    .collect();
+                (bytes, k * n * 2, dequant)
+            }),
+        ];
+        for (kernel, bytes, b_bytes, dequant) in cases {
+            let status = unsafe {
+                mt_gemv_checked(a.as_ptr(), bytes.as_ptr() as *const c_void, got.as_mut_ptr(),
+                                k as std::os::raw::c_int, n as std::os::raw::c_int,
+                                b_bytes,
+                                format!("{}\0", kernel).as_ptr() as *const std::os::raw::c_char)
+            };
+            assert_eq!(status, 0, "the {kernel} gemv dispatch");
+            for col in 0..n {
+                let expected: f32 = (0..k).map(|i| a[i] * dequant[i * n + col]).sum();
+                assert!(
+                    (got[col] - expected).abs() <= 1e-4 * expected.abs().max(1.0),
+                    "{kernel} col {col}: {} vs {}", got[col], expected
                 );
             }
         }

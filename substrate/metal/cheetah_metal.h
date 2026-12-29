@@ -46,6 +46,12 @@ int mt_matmul_checked(const float *a, const float *b, float *c,
  * bf16 payloads — the same contract as vk_matmul_bf16_checked). */
 int mt_matmul_bf16_checked(const float *a, const uint16_t *b, float *c,
                            int m, int k, int n);
+/* The GEMV (m == 1, the decode path): one entry covering the 5 kernel
+ * variants via the kernel name (gemv_f32_msl / gemv_bf16_msl / gemv_q8_msl
+ * / gemv_q4_msl / gemv_q6_msl). b_bytes = the B buffer's byte size (the
+ * dtype-dependent: 4×k·n for F32, 2×k·n for the packed lanes). */
+int mt_gemv_checked(const float *a, const void *b, float *c,
+                    int k, int n, size_t b_bytes, const char *kernel_name);
 
 #ifdef __cplusplus
 }
