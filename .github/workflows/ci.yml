@@ -114,6 +114,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: The instruction-set probe (the ARM ladder's ground truth)
+        run: |
+          mkdir -p /tmp/probe
+          cat > /tmp/probe/main.rs <<'RUST'
+          fn main() {
+              for feature in ["neon", "fp16", "bf16", "dotprod", "i8mm", "sve", "sve2"] {
+                  let detected = match feature {
+                      "neon" => std::arch::is_aarch64_feature_detected!("neon"),
+                      "fp16" => std::arch::is_aarch64_feature_detected!("fp16"),
+                      "bf16" => std::arch::is_aarch64_feature_detected!("bf16"),
+                      "dotprod" => std::arch::is_aarch64_feature_detected!("dotprod"),
+                      "i8mm" => std::arch::is_aarch64_feature_detected!("i8mm"),
+                      "sve" => std::arch::is_aarch64_feature_detected!("sve"),
+                      "sve2" => std::arch::is_aarch64_feature_detected!("sve2"),
+                      _ => false,
+                  };
+                  println!("{feature}: {detected}");
+              }
+          }
+          RUST
+          rustc -O /tmp/probe/main.rs -o /tmp/probe/probe
+          /tmp/probe/probe
+          grep -m1 -o "Features:.*" /proc/cpuinfo | tr ' ' '
+' | grep -E "fphp|asimdhp|bf16|asimddp|i8mm|sve" | sort -u || true
       - name: "Test (the NEON tier: the self-gated kernels on real ARM — 2.1.0 Wave 2 ④)"
         run: cargo test --release --features neon --bin cheetah neon_kernels
       - name: The in-checkout path — the provisioned aarch64 toolchain + the probe + the release build
