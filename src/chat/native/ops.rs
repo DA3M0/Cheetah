@@ -5184,7 +5184,7 @@ mod neon_kernels {
                 .map(|pair| f32::from_bits((u16::from_le_bytes([pair[0], pair[1]]) as u32) << 16))
                 .collect();
             let expected: f32 = dequant.iter().zip(x.iter()).map(|(w, v)| w * v).sum();
-            let got = crate::chat::native::ops::test_dot_row_bf16_neon(&row_bytes, &x);
+            let got = unsafe { crate::chat::native::ops::test_dot_row_bf16_neon(&row_bytes, &x) };
             let scale = expected.abs().max(1.0);
             assert!(
                 (got - expected).abs() <= 1e-4 * scale * (cols as f32).sqrt(),
@@ -5216,19 +5216,23 @@ mod neon_kernels {
             for token_start in 0..tokens {
                 let count = tokens - token_start; // covers the full 1..=GEMM_TOKEN_GROUP range
                 let mut multi = vec![0f32; count];
-                crate::chat::native::ops::test_dot_row_bf16_neon_multi(
-                    &row_bytes,
-                    &x,
-                    token_start,
-                    count,
-                    &mut multi,
-                );
+                unsafe {
+                    crate::chat::native::ops::test_dot_row_bf16_neon_multi(
+                        &row_bytes,
+                        &x,
+                        token_start,
+                        count,
+                        &mut multi,
+                    );
+                }
                 for token_in_group in 0..count {
                     let token = token_start + token_in_group;
-                    let single = crate::chat::native::ops::test_dot_row_bf16_neon(
-                        &row_bytes,
-                        &x[token * cols..(token + 1) * cols],
-                    );
+                    let single = unsafe {
+                        crate::chat::native::ops::test_dot_row_bf16_neon(
+                            &row_bytes,
+                            &x[token * cols..(token + 1) * cols],
+                        )
+                    };
                     assert_eq!(
                         multi[token_in_group], single,
                         "cols {cols} token {token}: the multi and per-token kernels diverged"
@@ -5263,7 +5267,7 @@ mod neon_kernels {
                 .map(|pair| half::f16::from_bits(u16::from_le_bytes([pair[0], pair[1]])).to_f32())
                 .collect();
             let expected: f32 = dequant.iter().zip(x.iter()).map(|(w, v)| w * v).sum();
-            let got = crate::chat::native::ops::test_dot_row_f16_neon(&row_bytes, &x);
+            let got = unsafe { crate::chat::native::ops::test_dot_row_f16_neon(&row_bytes, &x) };
             let scale = expected.abs().max(1.0);
             assert!(
                 (got - expected).abs() <= 1e-4 * scale * (cols as f32).sqrt(),
@@ -5290,19 +5294,23 @@ mod neon_kernels {
             for token_start in 0..tokens {
                 let count = tokens - token_start;
                 let mut multi = vec![0f32; count];
-                crate::chat::native::ops::test_dot_row_f16_neon_multi_handle(
-                    &row_bytes,
-                    &x,
-                    token_start,
-                    count,
-                    &mut multi,
-                );
+                unsafe {
+                    crate::chat::native::ops::test_dot_row_f16_neon_multi_handle(
+                        &row_bytes,
+                        &x,
+                        token_start,
+                        count,
+                        &mut multi,
+                    );
+                }
                 for token_in_group in 0..count {
                     let token = token_start + token_in_group;
-                    let single = crate::chat::native::ops::test_dot_row_f16_neon(
-                        &row_bytes,
-                        &x[token * cols..(token + 1) * cols],
-                    );
+                    let single = unsafe {
+                        crate::chat::native::ops::test_dot_row_f16_neon(
+                            &row_bytes,
+                            &x[token * cols..(token + 1) * cols],
+                        )
+                    };
                     assert_eq!(
                         multi[token_in_group], single,
                         "cols {cols} token {token}: the f16 multi and per-token kernels diverged"
@@ -5335,7 +5343,7 @@ mod neon_kernels {
                 .zip(b.iter())
                 .map(|(x, y)| half::bf16::from_f32(*x).to_f32() * half::bf16::from_f32(*y).to_f32())
                 .sum();
-            let got = crate::chat::native::ops::test_dot_bf16_pair_neon(&a_bytes, &b_bytes);
+            let got = unsafe { crate::chat::native::ops::test_dot_bf16_pair_neon(&a_bytes, &b_bytes) };
             let scale = expected.abs().max(1.0);
             assert!(
                 (got - expected).abs() <= 1e-3 * scale * (cols as f32).sqrt(),
@@ -5362,7 +5370,7 @@ mod neon_kernels {
                 .zip(b.iter())
                 .map(|(x, y)| *x as i64 * *y as i64)
                 .sum();
-            let got = crate::chat::native::ops::test_dot_i8i8_dotprod_neon(&a, &b);
+            let got = unsafe { crate::chat::native::ops::test_dot_i8i8_dotprod_neon(&a, &b) };
             assert_eq!(got as i64, expected, "cols {cols}: dotprod diverged");
         }
     }
@@ -5377,7 +5385,7 @@ mod neon_kernels {
         for _case in 0..8 {
             let a: Vec<i8> = (0..16).map(|i| next(i)).collect(); // 2 rows × 8
             let b: Vec<i8> = (0..16).map(|i| next(i + 31)).collect(); // 8 × 2
-            let tile = crate::chat::native::ops::test_i8mm_tile_neon(&a, &b);
+            let tile = unsafe { crate::chat::native::ops::test_i8mm_tile_neon(&a, &b) };
             // The mapping the kernel documents: [r0c0, r0c1, r1c0, r1c1].
             for row in 0..2usize {
                 for col in 0..2usize {
@@ -5402,7 +5410,7 @@ mod neon_kernels {
             let codes: Vec<i8> = (0..cols).map(|_| next()).collect();
             let x: Vec<f32> = (0..cols).map(|i| ((i % 31) as f32 - 15.0) / 32.0).collect();
             let expected: f32 = codes.iter().zip(x.iter()).map(|(c, v)| *c as f32 * v).sum();
-            let got = crate::chat::native::ops::test_dot_i8_f32_neon(&codes, &x);
+            let got = unsafe { crate::chat::native::ops::test_dot_i8_f32_neon(&codes, &x) };
             let scale = expected.abs().max(1.0);
             assert!(
                 (got - expected).abs() <= 1e-4 * scale * (cols as f32).sqrt(),
