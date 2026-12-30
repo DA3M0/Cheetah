@@ -250,8 +250,11 @@ fn generate_registry(registrations: &[(String, PathBuf)], spec: &RegistrySpec) {
             .to_string_lossy()
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
+        // The modules are crate-visible: the precision parity tests reach
+        // the format modules' operators directly (crate::chat::precision::
+        // q8::quantize), and a private module wrapper would hide them.
         generated.push_str(&format!(
-            "#[path = \"{source}\"] mod {name}{};\n",
+            "#[path = \"{source}\"] pub(crate) mod {name}{};\n",
             spec.module_suffix
         ));
     }

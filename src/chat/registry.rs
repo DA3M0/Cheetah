@@ -289,6 +289,18 @@ pub(crate) enum BackendLoader {
             &std::collections::BTreeMap<String, String>,
         ) -> Result<Box<dyn ModelForward>, String>,
     ),
+    /// Metal compute path (2.1.0 Wave 2): the same shard-aligned contract as
+    /// the Vulkan loader, macOS + the `metal` feature only
+    /// (`metal_loader_for_architecture`).
+    #[allow(dead_code)]
+    Metal(
+        fn(
+            &[PathBuf],
+            &[u8],
+            Value,
+            &std::collections::BTreeMap<String, String>,
+        ) -> Result<Box<dyn ModelForward>, String>,
+    ),
     /// Native mmap + Ant tiering: receives the prepared model directory, the
     /// resolved residency plan, and the family constants for parameter
     /// fallbacks.
@@ -642,6 +654,55 @@ pub(crate) fn load_model(
         Backend::Vulkan => {
             load_vulkan_or_fallback(weight_paths, config_bytes, raw_config, architecture, plan)
         }
+        Backend::Metal => {
+            load_metal_or_fallback(weight_paths, config_bytes, raw_config, architecture, plan)
+        }
+    }
+}
+
+/// The Metal chain, shaped like `load_vulkan_or_fallback`: the per-family
+/// capability gate first (the registration must declare `("metal", _)`),
+/// then the family's Metal executor loader. macOS + the `metal` feature
+/// only — every other target refuses with the capability named.
+fn load_metal_or_fallback(
+    weight_paths: &[PathBuf],
+    config_bytes: &[u8],
+    raw_config: Value,
+    architecture: &str,
+    plan: &std::collections::BTreeMap<String, String>,
+) -> Result<(Device, Box<dyn ModelForward>), String> {
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    {
+        if !architecture_has_backend(architecture, "metal") {
+            eprintln!(
+                "{}",
+                crate::color::stderr(
+                    &format!(
+                        "cheetah: Metal inference is not registered for architecture '{architecture}'; falling back to CPU."
+                    ),
+                    crate::color::Color::Yellow
+                )
+            );
+            return Err(no_native_backend_message(architecture));
+        }
+        return match metal_loader_for_architecture(architecture) {
+            Some(BackendLoader::Metal(load)) => {
+                load(weight_paths, config_bytes, raw_config.clone(), plan)
+                    .map(|executor| (Device::Cpu, executor))
+            }
+            // The capability table and the loader table disagree, or the
+            // architecture carries no Metal executor at all.
+            Some(BackendLoader::Native(_)) | Some(BackendLoader::Vulkan(_)) | None => {
+                Err(format!("Unsupported Metal architecture '{architecture}'."))
+            }
+        };
+    }
+    #[cfg(not(all(target_os = "macos", feature = "metal")))]
+    {
+        let _ = (weight_paths, config_bytes, raw_config, plan);
+        Err(format!(
+            "The Metal capability is not compiled in — rebuild with --features metal on macOS (architecture '{architecture}')."
+        ))
     }
 }
 
@@ -663,6 +724,7 @@ pub(crate) fn backend_device(selected: &str) -> Result<Device, String> {
     match &registration.backend {
         Backend::Native => Ok(Device::Cpu),
         Backend::Vulkan => Ok(Device::Cpu),
+        Backend::Metal => Ok(Device::Cpu),
     }
 }
 
@@ -693,6 +755,13 @@ pub(crate) fn load_model_for_device(
 #[cfg(feature = "vulkan")]
 pub(super) fn vulkan_loader_for_architecture(architecture: &str) -> Option<BackendLoader> {
     backend_loader_for_architecture(architecture, "vulkan")
+}
+
+/// The Metal loader lookup — the vulkan mirror (macOS + the `metal` feature
+/// only; every registration claiming `("metal", _)` must resolve here).
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub(super) fn metal_loader_for_architecture(architecture: &str) -> Option<BackendLoader> {
+    backend_loader_for_architecture(architecture, "metal")
 }
 
 /// Loads the Vulkan executor for one architecture: capability check against
@@ -764,6 +833,8 @@ enum Backend {
     Native,
     /// Vulkan compute path.
     Vulkan,
+    /// Metal compute path (2.1.0 Wave 2 — the macOS substrate).
+    Metal,
 }
 
 struct BackendRegistration {
@@ -780,6 +851,10 @@ const BACKENDS: &[BackendRegistration] = &[
         name: "vulkan",
         backend: Backend::Vulkan,
     },
+    BackendRegistration {
+        name: "metal",
+        backend: Backend::Metal,
+    },
 ];
 
 #[cfg(test)]
@@ -787,9 +862,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registers_cpu_and_vulkan_backends() {
+    fn registers_cpu_vulkan_and_metal_backends() {
         let names: Vec<_> = BACKENDS.iter().map(|backend| backend.name).collect();
-        assert_eq!(names, ["cpu", "vulkan"]);
+        assert_eq!(names, ["cpu", "vulkan", "metal"]);
     }
 
     #[test]
@@ -797,6 +872,7 @@ mod tests {
         assert!(backend_device("does_not_exist").is_err());
         assert!(backend_device("cpu").is_ok());
         assert!(backend_device("vulkan").is_ok());
+        assert!(backend_device("metal").is_ok());
     }
 
     /// Registration identity: the short name and the `ForCausalLM` suffix

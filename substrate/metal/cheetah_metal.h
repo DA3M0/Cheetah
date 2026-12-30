@@ -94,6 +94,22 @@ int mt_custom_op_checked(const char *source, const char *kernel_name,
                          const size_t *byte_sizes,
                          size_t threads);
 
+/* The resident-weight entries (the Ant residency's Metal lane, the mirror
+ * of the Vulkan upload + matmul_resident pair): the weight binds in place
+ * from a buffer allocated by mt_alloc_vram (the caller owns the handle and
+ * releases it through mt_free_vram when Ant evicts the unit) — no per-call
+ * host copy rides the dispatch. row_bytes = the padded per-row payload
+ * stride (0 for the plain precisions); word4 = whatever the kernel's 4th
+ * dimension slot reads (row_bytes for the quantized family, transpose_b for
+ * the plain ones). Only the activations and the output pass through the
+ * per-call transient buffers. Returns 0 on success, -1 on any failure. */
+int mt_gemv_resident_checked(const void *weight, const float *a, float *c,
+                             int k, int n, uint32_t row_bytes,
+                             const char *kernel_name);
+int mt_matmul_resident_checked(const void *weight, const float *a, float *c,
+                               int m, int k, int n, uint32_t word4,
+                               const char *kernel_name);
+
 #ifdef __cplusplus
 }
 #endif

@@ -177,6 +177,107 @@ pub(crate) enum NativeOp {
     DenseAttention(fn(&[f32], &[f32], &[f32], u32, u32, u32, &mut [f32])),
 }
 
+/// Tensor arguments for one catalog op dispatch, shaped to mirror the
+/// `NativeOp` variants so every backend (native / Vulkan / Metal) takes
+/// identical inputs. Backend-neutral by design — the per-backend dispatchers
+/// (`run_vulkan_op`, `run_metal_op`) marshal it into their substrate's
+/// buffer layout.
+pub(crate) enum OpCall<'a> {
+    /// `out[i] = f(x[i], param)`.
+    Unary { x: &'a [f32], param: f32 },
+    /// `out[i] = op(a[i], b[i])` (swiglu / geglu / bias-add).
+    InPlaceBinop { a: &'a [f32], b: &'a [f32] },
+    /// `out[i] = lhs[i] op rhs[i % period]`; `period == 0` ⇒ `rhs.len()`.
+    Binary {
+        lhs: &'a [f32],
+        rhs: &'a [f32],
+        period: usize,
+    },
+    /// Vector norm over `rows` rows of `width` channels (rms / rms-offset /
+    /// layer / group). `bias` may be empty (a zero bias is bound). `groups` is
+    /// used only by groupnorm.
+    Norm {
+        x: &'a [f32],
+        weight: &'a [f32],
+        bias: &'a [f32],
+        eps: f32,
+        rows: usize,
+        width: usize,
+        groups: usize,
+    },
+    /// Per-head L2 norm: `x` is `heads * head_dim`.
+    NormL2 {
+        x: &'a [f32],
+        heads: usize,
+        head_dim: usize,
+    },
+    /// Row-wise softmax: `x` is `rows * width`.
+    Softmax {
+        x: &'a [f32],
+        rows: usize,
+        width: usize,
+    },
+    /// Rotary embedding over one query span (`kv_heads = 0`, query-only).
+    /// The host resolves the per-index frequency table (base theta + any
+    /// rope scaling) and the shader reads it through b4.
+    Rope {
+        x: &'a [f32],
+        heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        position: usize,
+        theta: f32,
+        scaling: &'a crate::chat::native::ops::RopeScaling,
+    },
+    /// Gather one row `row` of `width` from `table`.
+    Embedding {
+        table: &'a [f32],
+        row: usize,
+        width: usize,
+    },
+    /// One causal conv1d step; `state` is updated in place.
+    Conv1dStep {
+        input: &'a [f32],
+        weight: &'a [f32],
+        kernel: usize,
+        state: &'a mut [f32],
+    },
+    /// One gated-delta-rule step; `state` is updated in place.
+    GatedDeltaStep {
+        query: &'a [f32],
+        key: &'a [f32],
+        value: &'a [f32],
+        gate: &'a [f32],
+        beta: &'a [f32],
+        state: &'a mut [f32],
+        num_k_heads: usize,
+        num_v_heads: usize,
+        head_k_dim: usize,
+        head_v_dim: usize,
+    },
+    /// The sequence last-position gather: `x` is the row-major
+    /// `[rows, width]` buffer, the output is its final row.
+    PoolLast {
+        x: &'a [f32],
+        rows: usize,
+        width: usize,
+    },
+    /// Reduction over one axis of a row-major `[rows, width]` buffer; the
+    /// backend op's sub-op picks the reduction.
+    Reduce {
+        x: &'a [f32],
+        rows: usize,
+        width: usize,
+        axis: u32,
+    },
+}
+
+/// Output of one backend dispatch: the primary buffer (b2). Stateful ops
+/// mutate their `state` slice in place in addition to returning this buffer.
+pub(crate) struct OpOutput {
+    pub(crate) primary: Vec<f32>,
+}
+
 /// A registration-supplied compute shader (op codes >= `CUSTOM_OP_BASE`).
 /// The `.comp` lives under `src/chat/ops/shaders/` and is compiled by
 /// `build.rs`; it must follow the `shared_ops` layout (5 storage buffers,
