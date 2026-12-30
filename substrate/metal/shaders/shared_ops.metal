@@ -1,15 +1,17 @@
 // ── shared_op (from shared_ops.comp) ──
-// The shared-ops catalog port (2.1.0 Wave 2 ⑥ — the Metal segment 3): the
-// 5-storage-buffer / 8-push-constant dispatch translated 1:1 from the GLSL.
-// One public kernel entry covers the op codes the engine dispatches through
-// the shared pipeline; every op branch keeps the .comp's per-invocation
-// bounds guard and its per-thread reduction loops (the .comp has no barriers
-// — each invocation recomputes its row/group/head reduction redundantly, so
-// the MSL mirrors that and no threadgroup or simd op appears here).
+// The shared-ops catalog port (2.1.0 Wave 2 ⑥ — the Metal segment 3, the
+// attention/KV family completed in segment 4): the 5-storage-buffer /
+// 8-push-constant dispatch translated 1:1 from the GLSL. One public kernel
+// entry covers the op codes the engine dispatches through the shared
+// pipeline; every op branch keeps the .comp's per-invocation bounds guard
+// and its per-thread reduction loops (the .comp has no barriers — each
+// invocation recomputes its row/group/head reduction redundantly, so the
+// MSL mirrors that and no threadgroup or simd op appears here).
 //
-// Op 4 (attention), 19 (dense attention) and the device-KV / pool family
-// (20..22) stay on the Vulkan side for this segment — the unknown op codes
-// fall through with no writes, exactly like the .comp's main().
+// Op 19 (dense attention) is not part of the shared catalog at all — the
+// .comp's main() has no arm for it either — so it falls through with no
+// writes, exactly like the .comp's main(). Ops 4 (KV attention) and the
+// device-KV / pool family (20..22) dispatch here since segment 4.
 //
 // Translation conventions (established by gemv.metal / matmul.metal): raw
 // buffers ride `device const uint*` / `device uint*`, bit casts ride
@@ -565,6 +567,283 @@ static inline void run_reduce(device const uint* b0, device uint* b2,
     b2[index] = as_type<uint>(result);
 }
 
+// op 4: GQA attention over the f32 device-resident KV cache. One thread per
+// (sequence position × query head). p1 = sequence, p2 = offset, p3 =
+// cache_len, p4 = query_heads, p5 = kv_heads, p6 = head_dim, p7 = window
+// (0 = the whole cache). b0 = query, b1 = keys, b4 = values, b3 = output.
+static inline float attention_score(device const uint* b0, device const uint* b1,
+                                    uint query_start, uint key_start,
+                                    uint head_dim) {
+    float sum = 0.0;
+    for (uint dim = 0u; dim < head_dim; ++dim) {
+        sum += as_type<float>(b0[query_start + dim]) *
+               as_type<float>(b1[key_start + dim]);
+    }
+    return sum * rsqrt(float(head_dim));
+}
+
+static inline void run_attention(device const uint* b0, device const uint* b1,
+                                 device uint* b3, device const uint* b4,
+                                 constant SharedOpParams& params, uint index) {
+    uint sequence = params.p1;
+    uint offset = params.p2;
+    uint cache_len = params.p3;
+    uint query_heads = params.p4;
+    uint kv_heads = params.p5;
+    uint head_dim = params.p6;
+    uint window = params.p7;
+    uint query_count = sequence * query_heads;
+    if (index >= query_count) {
+        return;
+    }
+    uint sequence_index = index / query_heads;
+    uint query_head = index % query_heads;
+    uint absolute_position = offset + sequence_index;
+    uint end = absolute_position + 1u;
+    if (end > cache_len) {
+        return;
+    }
+    uint start = window == 0u || end <= window ? 0u : end - window;
+    uint kv_head = query_head / (query_heads / kv_heads);
+    uint query_start = index * head_dim;
+    if (head_dim <= 256u) {
+        // Single-pass online attention: the head_dim-wide output accumulator
+        // lives in private memory (a 1 KB working set per thread, L1-hot),
+        // each position's QK dot runs ONCE, and the softmax statistics
+        // rescale the accumulator in the same step — the old structure
+        // recomputed the dot for every output dim (head_dim-fold redundant).
+        float acc[256];
+        float max_score = -3.402823466e+38;
+        float denominator = 0.0;
+        for (uint dim = 0u; dim < head_dim; ++dim) {
+            acc[dim] = 0.0;
+        }
+        for (uint position = start; position < end; ++position) {
+            uint key_start = (position * kv_heads + kv_head) * head_dim;
+            float score = attention_score(b0, b1, query_start, key_start, head_dim);
+            float new_max = fmax(max_score, score);
+            float rescale = exp(max_score - new_max);
+            float weight = exp(score - new_max);
+            denominator = denominator * rescale + weight;
+            max_score = new_max;
+            uint value_start = (position * kv_heads + kv_head) * head_dim;
+            for (uint dim = 0u; dim < head_dim; ++dim) {
+                acc[dim] = acc[dim] * rescale +
+                           weight * as_type<float>(b4[value_start + dim]);
+            }
+        }
+        for (uint dim = 0u; dim < head_dim; ++dim) {
+            b3[query_start + dim] = as_type<uint>(acc[dim] / denominator);
+        }
+        return;
+    }
+    // head_dim beyond the accumulator bound: the legacy two-pass path
+    // (correct at any width, head_dim-fold more dot work).
+    float max_score = -3.402823466e+38;
+    float denominator = 0.0;
+    for (uint position = start; position < end; ++position) {
+        uint key_start = (position * kv_heads + kv_head) * head_dim;
+        float score = attention_score(b0, b1, query_start, key_start, head_dim);
+        float new_max = fmax(max_score, score);
+        denominator = denominator * exp(max_score - new_max) + exp(score - new_max);
+        max_score = new_max;
+    }
+    for (uint dim = 0u; dim < head_dim; ++dim) {
+        float result = 0.0;
+        for (uint position = start; position < end; ++position) {
+            uint key_start = (position * kv_heads + kv_head) * head_dim;
+            uint value_start = (position * kv_heads + kv_head) * head_dim;
+            float probability =
+                exp(attention_score(b0, b1, query_start, key_start, head_dim) - max_score) /
+                denominator;
+            result += probability * as_type<float>(b4[value_start + dim]);
+        }
+        b3[query_start + dim] = as_type<uint>(result);
+    }
+}
+
+// ── Device KV Q8 (ops 20/21) ────────────────────────────────────────────────
+// The device-resident KV cache stores symmetric int8 codes with one f32 scale
+// per (position, kv_head). Codes live in per-direction buffers laid out
+// `[position * kv_heads * head_dim + head * head_dim + dim]` in bytes; the
+// scales share one interleaved buffer —
+// `scale[position * 2 * kv_heads + kv_head]` for keys and
+// `scale[position * 2 * kv_heads + kv_heads + kv_head]` for values — so
+// appending never moves an existing row and both arrays index from their
+// binding bases with no extra push constants.
+
+static inline int load_q8_code_b1(device const uint* b1, uint byte_index) {
+    uint byte_value = (b1[byte_index >> 2u] >> ((byte_index & 3u) * 8u)) & 0xffu;
+    return byte_value < 128u ? int(byte_value) : int(byte_value) - 256;
+}
+
+static inline int load_q8_code_b4(device const uint* b4, uint byte_index) {
+    uint byte_value = (b4[byte_index >> 2u] >> ((byte_index & 3u) * 8u)) & 0xffu;
+    return byte_value < 128u ? int(byte_value) : int(byte_value) - 256;
+}
+
+// op 20: GQA attention over the Q8 device-resident KV cache — op 4's online
+// pipeline with the f32 K/V reads replaced by int8 code loads scaled outside
+// the dot products, the same single-pass accumulator restructure (each QK
+// dot runs once; the old value pass recomputed it per output dim). One
+// thread per (sequence position × query head). b0 = query, b1 = key codes,
+// b2 = the interleaved scales, b4 = value codes, b3 = output.
+static inline void run_attention_q8(device const uint* b0, device const uint* b1,
+                                    device const uint* b2, device uint* b3,
+                                    device const uint* b4,
+                                    constant SharedOpParams& params, uint index) {
+    uint sequence = params.p1;
+    uint offset = params.p2;
+    uint cache_len = params.p3;
+    uint query_heads = params.p4;
+    uint kv_heads = params.p5;
+    uint head_dim = params.p6;
+    uint window = params.p7;
+    uint query_count = sequence * query_heads;
+    if (index >= query_count) {
+        return;
+    }
+    uint sequence_index = index / query_heads;
+    uint query_head = index % query_heads;
+    uint absolute_position = offset + sequence_index;
+    uint end = absolute_position + 1u;
+    if (end > cache_len) {
+        return;
+    }
+    uint start = window == 0u || end <= window ? 0u : end - window;
+    uint kv_head = query_head / (query_heads / kv_heads);
+    uint query_start = index * head_dim;
+    if (head_dim <= 256u) {
+        float acc[256];
+        float max_score = -3.402823466e+38;
+        float denominator = 0.0;
+        for (uint dim = 0u; dim < head_dim; ++dim) {
+            acc[dim] = 0.0;
+        }
+        for (uint position = start; position < end; ++position) {
+            uint code_start = (position * kv_heads + kv_head) * head_dim;
+            uint scale_base = position * 2u * kv_heads;
+            float key_scale = as_type<float>(b2[scale_base + kv_head]);
+            float sum = 0.0;
+            for (uint dim = 0u; dim < head_dim; ++dim) {
+                sum += float(load_q8_code_b1(b1, code_start + dim)) *
+                       as_type<float>(b0[query_start + dim]);
+            }
+            float score = sum * key_scale * rsqrt(float(head_dim));
+            float new_max = fmax(max_score, score);
+            float rescale = exp(max_score - new_max);
+            float weight = exp(score - new_max);
+            denominator = denominator * rescale + weight;
+            max_score = new_max;
+            float value_scale =
+                as_type<float>(b2[scale_base + kv_heads + kv_head]);
+            for (uint dim = 0u; dim < head_dim; ++dim) {
+                acc[dim] = acc[dim] * rescale +
+                           weight * float(load_q8_code_b4(b4, code_start + dim)) *
+                               value_scale;
+            }
+        }
+        for (uint dim = 0u; dim < head_dim; ++dim) {
+            b3[query_start + dim] = as_type<uint>(acc[dim] / denominator);
+        }
+        return;
+    }
+    // head_dim beyond the accumulator bound: the legacy two-pass path.
+    float max_score = -3.402823466e+38;
+    float denominator = 0.0;
+    for (uint position = start; position < end; ++position) {
+        uint code_start = (position * kv_heads + kv_head) * head_dim;
+        uint scale_base = position * 2u * kv_heads;
+        float key_scale = as_type<float>(b2[scale_base + kv_head]);
+        float sum = 0.0;
+        for (uint dim = 0u; dim < head_dim; ++dim) {
+            sum += float(load_q8_code_b1(b1, code_start + dim)) *
+                   as_type<float>(b0[query_start + dim]);
+        }
+        float score = sum * key_scale * rsqrt(float(head_dim));
+        float new_max = fmax(max_score, score);
+        denominator = denominator * exp(max_score - new_max) + exp(score - new_max);
+        max_score = new_max;
+    }
+    for (uint dim = 0u; dim < head_dim; ++dim) {
+        float result = 0.0;
+        for (uint position = start; position < end; ++position) {
+            uint code_start = (position * kv_heads + kv_head) * head_dim;
+            uint scale_base = position * 2u * kv_heads;
+            float key_scale = as_type<float>(b2[scale_base + kv_head]);
+            float value_scale =
+                as_type<float>(b2[scale_base + kv_heads + kv_head]);
+            float sum = 0.0;
+            for (uint d = 0u; d < head_dim; ++d) {
+                sum += float(load_q8_code_b1(b1, code_start + d)) *
+                       as_type<float>(b0[query_start + d]);
+            }
+            float score = sum * key_scale * rsqrt(float(head_dim));
+            float probability = exp(score - max_score) / denominator;
+            result += probability * float(load_q8_code_b4(b4, code_start + dim)) *
+                      value_scale;
+        }
+        b3[query_start + dim] = as_type<uint>(result);
+    }
+}
+
+// op 21: quantize-append. Reads `rows` fresh f32 K/V rows from b0, quantizes
+// per (row, kv_head) — symmetric int8, scale = max|value| / 127, zero rows
+// use scale 1.0 — and writes the codes to b2 and the scales to b3; the batch
+// path copies both into the layer's persistent buffers. The keys and values
+// dispatches share ONE scale transient and write DISJOINT words of it —
+// `scale[row * 2 * kv_heads + direction * kv_heads + head]` — so one transfer
+// lands the whole interleaved block. One thread per (row, kv_head); head_dim
+// must be a multiple of 4 (each code run writes whole words). p1 = rows,
+// p2 = kv_heads, p3 = head_dim, p4 = direction (0 = keys, 1 = values).
+static inline void run_quantize_append(device const uint* b0, device uint* b2,
+                                       device uint* b3,
+                                       constant SharedOpParams& params,
+                                       uint index) {
+    uint rows = params.p1;
+    uint kv_heads = params.p2;
+    uint head_dim = params.p3;
+    uint direction = params.p4;
+    if (index >= rows * kv_heads) {
+        return;
+    }
+    uint row = index / kv_heads;
+    uint head = index % kv_heads;
+    uint input_start = (row * kv_heads + head) * head_dim;
+    float max_abs = 0.0;
+    for (uint dim = 0u; dim < head_dim; ++dim) {
+        max_abs = fmax(max_abs, fabs(as_type<float>(b0[input_start + dim])));
+    }
+    float scale = max_abs > 0.0 ? max_abs / 127.0 : 1.0;
+    uint code_word_start = input_start >> 2u;
+    for (uint word = 0u; word < head_dim >> 2u; ++word) {
+        uint packed = 0u;
+        for (uint lane = 0u; lane < 4u; ++lane) {
+            float value =
+                as_type<float>(b0[input_start + word * 4u + lane]);
+            int code = int(round(clamp(value / scale, -127.0, 127.0)));
+            packed |= uint(code & 0xff) << (lane * 8u);
+        }
+        b2[code_word_start + word] = packed;
+    }
+    b3[row * 2u * kv_heads + direction * kv_heads + head] =
+        as_type<uint>(scale);
+}
+
+// op 22: pool.last — the sequence last-position gather. b0 carries the
+// row-major [rows, width] buffer; p1 = rows, p2 = width. b2 receives the
+// FINAL row (width floats) — one thread per output element. The pooling
+// op behind the embedding/rerank tails.
+static inline void run_pool_last(device const uint* b0, device uint* b2,
+                                 constant SharedOpParams& params, uint index) {
+    uint rows = params.p1;
+    uint width = params.p2;
+    if (index >= width || rows == 0u) {
+        return;
+    }
+    b2[index] = b0[(rows - 1u) * width + index];
+}
+
 kernel void shared_op(device const uint* b0 [[buffer(0)]],
                       device const uint* b1 [[buffer(1)]],
                       device uint* b2 [[buffer(2)]],
@@ -583,8 +862,7 @@ kernel void shared_op(device const uint* b0 [[buffer(0)]],
     } else if (params.op == 3u) {
         run_rotary(b0, b1, b2, b3, b4, params, gid);
     } else if (params.op == 4u) {
-        // attention stays on the Vulkan side for this segment (op 4, 19 and
-        // the 20..22 family) — no writes, the .comp's fall-through.
+        run_attention(b0, b1, b3, b4, params, gid);
     } else if (params.op == 5u) {
         run_elementwise(b0, b1, b2, params, gid, 3u);
     } else if (params.op == 6u) {
@@ -611,5 +889,11 @@ kernel void shared_op(device const uint* b0 [[buffer(0)]],
         run_gated_delta_step(b0, b1, b2, b3, b4, params, gid);
     } else if (params.op == 18u) {
         run_reduce(b0, b2, params, gid);
+    } else if (params.op == 20u) {
+        run_attention_q8(b0, b1, b2, b3, b4, params, gid);
+    } else if (params.op == 21u) {
+        run_quantize_append(b0, b2, b3, params, gid);
+    } else if (params.op == 22u) {
+        run_pool_last(b0, b2, params, gid);
     }
 }

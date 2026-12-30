@@ -8,13 +8,20 @@
 
 /// The .metal shader sources (the repo files are the source of truth;
 /// include_str! embeds them — the runtime makeLibrary compiles what the
-/// Rust side passes; the .mm carries no MSL text).
-pub const MATMUL_SOURCE: &str = include_str!("../substrate/metal/shaders/matmul.metal");
-pub const GEMV_SOURCE: &str = include_str!("../substrate/metal/shaders/gemv.metal");
+/// Rust side passes; the .mm carries no MSL text). The readers are the
+/// Metal parity tests only (`mod parity` is `cfg(test)`), so a non-test
+/// build embeds strings it never reads — the same test-consumed standing
+/// as the ops catalog's lookup functions.
+#[allow(dead_code)]
+pub const MATMUL_SOURCE: &str = include_str!("../../substrate/metal/shaders/matmul.metal");
+#[allow(dead_code)]
+pub const GEMV_SOURCE: &str = include_str!("../../substrate/metal/shaders/gemv.metal");
+#[allow(dead_code)]
 pub const QUANTIZED_SOURCE: &str =
-    include_str!("../substrate/metal/shaders/quantized_matmul.metal");
+    include_str!("../../substrate/metal/shaders/quantized_matmul.metal");
+#[allow(dead_code)]
 pub const SHARED_OPS_SOURCE: &str =
-    include_str!("../substrate/metal/shaders/shared_ops.metal");
+    include_str!("../../substrate/metal/shaders/shared_ops.metal");
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod ffi {
@@ -48,6 +55,17 @@ mod ffi {
                                     destinations: *const *mut c_void,
                                     byte_sizes: *const usize,
                                     threads: usize) -> c_int;
+        /// The custom-op dispatch: loads ONE MSL source through the same
+        /// library path, resolves the entry by kernel name (the custom MSL's
+        /// entry carries the shader's stem), then marshals exactly like
+        /// mt_shared_op_checked.
+        pub fn mt_custom_op_checked(source: *const std::os::raw::c_char,
+                                    kernel_name: *const std::os::raw::c_char,
+                                    params: *const u32,
+                                    sources: *const *const c_void,
+                                    destinations: *const *mut c_void,
+                                    byte_sizes: *const usize,
+                                    threads: usize) -> c_int;
     }
 }
 
@@ -59,11 +77,11 @@ mod parity {
     use crate::chat::ops::{
         native_op_for, ACT_GELU_ERF, ACT_GELU_TANH, ACT_LEAKY_RELU, ACT_RELU, ACT_SIGMOID,
         ACT_SILU, ACT_SOFTPLUS, ACT_TANH, BIN_ADD, BIN_DIV, BIN_MAX, BIN_MIN, BIN_MUL, BIN_SUB,
-        NativeOp, OP_ACTIVATION, OP_BIAS_ADD, OP_BINARY, OP_CONV1D_STEP, OP_EMBEDDING_GATHER,
-        OP_ELEMENTWISE_ADD, OP_ELEMENTWISE_GELU_ERF_RHS, OP_ELEMENTWISE_GELU_TANH_RHS,
-        OP_ELEMENTWISE_SILU_RHS, OP_GATED_DELTA_STEP, OP_GROUP_NORM, OP_L2_NORM, OP_LAYER_NORM,
-        OP_REDUCE, OP_RMS_NORM, OP_RMS_NORM_OFFSET, OP_ROTARY, OP_SOFTMAX, RED_ARGMAX, RED_MAX,
-        RED_MEAN, RED_SUM,
+        CUSTOM_OP_BASE, NativeOp, OP_ACTIVATION, OP_BIAS_ADD, OP_BINARY, OP_CONV1D_STEP,
+        OP_EMBEDDING_GATHER, OP_ELEMENTWISE_ADD, OP_ELEMENTWISE_GELU_ERF_RHS,
+        OP_ELEMENTWISE_GELU_TANH_RHS, OP_ELEMENTWISE_SILU_RHS, OP_GATED_DELTA_STEP,
+        OP_GROUP_NORM, OP_L2_NORM, OP_LAYER_NORM, OP_POOL_LAST, OP_REDUCE, OP_RMS_NORM,
+        OP_RMS_NORM_OFFSET, OP_ROTARY, OP_SOFTMAX, RED_ARGMAX, RED_MAX, RED_MEAN, RED_SUM,
     };
     use crate::chat::native::ops::{scaled_freqs, RopeScaling};
     use crate::chat::precision::PrecisionBuffer;
@@ -156,6 +174,146 @@ mod parity {
             Ok(())
         } else {
             Err(format!("the shared op {} dispatch failed", params[0]))
+        }
+    }
+
+    /// The byte-level shared-ops dispatch (the layer the attention/KV tests
+    /// ride): every slot is a raw byte span — the int8 code buffers (op 20's
+    /// keys/values, op 21's codes) bind directly, and the f32 slots ride the
+    /// same 4-byte-word ABI as their byte views. b0..b4 in slot order; an
+    /// empty source or destination slice leaves that side of the slot
+    /// unbound. `threads` is the total invocation count.
+    fn run_shared_op_bytes(
+        params: [u32; 8],
+        sources: [&[u8]; 5],
+        destinations: [&mut [u8]; 5],
+        threads: usize,
+    ) -> Result<(), String> {
+        let mut sources_ffi: [*const c_void; 5] = [std::ptr::null(); 5];
+        let mut destinations_ffi: [*mut c_void; 5] = [std::ptr::null_mut(); 5];
+        let mut sizes: [usize; 5] = [0; 5];
+        for slot in 0..5 {
+            if !sources[slot].is_empty() {
+                sources_ffi[slot] = sources[slot].as_ptr() as *const c_void;
+                sizes[slot] = sources[slot].len();
+            }
+            if !destinations[slot].is_empty() {
+                destinations_ffi[slot] = destinations[slot].as_mut_ptr() as *mut c_void;
+                sizes[slot] = destinations[slot].len();
+            }
+        }
+        let status = unsafe {
+            mt_shared_op_checked(
+                params.as_ptr(),
+                sources_ffi.as_ptr(),
+                destinations_ffi.as_ptr(),
+                sizes.as_ptr(),
+                threads,
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(format!("the shared op {} dispatch failed", params[0]))
+        }
+    }
+
+    /// f32 slices through the byte ABI (native endian — the same convention
+    /// the f32 slots' direct binds ride on the little-endian devices).
+    fn to_bytes(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|value| value.to_ne_bytes()).collect()
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Vec<f32> {
+        bytes
+            .chunks_exact(4)
+            .map(|word| f32::from_ne_bytes(word.try_into().unwrap()))
+            .collect()
+    }
+
+    /// The minimal mmap-store fixture behind the native KV-attention
+    /// reference (ops 4/20): one fabricated unit in a temp-dir model
+    /// directory — the attention path reads no weights, the store only has
+    /// to open. `kv_q8` pins the caches' storage precision (f32 for the op 4
+    /// reference, Q8 for the op 20 reference). The `Drop` removes the
+    /// directory (the decoder tests' Fixture pattern).
+    struct AttentionFixture {
+        dir: std::path::PathBuf,
+        toolbox: crate::chat::native::ops::OpsToolbox,
+    }
+
+    impl AttentionFixture {
+        fn new(kv_q8: bool) -> Self {
+            use crate::chat::native::decoder::{DecoderConfig, DenseFeatures, MoEExpertLayout};
+            use crate::chat::native::store::MmapWeightStore;
+            use std::sync::Arc;
+
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "cheetah_metal_attention_{}_{}",
+                std::process::id(),
+                nonce
+            ));
+            std::fs::create_dir_all(dir.join(".cheetah/weights")).unwrap();
+            // The shard: an 8-byte safetensors-style header length (0) then
+            // one 64-f32 payload — the store skips the header and indexes
+            // the unit's bytes; nothing reads them on the attention path.
+            let mut shard = 0u64.to_le_bytes().to_vec();
+            for index in 0..64u32 {
+                shard.extend_from_slice((index as f32).to_le_bytes().as_slice());
+            }
+            std::fs::write(dir.join(".cheetah/weights/fixture.safetensors"), &shard).unwrap();
+            let manifest = serde_json::json!([{
+                "unit_id": "fixture.unit.weight",
+                "name": "fixture",
+                "dtype": "F32",
+                "shape": [64],
+                "bytes": 256u64,
+                "source_file": "fixture.safetensors",
+                "source_offset": 0u64,
+                "shard": "fixture.safetensors",
+                "layer_id": 0,
+            }]);
+            std::fs::write(
+                dir.join(crate::ant::CHEETAH_UNITS_FILENAME),
+                manifest.to_string(),
+            )
+            .unwrap();
+            let store = Arc::new(MmapWeightStore::open(&dir).unwrap());
+            let cfg = DecoderConfig {
+                hidden_size: 8,
+                num_layers: 1,
+                q_heads: 2,
+                kv_heads: 1,
+                head_dim: 4,
+                rotary_dim: 4,
+                intermediate_size: 12,
+                vocab_size: 32,
+                rms_eps: 1e-5,
+                rope_theta: 10_000.0,
+                rope_scaling: RopeScaling::None,
+                tie_word_embeddings: true,
+                sliding_window: 0,
+                sliding_window_pattern: 0,
+                layer_types: None,
+                num_local_experts: 0,
+                num_experts_per_tok: 0,
+                moe_layout: MoEExpertLayout::MIXTRAL,
+                features: DenseFeatures::default(),
+            };
+            Self {
+                dir,
+                toolbox: crate::chat::native::ops::OpsToolbox::with_store_kv_q8(cfg, store, kv_q8),
+            }
+        }
+    }
+
+    impl Drop for AttentionFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
@@ -948,6 +1106,368 @@ mod parity {
                 cmp(&format!("{id} axis {axis}"), &native, &out, *tol);
             }
         }
+        unsafe { shutdown_metal_device() };
+    }
+
+    /// op 22: pool.last — the final-row gather out of a 5×8 buffer vs the
+    /// native pooling operator. One thread per output element (width).
+    #[test]
+    fn metal_shared_pool_last_matches_cpu() {
+        let _guard = METAL_LOCK.lock().expect("the metal parity lock");
+        if !load_session() {
+            return;
+        }
+        let id = "pool.last";
+        let (rows, width) = (5usize, 8usize);
+        let x: Vec<f32> = (0..rows * width).map(|i| (i % 11) as f32 - 5.0).collect();
+        let mut native = vec![0f32; width];
+        match native_op_for(id).expect(id) {
+            NativeOp::PoolLast(f) => f(&x, rows as u32, width as u32, &mut native),
+            other => panic!("{id} should be PoolLast, got {other:?}"),
+        }
+        let mut out = vec![0f32; width];
+        run_shared_op(
+            [OP_POOL_LAST, rows as u32, width as u32, 0, 0, 0, 0, 0],
+            &x, &[], &mut out, None, &[], width,
+        )
+        .expect("the pool_last dispatch");
+        cmp(id, &native, &out, 1e-6);
+        unsafe { shutdown_metal_device() };
+    }
+
+    /// op 4: GQA attention over the f32 KV cache — sequence 2, offset 0,
+    /// cache_len 3 (the third row exists but no query's causal bound reaches
+    /// it), query_heads 2, kv_heads 1, head_dim 4, window 0. The buffers
+    /// follow the .comp's layout: b0 = query [seq, q_heads, head_dim],
+    /// b1 = keys / b4 = values [cache_len, kv_heads, head_dim], b3 = output.
+    /// The native reference is the real KV-attention implementation
+    /// (OpsToolbox::attention over a fixture store — the online-block kernel
+    /// the decode path rides), called once per sequence position.
+    #[test]
+    fn metal_shared_attention_matches_cpu() {
+        let _guard = METAL_LOCK.lock().expect("the metal parity lock");
+        if !load_session() {
+            return;
+        }
+        let (sequence, cache_len, query_heads, kv_heads, head_dim) = (2usize, 3usize, 2usize, 1usize, 4usize);
+        let keys_rows: [[f32; 4]; 3] = [
+            [0.5, -1.2, 0.3, 0.8],
+            [1.1, 0.2, -0.7, 0.4],
+            [-0.3, 0.9, 0.6, -1.0],
+        ];
+        let values_rows: [[f32; 4]; 3] = [
+            [2.0, -0.5, 1.0, 0.25],
+            [-1.5, 0.75, 0.125, -0.875],
+            [0.6, 1.4, -2.2, 0.9],
+        ];
+        // One row per position: [q_heads * head_dim], heads packed consecutively.
+        let q_rows: [[f32; 8]; 2] = [
+            [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8],
+            [-0.15, 0.25, -0.35, 0.45, -0.55, 0.65, -0.75, 0.85],
+        ];
+        let mut fixture = AttentionFixture::new(false);
+        for row in 0..cache_len {
+            fixture.toolbox.cache_append(0, &keys_rows[row], &values_rows[row]);
+        }
+        let mut native = vec![0f32; sequence * query_heads * head_dim];
+        for position in 0..sequence {
+            let span = position * query_heads * head_dim;
+            fixture.toolbox.attention(
+                0,
+                position,
+                &q_rows[position],
+                &mut native[span..span + query_heads * head_dim],
+            );
+        }
+        let q = q_rows.concat();
+        let keys = keys_rows.concat();
+        let values = values_rows.concat();
+        let query_count = sequence * query_heads;
+        let mut out_bytes = vec![0u8; query_count * head_dim * 4];
+        run_shared_op_bytes(
+            [
+                4, // the shared-op attention code (the KV-cache GQA op)
+                sequence as u32,
+                0, // offset
+                cache_len as u32,
+                query_heads as u32,
+                kv_heads as u32,
+                head_dim as u32,
+                0, // window: the whole cache
+            ],
+            [&to_bytes(&q), &to_bytes(&keys), &[], &[], &to_bytes(&values)],
+            [&mut [], &mut [], &mut [], &mut out_bytes, &mut []],
+            query_count,
+        )
+        .expect("the attention dispatch");
+        let metal = from_bytes(&out_bytes);
+        cmp("op4.attention", &native, &metal, 1e-5);
+        unsafe { shutdown_metal_device() };
+    }
+
+    /// op 20: the Q8 counterpart — the same shape, with the K/V rows
+    /// symmetric-int8 packed per the .comp's byte layout: codes
+    /// `[position * kv_heads * head_dim + head * head_dim + dim]` as bytes,
+    /// one interleaved scale buffer
+    /// `scale[position * 2 * kv_heads + direction * kv_heads + head]`.
+    /// The test packs the codes/scales with the documented quantize scheme
+    /// (scale = max|value|/127, zero rows use 1.0 — the same formula the
+    /// native cache quantizer runs, so the toolbox's internal codes are
+    /// bit-identical to the test's) and asserts against the native Q8
+    /// attention. Tolerance 1e-4: both sides dequant the same codes, the
+    /// gap is accumulation order + the GPU exp — far inside the q8-vs-f32
+    /// envelope the native KV tests pin (3e-2), tight enough to catch a
+    /// scale misbind.
+    #[test]
+    fn metal_shared_attention_q8_matches_cpu() {
+        let _guard = METAL_LOCK.lock().expect("the metal parity lock");
+        if !load_session() {
+            return;
+        }
+        let (sequence, cache_len, query_heads, kv_heads, head_dim) = (2usize, 3usize, 2usize, 1usize, 4usize);
+        let keys_rows: [[f32; 4]; 3] = [
+            [0.5, -1.2, 0.3, 0.8],
+            [1.1, 0.2, -0.7, 0.4],
+            [-0.3, 0.9, 0.6, -1.0],
+        ];
+        let values_rows: [[f32; 4]; 3] = [
+            [2.0, -0.5, 1.0, 0.25],
+            [-1.5, 0.75, 0.125, -0.875],
+            [0.6, 1.4, -2.2, 0.9],
+        ];
+        let q_rows: [[f32; 8]; 2] = [
+            [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8],
+            [-0.15, 0.25, -0.35, 0.45, -0.55, 0.65, -0.75, 0.85],
+        ];
+        // The .comp's quantize scheme (transcribed — the native fn is
+        // private to the toolbox; the formula is the same).
+        let quantize = |values: &[f32]| -> (Vec<u8>, f32) {
+            let max_abs = values.iter().fold(0f32, |acc, value| acc.max(value.abs()));
+            let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+            let codes = values
+                .iter()
+                .map(|value| ((value / scale).round().clamp(-127.0, 127.0) as i8) as u8)
+                .collect();
+            (codes, scale)
+        };
+        let mut key_codes = Vec::new();
+        let mut value_codes = Vec::new();
+        let mut scales = vec![0f32; cache_len * 2 * kv_heads];
+        for row in 0..cache_len {
+            let (codes, scale) = quantize(&keys_rows[row]);
+            key_codes.extend(codes);
+            scales[row * 2 * kv_heads] = scale;
+            let (codes, scale) = quantize(&values_rows[row]);
+            value_codes.extend(codes);
+            scales[row * 2 * kv_heads + kv_heads] = scale;
+        }
+        let mut fixture = AttentionFixture::new(true);
+        for row in 0..cache_len {
+            fixture.toolbox.cache_append(0, &keys_rows[row], &values_rows[row]);
+        }
+        let mut native = vec![0f32; sequence * query_heads * head_dim];
+        for position in 0..sequence {
+            let span = position * query_heads * head_dim;
+            fixture.toolbox.attention(
+                0,
+                position,
+                &q_rows[position],
+                &mut native[span..span + query_heads * head_dim],
+            );
+        }
+        let q = q_rows.concat();
+        let query_count = sequence * query_heads;
+        let mut out_bytes = vec![0u8; query_count * head_dim * 4];
+        run_shared_op_bytes(
+            [
+                20, // the shared-op Q8 attention code
+                sequence as u32,
+                0, // offset
+                cache_len as u32,
+                query_heads as u32,
+                kv_heads as u32,
+                head_dim as u32,
+                0, // window: the whole cache
+            ],
+            [
+                &to_bytes(&q),
+                &key_codes,
+                &to_bytes(&scales),
+                &[],
+                &value_codes,
+            ],
+            [&mut [], &mut [], &mut [], &mut out_bytes, &mut []],
+            query_count,
+        )
+        .expect("the attention_q8 dispatch");
+        let metal = from_bytes(&out_bytes);
+        cmp("op20.attention_q8", &native, &metal, 1e-4);
+        unsafe { shutdown_metal_device() };
+    }
+
+    /// op 21: quantize-append — the appended int8 codes and interleaved
+    /// scales must match the .comp's packing bit-for-bit. The expected
+    /// values are transcribed from run_quantize_append (the .comp IS the
+    /// spec — the native KV quantizer it mirrors is private to the
+    /// toolbox): per (row, head), scale = max|value|/127 (zero rows use
+    /// 1.0), code = round(clamp(value/scale, ±127)) packed little-endian,
+    /// four codes per uint word (head_dim must be a multiple of 4). The two
+    /// direction dispatches mirror the batch path: each writes DISJOINT
+    /// words of ONE interleaved scale block
+    /// (`scale[row * 2 * kv_heads + direction * kv_heads + head]`).
+    #[test]
+    fn metal_shared_quantize_append_matches_cpu() {
+        let _guard = METAL_LOCK.lock().expect("the metal parity lock");
+        if !load_session() {
+            return;
+        }
+        let (rows, kv_heads, head_dim) = (2usize, 1usize, 4usize);
+        // Row 1 of the keys is all-zero — the scale-1.0 / all-zero-codes
+        // branch.
+        let direction_rows: [[f32; 8]; 2] = [
+            [0.3, -1.7, 2.9, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.5, -0.5, 2.2, -0.1, -3.4, 0.7, 0.0, 1.1],
+        ];
+        let quantize = |values: &[f32]| -> (f32, [u8; 4]) {
+            let max_abs = values.iter().fold(0f32, |acc, value| acc.max(value.abs()));
+            let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+            let mut bytes = [0u8; 4];
+            for (lane, value) in values.iter().enumerate() {
+                bytes[lane] = ((value / scale).round().clamp(-127.0, 127.0) as i8) as u8;
+            }
+            (scale, bytes)
+        };
+        // One dispatch per direction; the scale span is the WHOLE interleaved
+        // block (each dispatch writes only its direction's words — the .mm's
+        // zero-init covers the rest for the read-back).
+        let mut codes: [Vec<u8>; 2] = [vec![0u8; rows * kv_heads * head_dim]; 2];
+        let mut scales = vec![0f32; rows * 2 * kv_heads];
+        for (direction, rows_f32) in direction_rows.iter().enumerate() {
+            let input_bytes = to_bytes(rows_f32);
+            let mut scales_out = vec![0u8; rows * 2 * kv_heads * 4];
+            run_shared_op_bytes(
+                [
+                    21, // the shared-op quantize-append code
+                    rows as u32,
+                    kv_heads as u32,
+                    head_dim as u32,
+                    direction as u32, // 0 = keys, 1 = values
+                    0,
+                    0,
+                    0,
+                ],
+                [&input_bytes, &[], &[], &[], &[]],
+                [&mut [], &mut [], &mut codes[direction], &mut scales_out, &mut []],
+                rows * kv_heads,
+            )
+            .expect("the quantize_append dispatch");
+            for row in 0..rows {
+                let index = row * 2 * kv_heads + direction * kv_heads;
+                scales[index] = f32::from_ne_bytes(
+                    scales_out[index * 4..index * 4 + 4].try_into().unwrap(),
+                );
+            }
+        }
+        // Codes and scales: bit-exact against the transcribed packing (the
+        // same IEEE divide / round / clamp on both sides).
+        for row in 0..rows {
+            for (direction, rows_f32) in direction_rows.iter().enumerate() {
+                let (scale, bytes) = quantize(&rows_f32[row * head_dim..(row + 1) * head_dim]);
+                assert_eq!(
+                    &codes[direction][row * head_dim..(row + 1) * head_dim],
+                    &bytes[..],
+                    "codes row {row} direction {direction}"
+                );
+                let index = row * 2 * kv_heads + direction * kv_heads;
+                assert_eq!(
+                    scales[index].to_bits(),
+                    scale.to_bits(),
+                    "scale row {row} direction {direction}: {} vs {scale}",
+                    scales[index]
+                );
+            }
+        }
+        // The merged layout [k0, v0, k1, v1] — the block the op 20 read
+        // path consumes (keys at +0, values at +kv_heads per position).
+        for row in 0..rows {
+            let (key_scale, _) = quantize(&direction_rows[0][row * head_dim..(row + 1) * head_dim]);
+            let (value_scale, _) =
+                quantize(&direction_rows[1][row * head_dim..(row + 1) * head_dim]);
+            assert_eq!(scales[row * 2].to_bits(), key_scale.to_bits());
+            assert_eq!(scales[row * 2 + 1].to_bits(), value_scale.to_bits());
+        }
+        unsafe { shutdown_metal_device() };
+    }
+
+    /// act.mish — the custom-shader Metal lane: the mish.metal mirror loads
+    /// through mt_custom_op_checked (the same 5-buffer/8-push-word ABI as
+    /// the shared ops) and must match the native act.mish reference at
+    /// 1e-5. The MSL source resolves like the runtime dispatch does — the
+    /// CHEETAH_MISH_OPS_MSL override first (the MetalCustomShader.env
+    /// escape hatch), then build.rs's published path — and the test skips
+    /// when neither is available (a failed custom-shader publication is a
+    /// build warning, not an error; the vulkan lane's same skip rule).
+    #[test]
+    fn metal_custom_mish_matches_cpu() {
+        let _guard = METAL_LOCK.lock().expect("the metal parity lock");
+        if !load_session() {
+            return;
+        }
+        let source_path = std::env::var_os("CHEETAH_MISH_OPS_MSL")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                crate::chat::ops::custom_op_shader_metal_default("mish")
+                    .map(std::path::PathBuf::from)
+            });
+        let Some(source_path) = source_path else {
+            eprintln!(
+                "SKIP act.mish metal: custom shader not published and no CHEETAH_MISH_OPS_MSL"
+            );
+            unsafe { shutdown_metal_device() };
+            return;
+        };
+        // NUL-terminated: the .mm hands the source to NSString's
+        // stringWithUTF8String (a C string).
+        let source = format!(
+            "{}\0",
+            std::fs::read_to_string(&source_path).unwrap_or_else(|error| panic!(
+                "the mish MSL source {}: {error}",
+                source_path.display()
+            ))
+        );
+        let id = "act.mish";
+        let x = [-2.0f32, -0.5, 0.0, 0.5, 2.0];
+        let mut native = x.to_vec();
+        match native_op_for(id).expect(id) {
+            NativeOp::Unary(f) => f(&mut native, 0.0),
+            other => panic!("{id} should be Unary, got {other:?}"),
+        }
+        let count = x.len();
+        let input_bytes = to_bytes(&x);
+        let mut out_bytes = vec![0u8; count * 4];
+        let mut sources: [*const c_void; 5] = [std::ptr::null(); 5];
+        let mut destinations: [*mut c_void; 5] = [std::ptr::null_mut(); 5];
+        let mut sizes: [usize; 5] = [0; 5];
+        sources[0] = input_bytes.as_ptr() as *const c_void;
+        sizes[0] = input_bytes.len();
+        destinations[2] = out_bytes.as_mut_ptr() as *mut c_void;
+        sizes[2] = out_bytes.len();
+        let params = [CUSTOM_OP_BASE, count as u32, 0, 0, 0, 0, 0, 0];
+        let kernel_name = format!("mish\0");
+        let status = unsafe {
+            mt_custom_op_checked(
+                source.as_ptr() as *const std::os::raw::c_char,
+                kernel_name.as_ptr() as *const std::os::raw::c_char,
+                params.as_ptr(),
+                sources.as_ptr(),
+                destinations.as_ptr(),
+                sizes.as_ptr(),
+                count,
+            )
+        };
+        assert_eq!(status, 0, "the mish custom-op dispatch");
+        let metal = from_bytes(&out_bytes);
+        cmp(id, &native, &metal, 1e-5);
         unsafe { shutdown_metal_device() };
     }
 }

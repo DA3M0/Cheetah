@@ -5,8 +5,13 @@
 // (makeLibraryWithSource; every Mac ships the compiler — the decided
 // design; no build-time xcrun dependency). Segment 3 wired the shared-ops
 // catalog (shared_op) and the quantized matmul family alongside the
-// matmul/gemv entries; the sources live in the .metal files (the Rust side
-// embeds them with include_str! and passes them to mt_load_library).
+// matmul/gemv entries; segment 4 completed the shared catalog's
+// attention/KV family (ops 4/20/21/22 ride the same `shared_op` entry) and
+// added the custom-shader entry (mt_custom_op_checked — the custom MSL
+// loads through the same library path and dispatches through the same
+// marshalling, resolved by kernel name); the sources live in the .metal
+// files (the Rust side embeds them with include_str! and passes them to
+// mt_load_library).
 //
 // The containment pattern: the Objective-C lives HERE (like the Vulkan
 // calls live in cheetah_vulkan.c) — the header and the Rust side stay
@@ -211,20 +216,22 @@ int dispatch_gemv(NSString *function,
     return 0;
 }
 
-/// The shared-ops catalog dispatch (shared_ops.metal's `shared_op`): the
-/// mirror of the Vulkan run_op_raw — 8 push words (params[0] = op,
-/// params[1..7] = p1..p7) and the 5 storage slots b0..b4. A slot may be
-/// bound as both a source and a destination (the recurrent state in
-/// conv1d_step / gated_delta_step): the upload carries the host contents
-/// in and the post-wait copy preserves them out. A slot with a zero byte
-/// size stays unbound (the kernel never touches it for that op). The
-/// 64-thread 1-D threadgroups mirror the .comp's local_size_x. Returns 0
-/// on success, -1 on any failure.
-int dispatch_shared_op(const uint32_t *params,
-                       const void *const *sources,
-                       void *const *destinations,
-                       const size_t *byte_sizes,
-                       size_t threads) {
+/// The shared-ops catalog dispatch body (shared_ops.metal and the custom-op
+/// MSLs — both follow the same 5-buffer / 8-push-word ABI): resolved by the
+/// kernel NAME across the loaded libraries, so the built-in `shared_op`
+/// entry and the custom-shader entries (mt_custom_op_checked) share one
+/// marshalling. A slot may be bound as both a source and a destination (the
+/// recurrent state in conv1d_step / gated_delta_step): the upload carries
+/// the host contents in and the post-wait copy preserves them out. A slot
+/// with a zero byte size stays unbound (the kernel never touches it for
+/// that op). The 64-thread 1-D threadgroups mirror the .comp's
+/// local_size_x. Returns 0 on success, -1 on any failure.
+int dispatch_shared_op_pipeline(NSString *function,
+                                const uint32_t *params,
+                                const void *const *sources,
+                                void *const *destinations,
+                                const size_t *byte_sizes,
+                                size_t threads) {
     if (!g_device || !g_queue) {
         std::fprintf(stderr, "cheetah-metal: not initialized\n");
         return -1;
@@ -232,7 +239,7 @@ int dispatch_shared_op(const uint32_t *params,
     if (threads == 0) {
         return 0; // no invocations: nothing to compute, nothing to copy back
     }
-    id<MTLComputePipelineState> pipeline = pipeline_for(@"shared_op");
+    id<MTLComputePipelineState> pipeline = pipeline_for(function);
     if (!pipeline) {
         return -1;
     }
@@ -433,5 +440,29 @@ extern "C" int mt_shared_op_checked(const uint32_t *params,
                                     void *const *destinations,
                                     const size_t *byte_sizes,
                                     size_t threads) {
-    return dispatch_shared_op(params, sources, destinations, byte_sizes, threads);
+    return dispatch_shared_op_pipeline(@"shared_op", params, sources,
+                                       destinations, byte_sizes, threads);
+}
+
+extern "C" int mt_custom_op_checked(const char *source, const char *kernel_name,
+                                    const uint32_t *params,
+                                    const void *const *sources,
+                                    void *const *destinations,
+                                    const size_t *byte_sizes,
+                                    size_t threads) {
+    if (!source || !kernel_name) {
+        std::fprintf(stderr, "cheetah-metal: the custom op needs a source and "
+                             "a kernel name\n");
+        return -1;
+    }
+    // The custom MSL rides the same library path as the built-in sources
+    // (newLibraryWithSource into the shared set) — the pipeline resolution
+    // then finds the entry by name across libraries. The dispatch itself is
+    // the shared-ops body verbatim (the custom shaders follow its ABI).
+    if (mt_load_library(source) != 0) {
+        return -1;
+    }
+    return dispatch_shared_op_pipeline([NSString stringWithUTF8String:kernel_name],
+                                       params, sources, destinations,
+                                       byte_sizes, threads);
 }
