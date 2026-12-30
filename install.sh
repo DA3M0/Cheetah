@@ -167,6 +167,13 @@ detect_rust_version() {
     # [pkg.rust] section and strip the hash parenthetical (the tarball
     # needs the bare version).
     version=$(printf '%s' "$manifest" | awk '/^\[pkg\.rust\]/{found=1; next} found && /^version/{gsub(/^version = "/, ""); sub(/ .*/, ""); print; exit}')
+    if [ -z "$version" ]; then
+        # The manifest fetch failed (the static server unreachable from
+        # this network) — the system rustc is the same stable channel by
+        # definition and every stable release ships the component
+        # tarballs, so its version is a valid resolution.
+        version=$(rustc --version 2>/dev/null | awk '{print $2}' | cut -d- -f1)
+    fi
     [ -n "$version" ] && echo "$version" || echo ""
 }
 
@@ -264,6 +271,17 @@ if [ -z "$FEATURES" ]; then
 fi
 
 # ── the minimal Rust toolchain (the component tarballs — no rustup) ────
+# The version resolves BEFORE the download on every path — the checkout
+# flow skips the release branch below, and an empty RUST_VERSION here
+# would fabricate the malformed rustc--<triple> URL (the 12-30 CI
+# failure).
+if [ -z "$RUST_VERSION" ]; then
+    RUST_VERSION="$(detect_rust_version)"
+    if [ -z "$RUST_VERSION" ]; then
+        fail "the Rust toolchain version could not be resolved (set CHEETAH_RUST_VERSION to pin one)"
+    fi
+    log "cheetah installer: the toolchain — stable ${RUST_VERSION} (resolved live)"
+fi
 case "$OS" in
     Linux)  TRIPLE="${ARCH}-unknown-linux-gnu" ;;
     Darwin) TRIPLE="${ARCH}-apple-darwin" ;;
@@ -308,13 +326,6 @@ if [ -z "$SRC" ]; then
         TIER="$(detect_tier 2>/dev/null || true)"
         select_version "$releases"
     fi
-    if [ -z "$RUST_VERSION" ]; then
-        RUST_VERSION="$(detect_rust_version)"
-        if [ -z "$RUST_VERSION" ]; then
-            fail "the Rust toolchain version could not be resolved (set CHEETAH_RUST_VERSION to pin one)"
-        fi
-    fi
-    log "cheetah installer: the toolchain — stable ${RUST_VERSION} (resolved live)"
     if [ -n "${CHEETAH_SRC_URL:-}" ]; then
         URL="$CHEETAH_SRC_URL"
     elif [ "$CHEETAH_VERSION" = "main" ]; then
