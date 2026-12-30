@@ -182,12 +182,29 @@ pub(crate) struct NativeOps {
 
 /// One inference backend implementation for a weight precision. The enum
 /// mirrors the model registry's `BackendLoader` shape — a new backend kind
+/// The Metal operator set one registered precision serves (2.1.0): the
+/// kernel-name-routed gemv/matmul variants the Metal executor dispatches
+/// (gemv_f32_msl/gemv_bf16_msl/gemv_q8_msl/gemv_q4_msl/gemv_q6_msl and the
+/// matmul family's same scheme). The data layout rides `PrecisionBuffer`
+/// (the shared contract); the table carries the dispatch names so adding a
+/// format stays one-file.
+#[cfg(feature = "metal")]
+#[derive(Clone, Copy)]
+pub(crate) struct MetalOps {
+    /// The gemv variant (the decode path's m == 1).
+    pub(crate) gemv: &'static str,
+    /// The matmul variant (the prefill path).
+    pub(crate) matmul: &'static str,
+}
+
 /// (cuda/metal) adds a variant plus per-format entries in the registration
 /// files; the lookups below dispatch on it.
 #[derive(Clone, Copy)]
 pub(crate) enum PrecisionBackend {
     #[cfg(feature = "vulkan")]
     Vulkan(VulkanOps),
+    #[cfg(feature = "metal")]
+    Metal(MetalOps),
     Native(NativeOps),
 }
 
@@ -334,6 +351,25 @@ pub(crate) fn native_ops_for_format(format: &str) -> Option<NativeOps> {
             Some(PrecisionBackend::Native(ops)) => Some(ops),
             _ => None,
         })
+}
+
+/// Metal operator table for a format id (the executor's kernel-name
+/// dispatch), from the registration's backend table.
+#[cfg(feature = "metal")]
+pub(crate) fn metal_ops_for_format(format: &str) -> Option<MetalOps> {
+    registration_for_format(format)
+        .ok()
+        .and_then(|registration| match registration.loader_for("metal") {
+            Some(PrecisionBackend::Metal(ops)) => Some(ops),
+            _ => None,
+        })
+}
+
+/// Metal operator table for a quantized buffer (its `format_id` names the
+/// registered format).
+#[cfg(feature = "metal")]
+pub(crate) fn metal_ops_for_buffer(buffer: &dyn PrecisionBuffer) -> Option<MetalOps> {
+    metal_ops_for_format(buffer.format_id())
 }
 
 /// Selector semantics shared by every registration: "1" or "true",

@@ -50,8 +50,20 @@ pub(crate) const REGISTRATION: PrecisionRegistration = PrecisionRegistration {
 /// when compiled in, the Vulkan executor's f32 matmul pipeline. Original
 /// precisions never quantize and carry no resident upload (weights stream
 /// per step from their typed payload).
+// The Metal operator table (2.1.0): the kernel names this format's
+// decode/prefill dispatch routes to (the shaders under
+// substrate/metal/shaders/).
+#[cfg(feature = "metal")]
+const METAL: (&str, PrecisionBackend) = (
+    "metal",
+    PrecisionBackend::Metal(super::MetalOps {
+        gemv: "gemv_f32_msl",
+        matmul: "matmul_f32",
+    }),
+);
+
 const fn precision_backends() -> &'static [(&'static str, PrecisionBackend)] {
-    #[cfg(feature = "vulkan")]
+    #[cfg(all(feature = "vulkan", feature = "metal"))]
     {
         &[
             (
@@ -59,7 +71,32 @@ const fn precision_backends() -> &'static [(&'static str, PrecisionBackend)] {
                 PrecisionBackend::Native(super::NativeOps {
                     quantize: None,
                     gemv: gemv,
-                gemm: None,
+                    gemm: None,
+                }),
+            ),
+            (
+                "vulkan",
+                PrecisionBackend::Vulkan(super::VulkanOps {
+                    quantize: None,
+                    matmul_streaming: matmul_streaming,
+                    upload: None,
+                    matmul_resident: None,
+                    weight_format: 0,
+                    shader_env: "CHEETAH_MATMUL_SPV",
+                }),
+            ),
+            METAL,
+        ]
+    }
+    #[cfg(all(feature = "vulkan", not(feature = "metal")))]
+    {
+        &[
+            (
+                "native",
+                PrecisionBackend::Native(super::NativeOps {
+                    quantize: None,
+                    gemv: gemv,
+                    gemm: None,
                 }),
             ),
             (
@@ -75,15 +112,31 @@ const fn precision_backends() -> &'static [(&'static str, PrecisionBackend)] {
             ),
         ]
     }
-    #[cfg(not(feature = "vulkan"))]
+    #[cfg(all(not(feature = "vulkan"), feature = "metal"))]
     {
-        &[(
-            "native",
-            PrecisionBackend::Native(super::NativeOps {
-                quantize: None,
-                gemv: gemv,
-                gemm: None,
-            }),
-        )]
+        &[
+            (
+                "native",
+                PrecisionBackend::Native(super::NativeOps {
+                    quantize: None,
+                    gemv: gemv,
+                    gemm: None,
+                }),
+            ),
+            METAL,
+        ]
+    }
+    #[cfg(all(not(feature = "vulkan"), not(feature = "metal")))]
+    {
+        &[
+            (
+                "native",
+                PrecisionBackend::Native(super::NativeOps {
+                    quantize: None,
+                    gemv: gemv,
+                    gemm: None,
+                }),
+            ),
+        ]
     }
 }

@@ -2778,32 +2778,42 @@ fn upload_metal_linear(
         })?;
         let flat = tensor_f32(tensor)?;
         let buffer = quantize(&flat, output_size, input_size)?;
-        let kernel = match buffer.format_id() {
-            "q8" => "gemv_q8_msl",
-            "q4" => "gemv_q4_msl",
-            "q6" => "gemv_q6_msl",
-            other => {
-                return Err(format!(
-                    "the Metal gemv family serves q8/q4/q6; the selected format '{other}' has no kernel."
-                ));
-            }
-        };
+        // The kernel name rides the format's registered Metal operator table
+        // (precision/<format>.rs — adding a format stays one file).
+        let kernel = crate::chat::precision::metal_ops_for_buffer(buffer.as_ref())
+            .ok_or_else(|| {
+                format!(
+                    "the selected format '{}' has no registered Metal operators.",
+                    buffer.format_id()
+                )
+            })?
+            .gemv;
         (buffer.buffer().to_vec(), buffer.row_bytes() as u32, kernel)
     } else {
+        // The original-precision transport: the kernel names ride the
+        // registered Metal tables too (f16 has no Metal kernel — its exact
+        // f32 widening rides the f32 format's entry, documented below).
+        let metal_gemv = |format: &str| {
+            crate::chat::precision::metal_ops_for_format(format)
+                .map(|ops| ops.gemv)
+                .ok_or_else(|| {
+                    format!("the format '{format}' has no registered Metal operators.")
+                })
+        };
         match tensor.dtype {
             MetalDtype::F32 => (
                 transpose_bytes(&tensor.bytes, input_size, output_size, 4),
                 0,
-                "gemv_f32_msl",
+                metal_gemv("f32")?,
             ),
             MetalDtype::Bf16 => (
                 transpose_bytes(&tensor.bytes, input_size, output_size, 2),
                 0,
-                "gemv_bf16_msl",
+                metal_gemv("bf16")?,
             ),
             // The Metal gemv family has no f16 kernel; the f16 → f32
-            // widening is exact, so the unit rides the f32 kernel at f32
-            // storage.
+            // widening is exact, so the unit rides the f32 format's kernel
+            // at f32 storage.
             MetalDtype::F16 => {
                 let values = tensor_f32(tensor)?;
                 let bytes: Vec<u8> = values
@@ -2813,7 +2823,7 @@ fn upload_metal_linear(
                 (
                     transpose_bytes(&bytes, input_size, output_size, 4),
                     0,
-                    "gemv_f32_msl",
+                    metal_gemv("f32")?,
                 )
             }
         }
