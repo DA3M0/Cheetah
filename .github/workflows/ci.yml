@@ -4,9 +4,9 @@ on:
   push:
   pull_request:
 
-# The runner queue drains FIFO on the starved fleets (the macos-15-arm64
-# leg waited 14h behind the 12-29 push train) — a new push supersedes the
-# stale runs instead of joining the line.
+# The runner queue drains FIFO on the starved fleets (the pinned
+# macos-15-arm64 leg waited 14h+ behind the 12-29 push train) — a new
+# push supersedes the stale runs instead of joining the line.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -159,23 +159,27 @@ jobs:
   # after the two in-matrix attempts died runnerless (macos-14 placement).
 
   macos-metal-skeleton:
-    name: macOS — the Metal substrate compile check (the skeleton segment)
-    # The -arm64 variant: a DIFFERENT macOS fleet segment from the head
-    # farm's macos-latest — independent availability (the segment test,
-    # 2026-12-29) AND the actual Ant-UMA target hardware (the M1's unified
-    # memory is what this substrate exists for).
-    runs-on: macos-15-arm64
-    # The Metal skeleton (2.1.0 Wave 2 ⑤): the .mm substrate compiles on
-    # the runner's Xcode toolchain and the Metal/Foundation frameworks
-    # link. Non-gating for the first cycle (the compile is the segment's
-    # gate; the MSL port + the device parity ride the Mac runner's free
-    # windows after the head farm).
+    name: macOS — the Metal substrate compile + the device parity (segment 3)
+    # macos-latest: the head farm's pool — the -arm64 segment experiment
+    # (2026-12-29) starved: the leg queued 14h+ behind its tiny fleet.
+    # macos-latest resolves to the same Apple silicon the substrate
+    # targets (the M1-class unified memory IS the Ant-UMA hardware).
+    runs-on: macos-latest
+    # The Metal substrate (2.1.0 Wave 2 ⑤⑥): the .mm compiles on the
+    # runner's Xcode toolchain and the Metal/Foundation frameworks link;
+    # the parity suite then RUNS on the runner's Apple silicon — the MSL
+    # libraries make at runtime (mt_load_library) and the matmul/gemv/
+    # shared-op kernels face the CPU references on the device. Non-gating
+    # while the segment proves itself.
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: "Build (the metal capability: the substrate compiles + links)"
         run: cargo build --release --features metal
+      - name: "Test (the device parity: the MSL libraries load + the kernels match the CPU references)"
+        run: cargo test --release --features metal -- --test-threads=1
+        timeout-minutes: 25
 
   linux-image:
     name: Linux — image feature (the vision tower)
