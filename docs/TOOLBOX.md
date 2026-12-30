@@ -5,7 +5,8 @@ contract, and when to call it. The field-by-field function reference
 lives in [CODING_STANDARDS.md](CODING_STANDARDS.md) §10.15; this sheet
 is the task-organized version. The worked example of composing these
 into a family: [MODEL_REGISTRATION.md](MODEL_REGISTRATION.md) — the
-registration template: [family_template.rs](family_template.rs).
+registration skeleton with STEP markers lives inline in its T1/T2
+section.
 
 **The one rule**: the toolbox carries operators and state, never model
 structure — no family branch anywhere inside. The registration file
@@ -95,6 +96,5 @@ Every registration file carries, in order: the declarative constants
 (architectures/template/stops/backends/family) → the native runtime
 struct + constructors → the forward assembly (position + chunk paths) →
 the ModelForward/AntTierControl impls → the loaders → the family's
-vulkan executor → the tests. The template with STEP markers:
-[family_template.rs](family_template.rs); the walkthrough:
-[MODEL_REGISTRATION.md](MODEL_REGISTRATION.md).
+GPU executors → the tests. The skeleton with STEP markers lives inline
+in [MODEL_REGISTRATION.md](MODEL_REGISTRATION.md)'s T1/T2 section.

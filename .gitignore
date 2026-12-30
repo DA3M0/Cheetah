@@ -11,3 +11,4 @@ docs/PLAN_ARCHIVE.md
 docs/PLAN_REDUCTIONS.md.bak-*
 docs/ledger.sh
 __pycache__/
+docs/family_template.rs

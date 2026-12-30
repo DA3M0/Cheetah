@@ -205,7 +205,7 @@ blocks). The rules:
 | ANT_MEMORY.md | Ant tiering deep dive: planner, page control, forward pipeline |
 | CODING_STANDARDS.md (this file) | conventions + complete per-function reference |
 | [TOOLBOX.md](TOOLBOX.md) | the OpsToolbox API sheet: the operators, their contracts, when to call — the family author's menu |
-| [family_template.rs](family_template.rs) | the registration skeleton with STEP markers (the shape of a family file) |
+| The registration skeleton (MODEL_REGISTRATION.md, T1/T2) | the skeleton with STEP markers, inline (the shape of a family file) |
 
 
 ---
