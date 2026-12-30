@@ -357,35 +357,14 @@ pub unsafe fn test_dot_row_f16_neon_multi_handle(
     unsafe { dot_row_f16_neon_multi(row, x, token_start, token_count, out) }
 }
 
-#[doc(hidden)]
-#[cfg(all(test, target_arch = "aarch64", feature = "bf16", cheetah_stable_bf16))]
-pub unsafe fn test_dot_bf16_pair_neon(a: &[u8], b: &[u8]) -> f32 {
-    unsafe { dot_bf16_pair_neon(a, b) }
-}
-
-#[doc(hidden)]
-#[cfg(all(test, target_arch = "aarch64", feature = "dotprod", cheetah_stable_dotprod))]
-pub unsafe fn test_dot_i8i8_dotprod_neon(a: &[i8], b: &[i8]) -> i32 {
-    unsafe { dot_i8i8_dotprod_neon(a, b) }
-}
-
-#[doc(hidden)]
-#[cfg(all(test, target_arch = "aarch64", feature = "i8mm", cheetah_stable_i8mm))]
-pub unsafe fn test_i8mm_tile_neon(a: &[i8], b: &[i8]) -> [i32; 4] {
-    unsafe { i8mm_tile_neon(a, b) }
-}
-
-
 // ---- aarch64 feature probes (the ARM ladder's runtime side — RESERVED) ----
-// The build.rs-emitted cfgs (cheetah_stable_bf16/i8mm) are the intrinsic-
-// stability probes — the unexpected-cfg warnings are silenced at the
-// crate root (main.rs).
 // The base NEON kernels are compile-gated (opt-in, the avx2 philosophy:
 // the default aarch64 build stays scalar). The probes exist for the
-// future auto-selection and the tier-map reporting; the fp16/dotprod/
-// i8mm slots reserve the paired-quantized domain (the x86 VNNI
-// precedent — the current dots are mixed i8×f32, those instructions
-// need int8×int8).
+// future auto-selection and the tier-map reporting; the fp16 slot
+// reserves the paired-quantized domain (the x86 VNNI precedent — the
+// current dots are mixed i8×f32, those instructions need int8×int8).
+// The higher tiers (dotprod/i8mm/bf16-pair) were removed with the
+// stable-only ARM decision — see the note above the row-dot kernels.
 
 /// Runtime NEON availability: statically true under the `neon` compile
 /// feature, otherwise the standard runtime detection — aarch64 only.
@@ -412,32 +391,6 @@ pub(crate) fn has_fp16() -> bool {
     #[cfg(all(not(feature = "fp16"), target_arch = "aarch64"))]
     {
         std::arch::is_aarch64_feature_detected!("fp16")
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[allow(dead_code)] // reserved: the future auto-selection + the tier-map reporting
-pub(crate) fn has_dotprod() -> bool {
-    #[cfg(feature = "dotprod")]
-    {
-        true
-    }
-    #[cfg(all(not(feature = "dotprod"), target_arch = "aarch64"))]
-    {
-        std::arch::is_aarch64_feature_detected!("dotprod")
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[allow(dead_code)] // reserved: the future auto-selection + the tier-map reporting
-pub(crate) fn has_i8mm() -> bool {
-    #[cfg(feature = "i8mm")]
-    {
-        true
-    }
-    #[cfg(all(not(feature = "i8mm"), target_arch = "aarch64"))]
-    {
-        std::arch::is_aarch64_feature_detected!("i8mm")
     }
 }
 
@@ -735,114 +688,12 @@ unsafe fn dot_row_f16_neon_multi(
     }
 }
 
-/// NEON BF16 paired dot (the `bf16` compile tier — RESERVED for the
-/// paired-quantized domain): `vbfdotq_f32` multiplies bf16×bf16 pairs
-/// into f32 accumulators. The production dots today are mixed (bf16
-/// weights × f32 activations — the plain widening kernels cover those),
-/// so this kernel has no production call site yet — the x86 VNNI
-/// precedent: the instruction's kernel + its tolerance test land with
-/// the domain.
-#[cfg(all(target_arch = "aarch64", feature = "bf16", cheetah_stable_bf16))]
-#[target_feature(enable = "bf16")]
-unsafe fn dot_bf16_pair_neon(a: &[u8], b: &[u8]) -> f32 {
-    use std::arch::aarch64::*;
-
-    unsafe {
-        let (a_full, a_tail) = a.as_chunks::<16>();
-        let mut acc = vdupq_n_f32(0.0);
-        for (index, chunk) in a_full.iter().enumerate() {
-            let wa = vld1q_u16(chunk.as_ptr() as *const u16);
-            let wb = vld1q_u16(b[index * 16..(index + 1) * 16].as_ptr() as *const u16);
-            acc = vbfdotq_f32(
-                acc,
-                vreinterpretq_f16_u16(wa),
-                vreinterpretq_f16_u16(wb),
-            );
-        }
-        unsafe fn horizontal4(value: float32x4_t) -> f32 {
-            let paired = vpaddq_f32(value, value);
-            vgetq_lane_f32(paired, 0) + vgetq_lane_f32(paired, 1)
-        }
-        let total = horizontal4(acc);
-        let mut tail_total = 0f32;
-        let pairs = a_tail.as_chunks::<2>().0;
-        for (index, pair) in pairs.iter().enumerate() {
-            let wa = half::bf16::from_bits(u16::from_le_bytes([pair[0], pair[1]])).to_f32();
-            let bp = b[a_full.len() * 16 + index * 2..a_full.len() * 16 + index * 2 + 2]
-                .try_into()
-                .expect("two bytes");
-            let wb = half::bf16::from_bits(u16::from_le_bytes(bp)).to_f32();
-            tail_total += wa * wb;
-        }
-        total + tail_total
-    }
-}
-
-/// NEON DotProd int8×int8 dot (the `dotprod` compile tier — RESERVED for
-/// the paired-quantized domain): `vsdotq_s32` does four-way signed int8
-/// products into i32 lanes; the accumulation is EXACT int32 (the i64
-/// scalar reference compares exactly — the VNNI test's style). Reserved:
-/// the production dots today are mixed i8×f32.
-#[cfg(all(target_arch = "aarch64", feature = "dotprod", cheetah_stable_dotprod))]
-#[target_feature(enable = "dotprod")]
-unsafe fn dot_i8i8_dotprod_neon(a: &[i8], b: &[i8]) -> i32 {
-    use std::arch::aarch64::*;
-
-    unsafe {
-        let (full, tail) = a.as_chunks::<16>();
-        let mut acc = vdupq_n_s32(0);
-        for (index, chunk) in full.iter().enumerate() {
-            let va = vld1q_s8(chunk.as_ptr());
-            let vb = vld1q_s8(b[index * 16..(index + 1) * 16].as_ptr());
-            acc = vsdotq_s32(acc, va, vb);
-        }
-        let pairs = vpaddq_s32(acc, acc);
-        let quad = vpaddq_s32(pairs, pairs);
-        let mut total = vgetq_lane_s32(quad, 0);
-        for (index, code) in tail.iter().enumerate() {
-            total += *code as i32 * b[full.len() * 16 + index] as i32;
-        }
-        total
-    }
-}
-
-/// NEON I8MM 2×8×2 int8 matmul tile (the `i8mm` compile tier — RESERVED
-/// for the paired-quantized domain): `vmmlaq_s32` multiplies A (2 rows ×
-/// 8 cols) by B (8 rows × 2 cols) into a 2×2 i32 tile per instruction —
-/// the quantized-GEMM accelerator x86 lacks. The packing makes the
-/// SMMLA operand convention explicit. RESERVED: no production call site
-/// yet.
-#[cfg(all(target_arch = "aarch64", feature = "i8mm", cheetah_stable_i8mm))]
-#[target_feature(enable = "i8mm")]
-unsafe fn i8mm_tile_neon(a: &[i8], b: &[i8]) -> [i32; 4] {
-    use std::arch::aarch64::*;
-
-    unsafe {
-        debug_assert_eq!(a.len(), 16); // 2 rows × 8 cols
-        debug_assert_eq!(b.len(), 16); // 8 rows × 2 cols
-        let mut a_packed = [0i8; 16];
-        a_packed[..8].copy_from_slice(&a[..8]); // A row 0
-        a_packed[8..].copy_from_slice(&a[8..16]); // A row 1
-        let mut b_packed = [0i8; 16];
-        for (col, out_pair) in b_packed.chunks_exact_mut(2).enumerate() {
-            out_pair[0] = b[col * 2]; // B row `col`, column 0
-            out_pair[1] = b[col * 2 + 1]; // B row `col`, column 1
-        }
-        let acc = vdupq_n_s32(0);
-        let result = vmmlaq_s32(
-            acc,
-            vld1q_s8(a_packed.as_ptr()),
-            vld1q_s8(b_packed.as_ptr()),
-        );
-        // The SMMLA lane order: [row0·col0, row1·col0, row0·col1, row1·col1].
-        let mut out = [0i32; 4];
-        out[0] = vgetq_lane_s32(result, 0);
-        out[1] = vgetq_lane_s32(result, 2);
-        out[2] = vgetq_lane_s32(result, 1);
-        out[3] = vgetq_lane_s32(result, 3);
-        out
-    }
-}
+// The nightly-gated higher tiers (vbfdotq/vsdotq/vmmlaq — bf16 pair,
+// dotprod, i8mm) were REMOVED per the stable-only ARM decision (2.1.0
+// Wave 2): every ARM build compiles with plain stable rustc, so the
+// ladder is {neon, fp16} — the fp16 tier's half-crate scalar decode +
+// NEON FMA covers the paired domain without unstable intrinsics. The
+// kernels return from git history when Rust stabilizes the gates.
 
 /// Row-parallel matrix-vector `y = W · x` over stored-precision weight bytes.
 ///
@@ -5316,88 +5167,6 @@ mod neon_kernels {
                     assert_eq!(
                         multi[token_in_group], single,
                         "cols {cols} token {token}: the f16 multi and per-token kernels diverged"
-                    );
-                }
-            }
-        }
-    }
-
-    /// The bf16 paired dot: tolerance vs the f32-of-bf16 scalar reference.
-    #[test]
-    #[cfg(all(feature = "bf16", cheetah_stable_bf16))]
-    fn dot_bf16_pair_neon_matches_portable() {
-        let mut state = 0xbf16_0001u32;
-        let mut next = move || {
-            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-            ((state >> 16) as f32 / u16::MAX as f32 - 0.5) / 16.0
-        };
-        for cols in [1usize, 7, 16, 31, 64, 896] {
-            let a: Vec<f32> = (0..cols).map(|_| next()).collect();
-            let b: Vec<f32> = (0..cols).map(|_| next()).collect();
-            let mut a_bytes = Vec::with_capacity(cols * 2);
-            let mut b_bytes = Vec::with_capacity(cols * 2);
-            for (first, second) in a.iter().zip(b.iter()) {
-                a_bytes.extend_from_slice(&half::bf16::from_f32(*first).to_bits().to_le_bytes());
-                b_bytes.extend_from_slice(&half::bf16::from_f32(*second).to_bits().to_le_bytes());
-            }
-            let expected: f32 = a
-                .iter()
-                .zip(b.iter())
-                .map(|(x, y)| half::bf16::from_f32(*x).to_f32() * half::bf16::from_f32(*y).to_f32())
-                .sum();
-            let got = unsafe { crate::chat::native::ops::test_dot_bf16_pair_neon(&a_bytes, &b_bytes) };
-            let scale = expected.abs().max(1.0);
-            assert!(
-                (got - expected).abs() <= 1e-3 * scale * (cols as f32).sqrt(),
-                "cols {cols}: got {got} want {expected}"
-            );
-        }
-    }
-
-    /// The DotProd int8×int8 dot: EXACT vs the i64 scalar reference (the
-    /// int32 accumulation has no rounding — the VNNI test's style).
-    #[cfg(all(feature = "dotprod", cheetah_stable_dotprod))]
-    #[test]
-    fn dot_i8i8_dotprod_neon_matches_scalar() {
-        let state = 0xfeed_d070u32;
-        let next = move |index: usize| {
-            let s = state.wrapping_add((index as u32).wrapping_mul(1013904223));
-            (s.wrapping_mul(1664525) >> 24) as i8
-        };
-        for cols in [1usize, 15, 16, 17, 63, 64, 65, 1024] {
-            let a: Vec<i8> = (0..cols).map(|i| next(i)).collect();
-            let b: Vec<i8> = (0..cols).map(|i| next(i + 1000)).collect();
-            let expected: i64 = a
-                .iter()
-                .zip(b.iter())
-                .map(|(x, y)| *x as i64 * *y as i64)
-                .sum();
-            let got = unsafe { crate::chat::native::ops::test_dot_i8i8_dotprod_neon(&a, &b) };
-            assert_eq!(got as i64, expected, "cols {cols}: dotprod diverged");
-        }
-    }
-
-    /// The I8MM 2×8×2 tile: EXACT vs the scalar triple loop (the lane
-    /// mapping is the test's subject — a wrong SMMLA decode fails here).
-    #[test]
-    #[cfg(all(feature = "i8mm", cheetah_stable_i8mm))]
-    fn i8mm_tile_neon_matches_scalar() {
-        let mut state = 0x18aa_0001u32;
-        let next = move || (state.wrapping_mul(1664525) >> 24) as i8;
-        for _case in 0..8 {
-            let a: Vec<i8> = (0..16).map(|i| next(i)).collect(); // 2 rows × 8
-            let b: Vec<i8> = (0..16).map(|i| next(i + 31)).collect(); // 8 × 2
-            let tile = unsafe { crate::chat::native::ops::test_i8mm_tile_neon(&a, &b) };
-            // The mapping the kernel documents: [r0c0, r0c1, r1c0, r1c1].
-            for row in 0..2usize {
-                for col in 0..2usize {
-                    let expected: i32 = (0..8usize)
-                        .map(|k| a[row * 8 + k] as i32 * b[k * 2 + col] as i32)
-                        .sum();
-                    assert_eq!(
-                        tile[row * 2 + col],
-                        expected,
-                        "row {row} col {col}: the SMMLA lane decode diverged"
                     );
                 }
             }

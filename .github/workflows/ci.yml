@@ -4,6 +4,13 @@ on:
   push:
   pull_request:
 
+# The runner queue drains FIFO on the starved fleets (the macos-15-arm64
+# leg waited 14h behind the 12-29 push train) — a new push supersedes the
+# stale runs instead of joining the line.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   linux-test:
     name: Linux — default features
@@ -138,14 +145,11 @@ jobs:
           echo "host chip: $(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo '?')"
           echo "host cores: $(sysctl -n hw.ncpu 2>/dev/null || echo '?')"
           echo "host memory bytes: $(sysctl -n hw.memsize 2>/dev/null || echo '?')"
-      - name: "Test (the NEON + fp16 tiers: the self-gated kernels on real ARM — 2.1.0 Wave 2 ④)"
-        run: cargo test --release --features neon,fp16 --bin cheetah neon_kernels
+      - name: "Test (the NEON + fp16 + bf16 tiers: the stable-only ladder on real ARM — 2.1.0 Wave 2 ④)"
+        run: cargo test --release --features neon,fp16,bf16 --bin cheetah neon_kernels
       - name: "Test (the FULL suite on real ARM — the aarch64 regression gate)"
-        run: cargo test --release --features neon,fp16
+        run: cargo test --release --features neon,fp16,bf16
         continue-on-error: true # the first cycle proves it, then this promotes to gating
-      - name: "Test (the higher tiers: bf16/dotprod/i8mm — the exact-math mappings, non-gating until green)"
-        run: cargo test --release --features neon,fp16,bf16,dotprod,i8mm --bin cheetah neon_kernels
-        continue-on-error: true
       - name: The in-checkout path — the provisioned aarch64 toolchain + the probe + the release build
         run: |
           sh install.sh

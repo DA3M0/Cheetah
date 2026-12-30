@@ -68,23 +68,22 @@ avx-vnni = ["avx2"]
 # ── The ARM performance tiers (2.0 — Part Q, moved from 1.6 by the
 # 2026-12-24 directive; the runway — the aarch64 CI lane, the installer
 # probe, this map — was prepared during 1.6) ────────────────────────────
-# The full aarch64 extension map for our workload — SIX tiers (the x86
-# side's every tier has an ARM equivalent, plus i8mm which x86 lacks).
-# The hierarchy: everything implies neon. The device support differs:
-# the Apple M-series has the lot minus SVE; Graviton 3+ adds SVE(256);
-# the old Cortexes are NEON-only. The default aarch64 build = the
-# scalar fallback; the features unlock the kernels. SVE defers until a
-# Graviton-class device joins the fleet.
-# ACTIVATED (2.1.0 Wave 2 ④): the base NEON kernels are in — the bf16 row
-# dot and the int8 dot on the decode hot path; the higher tiers compile
-# the ladder (probes + the reserved slots for the paired-quantized domain,
-# mirroring the x86 VNNI precedent).
+# The STABLE-ONLY ladder (2.1.0 Wave 2 decision): every tier here
+# compiles with plain stable rustc — the nightly-gated higher tiers
+# (dotprod/i8mm and the bf16 paired dot, the vbfdotq/vsdotq/vmmlaq
+# intrinsics) were removed; they return from git history when Rust
+# stabilizes the gates. The device support: the Apple M-series and
+# Graviton 3+ both carry fp16/bf16; the old Cortexes are NEON-only.
+# The default aarch64 build = the scalar fallback; the features unlock
+# the kernels. SVE/SME stay deferred (nightly-gated when they existed —
+# revisit both with the same stable-only bar).
+# ACTIVATED (2.1.0 Wave 2 ④): the base NEON kernels — the bf16 row dot
+# and the int8 dot on the decode hot path, the fp16 tier via the
+# half-crate scalar decode + NEON FMA.
 arm = []
 neon = ["arm"]
 fp16 = ["neon"]
 bf16 = ["neon"]
-dotprod = ["neon"]
-i8mm = ["neon"]
 sve = ["neon"]     # DEFERRED — the scalable vectors; needs a Graviton-class device
 sme = ["neon"]     # DEFERRED — the tile matrix extension (ARMv9.2, Apple M4+):
                    # the AMX counterpart — a DIFFERENT kernel class (the tile

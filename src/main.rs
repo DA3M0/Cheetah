@@ -6,7 +6,6 @@
 //! 2. assembles the runtime dependencies for each subcommand (Ant
 //!    settings, conversation archive, ChatOptions);
 //! 3. converts the backend's `Result<_, String>` errors into a [`RunError`]
-#![allow(unexpected_cfgs)] // the build.rs intrinsic-stability probes (cheetah_stable_*)
 //!    with an exit code, printed to stderr.
 //!
 //! Argument parsing lives in `cli.rs`; subcommand implementations live in

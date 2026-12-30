@@ -175,9 +175,9 @@ detect_rust_version() {
 # avx-vnni > avx2; each cargo feature implies its lower, so one name
 # carries the stack) — probed via /proc/cpuinfo on Linux and sysctl on
 # macOS (the flags print uppercase there; the match is case-blind).
-# aarch64: the instruction map is PROBED and SELECTED — the fp16/bf16/
-# dotprod/i8mm counterparts of the x86 tiers build for this machine
-# (2.1.0 Wave 2 Phase A; neon is the universal baseline).
+# aarch64: the instruction map is PROBED and SELECTED — the fp16/bf16
+# counterparts of the x86 tiers build for this machine (2.1.0 Wave 2
+# Phase A, stable-only; neon is the universal baseline).
 detect_tier() {
     # aarch64 (2.1.0 Wave 2 Phase A): neon is the ARMv8-A baseline (universal),
     # the higher tiers probe per machine — the x86 build-for-this-machine
@@ -192,15 +192,9 @@ detect_tier() {
             case "$arm_features" in
                 *bf16*)             tier="$tier bf16" ;;
             esac
-            case "$arm_features" in
-                *asimddp*)          tier="$tier dotprod" ;;
-            esac
-            case "$arm_features" in
-                *i8mm*)             tier="$tier i8mm" ;;
-            esac
         fi
         if [ "$OS" = "Darwin" ]; then
-            for pair in "hw.optional.arm.FEAT_FP16:fp16" "hw.optional.arm.FEAT_BF16:bf16" "hw.optional.arm.FEAT_DotProd:dotprod" "hw.optional.arm.FEAT_I8MM:i8mm"; do
+            for pair in "hw.optional.arm.FEAT_FP16:fp16" "hw.optional.arm.FEAT_BF16:bf16"; do
                 key=${pair%%:*}
                 name=${pair##*:}
                 [ "$(sysctl -n "$key" 2>/dev/null)" = "1" ] && tier="$tier $name"
@@ -247,9 +241,7 @@ report_arm_map() {
     arm_features=$(grep -m1 '^Features' "$CPUINFO" || true)
     [ -n "$arm_features" ] || return 0
     future=""
-    echo "$arm_features" | grep -q 'asimddp' && future="$future dotprod"
     echo "$arm_features" | grep -q 'fphp' && future="$future fp16"
-    echo "$arm_features" | grep -q 'i8mm' && future="$future i8mm"
     echo "$arm_features" | grep -q 'sve' && future="$future sve"
     if [ -n "$future" ]; then
         log "  the higher tiers this cpu carries (detect_tier already selected them):$future"
