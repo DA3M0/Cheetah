@@ -795,7 +795,7 @@ fn load_vulkan_or_fallback(
             }
             // The capability table and the loader table disagree, or the
             // architecture carries no Vulkan executor at all.
-            Some(BackendLoader::Native(_)) | None => {
+            Some(BackendLoader::Native(_)) | Some(BackendLoader::Metal(_)) | None => {
                 Err(format!("Unsupported Vulkan architecture '{architecture}'."))
             }
         };

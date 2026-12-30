@@ -19,7 +19,7 @@
 
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
-#import <os/proc.h>
+#import <mach/mach.h>
 
 #include "cheetah_metal.h"
 
@@ -387,10 +387,25 @@ extern "C" void mt_free_vram(void *pointer) {
 }
 
 extern "C" uint64_t mt_os_available_memory(void) {
-    // os_proc_available_memory (macOS 11+): the bytes the process may
-    // allocate before the jetsam pressure — the Ant-UMA budget hook's
-    // macOS source.
-    return os_proc_available_memory();
+    // The Ant-UMA budget hook's macOS source. os_proc_available_memory is
+    // marked UNAVAILABLE on macOS in the current SDKs (the jetsam model is
+    // iOS's — the first macOS leg caught it) — the Mach equivalent computes
+    // the same quantity: the free + inactive + purgeable pages the kernel
+    // reclaims before the process feels pressure.
+    mach_port_t host = mach_host_self();
+    vm_statistics64_data_t vmstat;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(host, HOST_VM_INFO64,
+                          reinterpret_cast<host_info64_t>(&vmstat),
+                          &count) != KERN_SUCCESS) {
+        return 0;
+    }
+    vm_size_t page = 0;
+    host_page_size(host, &page);
+    return (static_cast<uint64_t>(vmstat.free_count)
+            + static_cast<uint64_t>(vmstat.inactive_count)
+            + static_cast<uint64_t>(vmstat.purgeable_count))
+           * static_cast<uint64_t>(page);
 }
 
 extern "C" int mt_ready(void) {
