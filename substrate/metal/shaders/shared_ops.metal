@@ -439,12 +439,14 @@ static inline void run_conv1d_step(device const uint* b0, device const uint* b1,
                                    device uint* b2, device uint* b3,
                                    constant SharedOpParams& params, uint index) {
     uint channels = params.p1;
-    uint kernel = params.p2;
+    // `kernel` is an MSL keyword (the kernel qualifier) — the .comp's
+    // identifier renames to kernel_size here.
+    uint kernel_size = params.p2;
     if (index >= channels) {
         return;
     }
-    uint history = kernel - 1u;
-    uint weight_base = index * kernel;
+    uint history = kernel_size - 1u;
+    uint weight_base = index * kernel_size;
     float value = as_type<float>(b1[weight_base + history]) *
                   as_type<float>(b0[index]);
     for (uint i = 0u; i < history; ++i) {
