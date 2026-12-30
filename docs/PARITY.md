@@ -77,6 +77,26 @@ generate → wire the test → converge (see [MODEL_REGISTRATION.md]
    transformer config); every model exported by transformers ≥ 5 would
    have silently run the wrong rope.
 
+## The Metal device parity (2.1.0 — the second parity lane)
+
+The HF-reference harness compares against PYTHON-computed references and
+runs everywhere. The Metal lane is the complementary half: **the device
+kernels vs the portable Rust references, executed on real Apple
+silicon** (the CI `macos-metal-skeleton` leg). The MSL libraries compile
+at runtime (`mt_load_library`) — a shader bug surfaces as a load or
+parity failure, never a silent fallback.
+
+| Layer | Tests | The reference |
+|-------|-------|---------------|
+| matmul + gemv (f32/bf16/q8/q4/q6) | `metal_matmul_*` / `metal_gemv_*` | the CPU dot/matmul on the same decoded values |
+| the shared-ops catalog (0-18 + 22, incl. the device-KV attention family) | `metal_shared_*` | the same `native_op_for` operators and tolerances the Vulkan parity uses |
+| the custom-shader lane (mish) | `custom.rs` + the end-to-end dispatch test | the native `act.mish` reference |
+| the executor (segment 5) | the Metal decode logits vs the native executor | the committed fixture forward |
+
+Every test serializes on `METAL_LOCK` (the device is a process global —
+parallel init/shutdown would race). The lane is non-gating while the
+segment proves itself; the promotion follows the vulkan precedent.
+
 ## Extending the harness
 
 Every new registration (and every new architecture) ships its parity

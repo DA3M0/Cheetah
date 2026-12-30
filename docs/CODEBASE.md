@@ -30,6 +30,13 @@ cheetah/
 │   ├── cheetah_init.c/.h       native model preparation (init) + manifest/units writers
 │   ├── cheetah_memory.c/.h     Ant C manager: units index, tier bookkeeping (metadata)
 │   ├── cheetah_vulkan.c/.h     Vulkan substrate: device init, VRAM pool, matmul/rope/attention
+│   ├── metal/                  Metal substrate (2.1.0, the `metal` feature, macOS-only): cheetah_metal.mm/.h —
+│   │                           the device lifecycle, the runtime MSL libraries (pipeline_for resolves by
+│   │                           name across them), the dispatch entries (matmul/gemv/quantized/shared-op/
+│   │                           custom/resident-weight) and the Ant residency's mt_alloc_vram pair
+│   │   └── shaders/            the MSL sources (the source of truth, include_str!-embedded): matmul, gemv
+│   │                           (five precisions), quantized_matmul, shared_ops (the op catalog 0-22) + the
+│   │                           custom-op .metal files under src/chat/ops/shaders/
 │   └── shaders/                shared Vulkan compute shaders (matmul*, shared_ops)
 ├── src/
 │   ├── main.rs                 CLI dispatch (init/chat/serve/inspect/context) + Ant settings resolution
