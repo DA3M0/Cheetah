@@ -1,3 +1,19 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// The gemv push constants: {m, k, n, transpose_b} serve the f32/bf16
+// kernels, row_bytes (the padded per-row payload stride of the quantized
+// weight buffer) the quantized ones — one 5-word block, the same slots the
+// Vulkan gemv shaders receive (the quantized shaders name slot 4
+// `row_bytes`, the f32/bf16 ones `transpose_b`).
+struct Dimensions {
+    uint m;
+    uint k;
+    uint n;
+    uint transpose_b;
+    uint row_bytes;
+};
+
 // ── gemv_f32_msl (from matmul_gemv_f32.comp) ──
 kernel void gemv_f32_msl(device const float* a [[buffer(0)]],
                          device const float* b [[buffer(1)]],
@@ -60,7 +76,7 @@ kernel void gemv_q8_msl(device const float* a [[buffer(0)]],
                          uint gid [[thread_position_in_grid]]) {
 float load_q8_code(uint row, uint column) {
     uint head = d.n;
-    uint packed = q[head + row * (d.row_bytes / 4u) + column / 4u];
+    uint packed = b[head + row * (d.row_bytes / 4u) + column / 4u];
     uint shift = (column % 4u) * 8u;
     return float(int(packed << (24u - shift)) >> 24u); // sign-extend the i8 lane
 }
@@ -69,7 +85,7 @@ float load_q8_code(uint row, uint column) {
         return;
     }
     // Hoisted: the row scale is one buffer read, not k reads.
-    float scale = as_type<float>(q[column]);
+    float scale = as_type<float>(b[column]);
     float sum = 0.0;
     for (uint index = 0; index < d.k; ++index) {
         sum += a[index] * load_q8_code(column, index);
@@ -85,9 +101,9 @@ kernel void gemv_q4_msl(device const float* a [[buffer(0)]],
                          constant Dimensions& d [[buffer(3)]],
                          uint gid [[thread_position_in_grid]]) {
 float load_q4(uint row, uint column) {
-    float scale = as_type<float>(q[row]);
+    float scale = as_type<float>(b[row]);
     uint head = d.n;
-    uint packed = q[head + row * (d.row_bytes / 4u) + column / 8u];
+    uint packed = b[head + row * (d.row_bytes / 4u) + column / 8u];
     uint shift = (column % 8u) * 4u;
     uint nibble = (packed >> shift) & 0xFu;
     int quantized = int(nibble >= 8u ? nibble - 16u : nibble); // sign-extend the i4 lane
@@ -112,11 +128,11 @@ kernel void gemv_q6_msl(device const float* a [[buffer(0)]],
                          constant Dimensions& d [[buffer(3)]],
                          uint gid [[thread_position_in_grid]]) {
 float load_q6(uint row, uint column) {
-    float scale = as_type<float>(q[row]);
+    float scale = as_type<float>(b[row]);
     uint bit_offset = (column / 8u) * 48u + (column % 8u) * 6u;
     uint word_base = d.n + row * (d.row_bytes / 4u);
-    uint lo = q[word_base + bit_offset / 32u];
-    uint hi = q[word_base + bit_offset / 32u + 1u];
+    uint lo = b[word_base + bit_offset / 32u];
+    uint hi = b[word_base + bit_offset / 32u + 1u];
     uint shift = bit_offset % 32u;
     uint window = shift <= 26u ? (lo >> shift)
                                : ((lo >> shift) | (hi << (32u - shift)));

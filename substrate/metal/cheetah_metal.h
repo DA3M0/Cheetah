@@ -8,9 +8,11 @@
  * cheetah_vulkan.c). The unified-memory semantics: MTLStorageModeShared is
  * the Ant-UMA affinity — one physical pool serving the GPU and the host.
  *
- * The math entry points in this SKELETON segment return -1 with a clean
- * stderr message (the MSL kernels port is the second segment) — a clean
- * error, never a silent wrong result. */
+ * The math entry points dispatch for real: the MSL kernels compile at
+ * runtime from the .metal sources (the segment 2/3 ports — the matmul
+ * family, the GEMV family, the quantized matmuls and the shared-ops
+ * catalog), and a failure is a clean -1 with a stderr message, never a
+ * silent wrong result. */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -49,9 +51,31 @@ int mt_matmul_bf16_checked(const float *a, const uint16_t *b, float *c,
 /* The GEMV (m == 1, the decode path): one entry covering the 5 kernel
  * variants via the kernel name (gemv_f32_msl / gemv_bf16_msl / gemv_q8_msl
  * / gemv_q4_msl / gemv_q6_msl). b_bytes = the B buffer's byte size (the
- * dtype-dependent: 4×k·n for F32, 2×k·n for the packed lanes). */
+ * dtype-dependent: 4×k·n for F32, 2×k·n for the packed lanes; the
+ * quantized variants derive the padded per-row payload stride from it). */
 int mt_gemv_checked(const float *a, const void *b, float *c,
                     int k, int n, size_t b_bytes, const char *kernel_name);
+/* The quantized matmul family (the M>1 prefill path), kernel-name-routed
+ * like the GEMV entry (matmul_q8_msl / matmul_q4_msl / matmul_q6_msl).
+ * B = the quantized buffer (a head of n f32 row scales followed by n
+ * padded payload rows — the PrecisionBuffer layout); b_bytes = its byte
+ * size, from which the padded per-row stride is derived. */
+int mt_matmul_quant_checked(const float *a, const void *b, float *c,
+                            int m, int k, int n, size_t b_bytes,
+                            const char *kernel_name);
+/* The shared-ops catalog dispatch (the segment 3 port of shared_ops.comp —
+ * the mirror of the Vulkan run_op_raw): 8 push words (params[0] = op,
+ * params[1..7] = p1..p7) over the 5 storage slots b0..b4. sources[i] /
+ * destinations[i] may both be non-null (the recurrent state slots in
+ * conv1d_step / gated_delta_step) — the host contents are preserved across
+ * the round trip. A slot with a zero byte size stays unbound. threads =
+ * the total invocation count (the per-op math lives in the engine's
+ * dispatcher — the same numbers the Vulkan run_op_raw receives). */
+int mt_shared_op_checked(const uint32_t *params,
+                         const void *const *sources,
+                         void *const *destinations,
+                         const size_t *byte_sizes,
+                         size_t threads);
 
 #ifdef __cplusplus
 }
