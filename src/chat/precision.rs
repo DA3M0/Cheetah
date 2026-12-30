@@ -190,6 +190,9 @@ pub(crate) struct NativeOps {
 /// format stays one-file.
 #[cfg(feature = "metal")]
 #[derive(Clone, Copy)]
+#[allow(dead_code)] // the readers are the macOS-only executor (the Linux
+// metal feature is the documented no-op — the same standing as the
+// embedded shader sources)
 pub(crate) struct MetalOps {
     /// The gemv variant (the decode path's m == 1).
     pub(crate) gemv: &'static str,
@@ -204,7 +207,7 @@ pub(crate) enum PrecisionBackend {
     #[cfg(feature = "vulkan")]
     Vulkan(VulkanOps),
     #[cfg(feature = "metal")]
-    Metal(MetalOps),
+    Metal(#[allow(dead_code)] MetalOps),
     Native(NativeOps),
 }
 
@@ -356,6 +359,7 @@ pub(crate) fn native_ops_for_format(format: &str) -> Option<NativeOps> {
 /// Metal operator table for a format id (the executor's kernel-name
 /// dispatch), from the registration's backend table.
 #[cfg(feature = "metal")]
+#[allow(dead_code)] // the readers are the macOS-only executor (as above)
 pub(crate) fn metal_ops_for_format(format: &str) -> Option<MetalOps> {
     registration_for_format(format)
         .ok()
@@ -368,6 +372,7 @@ pub(crate) fn metal_ops_for_format(format: &str) -> Option<MetalOps> {
 /// Metal operator table for a quantized buffer (its `format_id` names the
 /// registered format).
 #[cfg(feature = "metal")]
+#[allow(dead_code)] // the readers are the macOS-only executor (as above)
 pub(crate) fn metal_ops_for_buffer(buffer: &dyn PrecisionBuffer) -> Option<MetalOps> {
     metal_ops_for_format(buffer.format_id())
 }
@@ -497,6 +502,9 @@ mod tests {
                 if name == "vulkan" && !cfg!(feature = "vulkan") {
                     continue;
                 }
+                if name == "metal" && !cfg!(feature = "metal") {
+                    continue;
+                }
                 match registration.loader_for(name) {
                     #[cfg(feature = "vulkan")]
                     Some(PrecisionBackend::Vulkan(ops)) => {
@@ -535,6 +543,29 @@ mod tests {
                             "{}: quantize operator presence must match the kind",
                             registration.id
                         );
+                    }
+                    #[cfg(feature = "metal")]
+                    Some(PrecisionBackend::Metal(ops)) => {
+                        // The kernel names this format's dispatch routes to —
+                        // the table lives in the format's own file.
+                        let expected_gemv = match registration.id {
+                            "f32" => "gemv_f32_msl",
+                            "bf16" => "gemv_bf16_msl",
+                            "q8" => "gemv_q8_msl",
+                            "q4" => "gemv_q4_msl",
+                            "q6" => "gemv_q6_msl",
+                            other => panic!("unexpected format {other}"),
+                        };
+                        assert_eq!(ops.gemv, expected_gemv);
+                        let expected_matmul = match registration.id {
+                            "f32" => "matmul_f32",
+                            "bf16" => "matmul_bf16",
+                            "q8" => "matmul_q8_msl",
+                            "q4" => "matmul_q4_msl",
+                            "q6" => "matmul_q6_msl",
+                            other => panic!("unexpected format {other}"),
+                        };
+                        assert_eq!(ops.matmul, expected_matmul);
                     }
                     None => panic!("{}: backend '{name}' lookup failed", registration.id),
                 }
@@ -575,6 +606,15 @@ mod tests {
                 assert!(
                     names.contains(&"vulkan"),
                     "{}: no vulkan backend registered",
+                    registration.id
+                );
+            }
+            // The Metal lane serves every format with kernels — f16 rides
+            // the f32 entry's exact widening instead (no f16 MSL kernel).
+            if cfg!(feature = "metal") && registration.id != "f16" {
+                assert!(
+                    names.contains(&"metal"),
+                    "{}: no metal backend registered",
                     registration.id
                 );
             }
