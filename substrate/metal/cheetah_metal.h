@@ -87,7 +87,21 @@ int mt_shared_op_checked(const uint32_t *params,
  * mt_shared_op_checked: the 8 push words, the 5 storage slots b0..b4, the
  * 64-thread groups, the zero-init and the copy-back. Returns 0 on success,
  * -1 on any failure. */
-int mt_custom_op_checked(const char *source, const char *kernel_name,
+/* The custom-op dispatch (op codes >= CUSTOM_OP_BASE — the Metal lane of the
+ * registration-supplied custom shaders, the mirror of the Vulkan custom
+ * pipeline): loads ONE MSL source into the library set (the same
+ * mt_load_library path the built-in sources ride), resolves the kernel by
+ * name (the custom MSL's entry carries the shader's stem — MSL rejects the
+ * GLSL entry name `main`, the same C++ rule that makes SPIRV-Cross rename
+ * SPIR-V entries to main0), then dispatches exactly like
+ * mt_shared_op_checked: the 8 push words, the 5 storage slots b0..b4, the
+ * 64-thread groups, the zero-init and the copy-back. source_length = the
+ * MSL text's exact byte length — the source is NOT NUL-terminated (a Rust
+ * &str's bytes), and the length is the contract that keeps NSString from
+ * reading past it into the neighboring .rodata (the first macOS leg's
+ * heap-bleed compile). Returns 0 on success, -1 on any failure. */
+int mt_custom_op_checked(const char *source, size_t source_length,
+                         const char *kernel_name,
                          const uint32_t *params,
                          const void *const *sources,
                          void *const *destinations,

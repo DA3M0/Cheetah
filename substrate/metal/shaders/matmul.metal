@@ -27,15 +27,6 @@ kernel void matmul_f32(device const float* a [[buffer(0)]],
     }
     c[row * dimensions.n + column] = sum;
 }
-#include <metal_stdlib>
-using namespace metal;
-
-struct Dimensions {
-    uint m;
-    uint k;
-    uint n;
-    uint transpose_b;
-};
 
 static inline float load_bf16(device const uint* b, uint index,
                               constant Dimensions& dimensions) {

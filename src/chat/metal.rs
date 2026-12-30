@@ -35,7 +35,8 @@ mod ffi {
         /// before the system pressure — the Ant-UMA budget hook's macOS
         /// source (the pressure-response legs consult it).
         pub fn mt_os_available_memory() -> u64;
-        pub fn mt_load_library(source: *const std::os::raw::c_char) -> c_int;
+        pub fn mt_load_library(source: *const std::os::raw::c_char,
+                               length: usize) -> c_int;
         /// The resident-weight allocations (the Ant residency's Metal lane):
         /// a retained shared-mode MTLBuffer the dispatches bind in place —
         /// no per-call host copy. A null return is the failure (the device
@@ -67,6 +68,7 @@ mod ffi {
         /// entry carries the shader's stem), then marshals exactly like
         /// mt_shared_op_checked.
         pub fn mt_custom_op_checked(source: *const std::os::raw::c_char,
+                                    source_length: usize,
                                     kernel_name: *const std::os::raw::c_char,
                                     params: *const u32,
                                     sources: *const *const c_void,
@@ -404,13 +406,14 @@ pub(crate) mod dispatch {
             };
             let source = std::fs::read_to_string(&path)
                 .map_err(|error| format!("the custom MSL source {path}: {error}"))?;
-            let source_c = CString::new(source)
-                .map_err(|_| "the custom MSL source carries an interior NUL".to_string())?;
             let name_c = CString::new(custom.name)
                 .map_err(|_| "the custom shader stem carries an interior NUL".to_string())?;
+            // The source rides the length contract (NOT NUL-terminated — the
+            // .mm builds its NSString from the exact byte range).
             unsafe {
                 mt_custom_op_checked(
-                    source_c.as_ptr(),
+                    source.as_ptr() as *const std::os::raw::c_char,
+                    source.len(),
                     name_c.as_ptr(),
                     params.as_ptr(),
                     sources.as_ptr(),
@@ -516,7 +519,7 @@ pub(crate) mod resident {
             QUANTIZED_SOURCE,
             SHARED_OPS_SOURCE,
         ] {
-            if unsafe { mt_load_library(source.as_ptr() as *const _) } != 0 {
+            if unsafe { mt_load_library(source.as_ptr() as *const _, source.len()) } != 0 {
                 return Err("the MSL library load failed".into());
             }
         }
@@ -620,7 +623,7 @@ mod parity {
         }
         for source in [MATMUL_SOURCE, GEMV_SOURCE, QUANTIZED_SOURCE, SHARED_OPS_SOURCE] {
             assert_eq!(
-                unsafe { mt_load_library(source.as_ptr() as *const _) }, 0,
+                unsafe { mt_load_library(source.as_ptr() as *const _, source.len()) }, 0,
                 "the MSL library load");
         }
         true
@@ -841,17 +844,17 @@ mod parity {
         assert_eq!(unsafe { init_metal_device() }, 0, "the Metal device init");
         for source in [MATMUL_SOURCE, GEMV_SOURCE, QUANTIZED_SOURCE, SHARED_OPS_SOURCE] {
             assert_eq!(
-                unsafe { mt_load_library(source.as_ptr() as *const _) }, 0,
+                unsafe { mt_load_library(source.as_ptr() as *const _, source.len()) }, 0,
                 "the MSL library load");
         }
         for source in [MATMUL_SOURCE, GEMV_SOURCE, QUANTIZED_SOURCE, SHARED_OPS_SOURCE] {
             assert_eq!(
-                unsafe { mt_load_library(source.as_ptr() as *const _) }, 0,
+                unsafe { mt_load_library(source.as_ptr() as *const _, source.len()) }, 0,
                 "the MSL library load");
         }
         for source in [MATMUL_SOURCE, GEMV_SOURCE, QUANTIZED_SOURCE, SHARED_OPS_SOURCE] {
             assert_eq!(
-                unsafe { mt_load_library(source.as_ptr() as *const _) }, 0,
+                unsafe { mt_load_library(source.as_ptr() as *const _, source.len()) }, 0,
                 "the MSL library load");
         }
         assert_eq!(unsafe { mt_ready() }, 1);
@@ -886,7 +889,7 @@ mod parity {
         assert_eq!(unsafe { init_metal_device() }, 0);
         for source in [MATMUL_SOURCE, GEMV_SOURCE, QUANTIZED_SOURCE, SHARED_OPS_SOURCE] {
             assert_eq!(
-                unsafe { mt_load_library(source.as_ptr() as *const _) }, 0,
+                unsafe { mt_load_library(source.as_ptr() as *const _, source.len()) }, 0,
                 "the MSL library load");
         }
         let (m, k, n) = (4usize, 8usize, 4usize);
@@ -928,7 +931,7 @@ mod parity {
         assert_eq!(unsafe { init_metal_device() }, 0);
         for source in [MATMUL_SOURCE, GEMV_SOURCE, QUANTIZED_SOURCE, SHARED_OPS_SOURCE] {
             assert_eq!(
-                unsafe { mt_load_library(source.as_ptr() as *const _) }, 0,
+                unsafe { mt_load_library(source.as_ptr() as *const _, source.len()) }, 0,
                 "the MSL library load");
         }
         let (k, n) = (8usize, 4usize);
@@ -1945,15 +1948,14 @@ mod parity {
             unsafe { shutdown_metal_device() };
             return;
         };
-        // NUL-terminated: the .mm hands the source to NSString's
-        // stringWithUTF8String (a C string).
-        let source = format!(
-            "{}\0",
-            std::fs::read_to_string(&source_path).unwrap_or_else(|error| panic!(
-                "the mish MSL source {}: {error}",
-                source_path.display()
-            ))
-        );
+        // The length contract: the .mm builds its NSString from the exact
+        // byte range (the source is NOT NUL-terminated — a C-string read
+        // would swallow the neighboring .rodata; the first macOS leg's
+        // heap-bleed compile).
+        let source = std::fs::read_to_string(&source_path).unwrap_or_else(|error| panic!(
+            "the mish MSL source {}: {error}",
+            source_path.display()
+        ));
         let id = "act.mish";
         let x = [-2.0f32, -0.5, 0.0, 0.5, 2.0];
         let mut native = x.to_vec();
@@ -1976,6 +1978,7 @@ mod parity {
         let status = unsafe {
             mt_custom_op_checked(
                 source.as_ptr() as *const std::os::raw::c_char,
+                source.len(),
                 kernel_name.as_ptr() as *const std::os::raw::c_char,
                 params.as_ptr(),
                 sources.as_ptr(),

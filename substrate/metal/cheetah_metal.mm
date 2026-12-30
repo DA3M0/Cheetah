@@ -83,8 +83,14 @@ id<MTLComputePipelineState> pipeline_for(NSString *function) {
 }
 
 /// Loads one MSL source (the Rust side passes the include_str!-embedded
-/// .metal file contents) into the library set. Returns 0 on success.
-extern "C" int mt_load_library(const char *source) {
+/// .metal file contents, NOT NUL-terminated — `length` is the exact byte
+/// count) into the library set. The length-based NSString construction is
+/// the contract: a C-string read would run past the Rust &str's bytes into
+/// the adjacent .rodata and compile whichever shaders (and Rust literals)
+/// happen to live there — the first macOS leg's heap-bleed compile, where
+/// one load silently swallowed all four shader sources plus the test
+/// strings. Returns 0 on success.
+extern "C" int mt_load_library(const char *source, size_t length) {
     if (!g_device) {
         std::fprintf(stderr, "cheetah-metal: mt_load_library before the device init\n");
         return -1;
@@ -92,7 +98,14 @@ extern "C" int mt_load_library(const char *source) {
     if (!g_libraries) {
         g_libraries = [NSMutableArray new];
     }
-    NSString *ns_source = [NSString stringWithUTF8String:source];
+    NSString *ns_source = [[NSString alloc]
+        initWithBytes:source
+               length:static_cast<NSUInteger>(length)
+             encoding:NSUTF8StringEncoding];
+    if (!ns_source) {
+        std::fprintf(stderr, "cheetah-metal: the MSL source is not valid UTF-8\n");
+        return -1;
+    }
     NSError *error = nil;
     id<MTLLibrary> library = [g_device newLibraryWithSource:ns_source
                                                     options:nil
@@ -503,22 +516,23 @@ extern "C" int mt_shared_op_checked(const uint32_t *params,
                                        destinations, byte_sizes, threads);
 }
 
-extern "C" int mt_custom_op_checked(const char *source, const char *kernel_name,
+extern "C" int mt_custom_op_checked(const char *source, size_t source_length,
+                                    const char *kernel_name,
                                     const uint32_t *params,
                                     const void *const *sources,
                                     void *const *destinations,
                                     const size_t *byte_sizes,
                                     size_t threads) {
-    if (!source || !kernel_name) {
-        std::fprintf(stderr, "cheetah-metal: the custom op needs a source and "
-                             "a kernel name\n");
+    if (!source || !source_length || !kernel_name) {
+        std::fprintf(stderr, "cheetah-metal: the custom op needs a source, "
+                             "its length and a kernel name\n");
         return -1;
     }
     // The custom MSL rides the same library path as the built-in sources
     // (newLibraryWithSource into the shared set) — the pipeline resolution
     // then finds the entry by name across libraries. The dispatch itself is
     // the shared-ops body verbatim (the custom shaders follow its ABI).
-    if (mt_load_library(source) != 0) {
+    if (mt_load_library(source, source_length) != 0) {
         return -1;
     }
     return dispatch_shared_op_pipeline([NSString stringWithUTF8String:kernel_name],
