@@ -480,6 +480,15 @@ The interactive preset wizard was removed in v1.3.3: `cheetah init` auto-configu
 | `CHEETAH_DEVICE=cpu` (default) | native mmap backend (Qwen2, Llama, Qwen3, Mixtral MoE, Mistral, Gemma, Phi) | Ant-tiered, SIMD kernels; requires a prepared model directory (`cheetah init`); architectures without a native backend report guidance |
 | `CHEETAH_DEVICE=vulkan` | independent Vulkan executor (`--features vulkan`) | Ant bucketed residency (VRAM/streams); Q8 quantization; device-resident KV + batched decode + GEMV — minimum driver per vendor table in the Vulkan section (NVIDIA 470 legacy branch unsupported for batched decode) |
 
+The Ant topology declares the memory ladder in `cheetah_ant_settings.json`
+(`"topology"`): `discrete_gpu` is the default and always executes;
+`unified` executes under the `ant-uma` capability (`--features ant-uma`,
+2.1.0 beta — on a unified-memory Mac such as Apple Silicon the host RAM IS
+the GPU-accessible pool, so the Resident tier maps the unified affinity
+directly); a declared-but-unexecutable topology refuses loudly with the
+capability named rather than silently falling back (see
+[docs/CAPABILITIES.md](docs/CAPABILITIES.md) §6).
+
 The startup banner prints the backend capability list per architecture (`backends: native, vulkan`) and the resolved device (`device: native-cpu` / `device: Vulkan`). If the device does not match your expectation, check that `CHEETAH_DEVICE` is exported — an unexported variable silently falls back to the default. The OpenAI-compatible server resolves Ant from the model's preset file like chat; generation requests may additionally pass a `resident_units` override list.
 
 ### Developer documentation & contributing

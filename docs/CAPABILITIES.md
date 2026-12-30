@@ -140,7 +140,40 @@ posture signals that the training pipeline and the acceptance-rate
 guarantees are still stabilizing; the LOSSLESS contract itself is already
 proven and bit-exact.
 
-## 6. Future domains — the same shape
+## 6. The `ant-uma` capability (2.1.0 beta)
+
+Ant-UMA is the **memory capability** — the third capability class alongside
+the backend features (where the math runs: `vulkan`, `metal`) and the
+modality features (what the math is for: `image`, `speculative`). Where
+the bytes LIVE is its own domain: the Ant affinity model declares memory
+topologies, and `ant-uma` is the feature that gives the non-discrete
+topologies an executor.
+
+**The contract** (`--features ant-uma`):
+- The schema v2 Ant settings declare `"topology": "unified"`; the unified
+  ladder executes on the NATIVE backend — on a unified-memory Mac the
+  host RAM IS the GPU-accessible pool, so the store's Resident tier maps
+  the unified affinity directly (the tier priority treats unified ≡ ram
+  in the engine's eviction ordering).
+- `MemoryTopology::executable()` derives from the feature (`cfg!`), and
+  `refusal()` derives from `executable()` — the two can never disagree
+  (a test pins both directions). A declared-but-unexecutable topology
+  refuses LOUDLY with the capability named: "the Ant-UMA capability is
+  not compiled in (--features ant-uma)" — the schema v2 convention.
+- The pressure hook rides the substrate: `os_proc_available_memory`
+  (via the .mm base) is the macOS source for the Ant-UMA budget's
+  pressure-response legs.
+- Default builds keep the discrete ladder (`discrete_gpu`) and refuse
+  `unified` with the same clean error — declaring the topology without
+  the feature never silently falls back.
+
+**Why beta**: the unified-memory fleet validation is CI-young (the
+macos-15-arm64 lane), the Disk tier of the unified ladder rides a later
+2.1.0 segment, and the pressure-response behavior on real 8-32 GB
+unified machines is still being characterized. The topology gate
+itself is proven — the refusal path is tested on every build.
+
+## 7. Future domains — the same shape
 
 `audio` and `video` follow identically: one feature per domain, a
 versioned scope starting minimal (one model, minimal operators), expanding
@@ -155,11 +188,11 @@ fragment it into n ports (OpenVINO / QNN / CoreML / RKNN — one graph
 format and op set per vendor), and the static-shape deployment graphs
 the toolchains bake fight cheetah's dynamic execution (the speculative
 verify, the prefix cache, the Ant paging). The Ant affinity model keeps
-the {NPU, unified, disk} topology reserved at zero cost — the re-entry
-condition is a real device in the test fleet AND an SDK whose op
-coverage fits dynamic execution.
+the NPU topology reserved at zero cost (the unified topology EXECUTES
+under `ant-uma`, §6) — the re-entry condition is a real device in the
+test fleet AND an SDK whose op coverage fits dynamic execution.
 
-## 7. The v1.5 roadmap — executed as planned (shipped 2026-12-19)
+## 8. The v1.5 roadmap — executed as planned (shipped 2026-12-19)
 
 The L0-L5 phases below all shipped in the v1.5 series (the benchmark
 baseline lives in [BENCHMARKS.md](BENCHMARKS.md), the image capability
@@ -174,11 +207,13 @@ in the CHANGELOG):
 | L4 | memory/perf line (the Q8-KV default landed; the streaming quantization, the chunked pool, the prefix-cache and the fusion ride 1.6/2.0) |
 | L5 | verification + v1.5.0 |
 
-## 8. Policy
+## 9. Policy
 
 Cheetah is decoder-only by design. **Text-only is the default posture;
 image-text is an optional declared capability** (the `image` feature,
 v1.5), with audio/video as future declared domains. Speculative decoding
 is an optional optimization capability (the `speculative` feature, v2.0
-beta — see §5). Encoder and encoder-decoder architectures (BERT/T5-style)
-remain out of scope.
+beta — see §5). The memory topology is an optional declared capability
+(the `ant-uma` feature, 2.1.0 beta — see §6): the discrete ladder is the
+default posture, the unified ladder declares itself. Encoder and
+encoder-decoder architectures (BERT/T5-style) remain out of scope.

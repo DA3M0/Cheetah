@@ -17,10 +17,11 @@ Line numbers are approximate (they drift); function names are the anchors.
 ```
 cheetah/
 ├── Cargo.toml                  features (the four-role system, docs Part Q6):
-│   │                           the GPU backend: vulkan | the x86 tiers: avx2/avx512/avx512-vnni/avx-vnni |
-│   │                           the ARM tiers (2.1.0, LANDED): arm/neon/fp16/bf16/dotprod/i8mm |
-│   │                           the capabilities: image, hub, speculative | the planned: mac (the
-│   │                           platform), npu, audio, video
+│   │                           the GPU backends: vulkan, metal (2.1.0) | the x86 tiers: avx2/avx512/avx512-vnni/avx-vnni |
+│   │                           the ARM tiers (2.1.0, stable-only): arm/neon/fp16/bf16 (the nightly-gated
+│   │                           dotprod/i8mm left — they return when Rust stabilizes the intrinsics) |
+│   │                           the capabilities: image, hub, speculative, ant-uma (2.1.0 beta) | the planned:
+│   │                           npu, audio, video
 ├── install.sh                  the zero-prerequisite installer (the toolchain provisioning + the tiered build; CI-gated)
 ├── build.rs                    shader discovery + generated model/precision/ops registries
 ├── substrate/                  ★ the C substrate — one home for all of it:

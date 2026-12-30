@@ -154,13 +154,16 @@ Written automatically by `cheetah init` (the auto plan) or hand-tuned in place. 
 ```
 
 - `topology` (v2.1.0, Ant v2 skeleton) = the memory affinity ladder the
-  planner walks: `discrete_gpu` → {vram, ram, disk} (the only EXECUTED
-  one), `unified` → {unified, disk} and `npu` → {npu, unified, disk} are
-  DECLARED-but-unexecuted — loading refuses them loudly until the Metal
-  substrate (2.2.0) wires the unified executor. Missing key = the
-  discrete default (every preset written before the field still loads).
-  On `unified` the `ram_budget_bytes` funds the single pool
-  (`vram_pool_bytes` is meaningless there).
+  planner walks: `discrete_gpu` → {vram, ram, disk} (the default, always
+  executed), `unified` → {unified, disk} executes under the `ant-uma`
+  capability (2.1.0 beta — on a unified-memory Mac the host RAM IS the
+  GPU-accessible pool; see docs/CAPABILITIES.md §6), `npu` → {npu,
+  unified, disk} stays DECLARED-but-unexecuted (the backend is delayed
+  indefinitely). A declared-but-unexecutable topology refuses LOUDLY
+  with the capability named. Missing key = the discrete default (every
+  preset written before the field still loads). On `unified` the
+  `ram_budget_bytes` funds the single pool (`vram_pool_bytes` is
+  meaningless there).
 - `resident_units` are **pinned** units (lead-affinity tier in the planner).
 - `prefetch_stages` = units paged back in per generation step.
 - `allow_vram_swap` = permit evict-to-fit during VRAM-targeted swap-ins.
