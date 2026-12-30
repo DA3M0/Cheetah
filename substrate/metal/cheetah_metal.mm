@@ -19,6 +19,7 @@
 
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
+#import <os/proc.h>
 
 #include "cheetah_metal.h"
 
@@ -118,7 +119,8 @@ extern "C" int mt_load_library(const char *source) {
 /// Returns 0 on success, -1 on any failure.
 int dispatch_matmul(NSString *function,
                     const float *a, const void *b, float *c,
-                    int m, int k, int n, uint32_t word4, size_t b_bytes) {
+                    int m, int k, int n, uint32_t word4, size_t b_bytes,
+                    id<MTLBuffer> resident_b) {
     if (!g_device || !g_queue) {
         std::fprintf(stderr, "cheetah-metal: not initialized\n");
         return -1;
@@ -130,9 +132,14 @@ int dispatch_matmul(NSString *function,
     id<MTLBuffer> buffer_a =
         [g_device newBufferWithBytes:a length:static_cast<NSUInteger>(m) * k * sizeof(float)
                              options:MTLResourceStorageModeShared];
-    id<MTLBuffer> buffer_b =
-        [g_device newBufferWithBytes:b length:static_cast<NSUInteger>(b_bytes)
-                             options:MTLResourceStorageModeShared];
+    // The resident weight (mt_alloc_vram's shared-mode buffer) binds WITHOUT
+    // a copy — the Ant residency's whole point; nil falls back to the
+    // per-call host upload the checked entries use.
+    id<MTLBuffer> buffer_b = resident_b;
+    if (!buffer_b) {
+        buffer_b = [g_device newBufferWithBytes:b length:static_cast<NSUInteger>(b_bytes)
+                                       options:MTLResourceStorageModeShared];
+    }
     id<MTLBuffer> buffer_c =
         [g_device newBufferWithLength:static_cast<NSUInteger>(m) * n * sizeof(float)
                               options:MTLResourceStorageModeShared];
@@ -171,7 +178,7 @@ int dispatch_matmul(NSString *function,
 int dispatch_gemv(NSString *function,
                   const float *a, const void *b, float *c,
                   int k, int n, uint32_t transpose_b, uint32_t row_bytes,
-                  size_t b_bytes) {
+                  size_t b_bytes, id<MTLBuffer> resident_b) {
     if (!g_device || !g_queue) {
         std::fprintf(stderr, "cheetah-metal: not initialized\n");
         return -1;
@@ -183,9 +190,12 @@ int dispatch_gemv(NSString *function,
     id<MTLBuffer> buffer_a =
         [g_device newBufferWithBytes:a length:static_cast<NSUInteger>(k) * sizeof(float)
                              options:MTLResourceStorageModeShared];
-    id<MTLBuffer> buffer_b =
-        [g_device newBufferWithBytes:b length:static_cast<NSUInteger>(b_bytes)
-                             options:MTLResourceStorageModeShared];
+    // The resident weight binds without a copy (see dispatch_matmul).
+    id<MTLBuffer> buffer_b = resident_b;
+    if (!buffer_b) {
+        buffer_b = [g_device newBufferWithBytes:b length:static_cast<NSUInteger>(b_bytes)
+                                       options:MTLResourceStorageModeShared];
+    }
     id<MTLBuffer> buffer_c =
         [g_device newBufferWithLength:static_cast<NSUInteger>(n) * sizeof(float)
                               options:MTLResourceStorageModeShared];
@@ -393,7 +403,7 @@ extern "C" int mt_matmul_checked(const float *a, const float *b, float *c,
     // b_index selection (the GLSL verbatim).
     return dispatch_matmul(@"matmul_f32", a, b, c, m, k, n,
                            /*transpose_b*/ 0,
-                           static_cast<size_t>(k) * n * sizeof(float));
+                           static_cast<size_t>(k) * n * sizeof(float), nil);
 }
 
 extern "C" int mt_matmul_bf16_checked(const float *a, const uint16_t *b,
@@ -402,7 +412,7 @@ extern "C" int mt_matmul_bf16_checked(const float *a, const uint16_t *b,
     // bit 0 the transposed layout (the kernel reads the 16-bit lanes).
     return dispatch_matmul(@"matmul_bf16", a, b, c, m, k, n,
                            /*transpose_b*/ 1,
-                           static_cast<size_t>(k) * n * sizeof(uint16_t));
+                           static_cast<size_t>(k) * n * sizeof(uint16_t), nil);
 }
 
 extern "C" int mt_gemv_checked(const float *a, const void *b, float *c,
@@ -418,7 +428,24 @@ extern "C" int mt_gemv_checked(const float *a, const void *b, float *c,
         return -1;
     }
     return dispatch_gemv(function, a, b, c, k, n, /*transpose_b*/ 0,
-                         row_bytes, b_bytes);
+                         row_bytes, b_bytes, nil);
+}
+
+extern "C" int mt_gemv_resident_checked(const void *weight, const float *a,
+                                        float *c, int k, int n,
+                                        uint32_t row_bytes,
+                                        const char *kernel_name) {
+    if (!weight) {
+        std::fprintf(stderr, "cheetah-metal: the resident gemv needs a weight "
+                             "buffer (mt_alloc_vram)\n");
+        return -1;
+    }
+    NSString *function = [NSString stringWithUTF8String:kernel_name];
+    // The resident path: the weight buffer binds in place (no per-call
+    // copy); the caller owns its lifetime (mt_free_vram on eviction) and
+    // derives row_bytes from the format (0 for the plain precisions).
+    return dispatch_gemv(function, a, nullptr, c, k, n, /*transpose_b*/ 0,
+                         row_bytes, 0, (__bridge id<MTLBuffer>)weight);
 }
 
 extern "C" int mt_matmul_quant_checked(const float *a, const void *b, float *c,
@@ -432,7 +459,24 @@ extern "C" int mt_matmul_quant_checked(const float *a, const void *b, float *c,
         return -1;
     }
     return dispatch_matmul([NSString stringWithUTF8String:kernel_name],
-                           a, b, c, m, k, n, row_bytes, b_bytes);
+                           a, b, c, m, k, n, row_bytes, b_bytes, nil);
+}
+
+extern "C" int mt_matmul_resident_checked(const void *weight, const float *a,
+                                          float *c, int m, int k, int n,
+                                          uint32_t word4,
+                                          const char *kernel_name) {
+    if (!weight) {
+        std::fprintf(stderr, "cheetah-metal: the resident matmul needs a "
+                             "weight buffer (mt_alloc_vram)\n");
+        return -1;
+    }
+    // The resident path (see mt_gemv_resident_checked): word4 carries what
+    // the kernel's 4th dimension slot reads (row_bytes for the quantized
+    // family, transpose_b for the plain ones).
+    return dispatch_matmul([NSString stringWithUTF8String:kernel_name], a,
+                           nullptr, c, m, k, n, word4, 0,
+                           (__bridge id<MTLBuffer>)weight);
 }
 
 extern "C" int mt_shared_op_checked(const uint32_t *params,

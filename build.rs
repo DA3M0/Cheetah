@@ -111,6 +111,11 @@ fn main() {
             build
                 .file("substrate/metal/cheetah_metal.mm")
                 .include("substrate/metal")
+                // ARC is the memory contract: without it the bridge casts are
+                // no-ops (the first macOS leg caught both) — every dispatch's
+                // transient MTLBuffers would leak under MRC, and the
+                // mt_alloc_vram/mt_free_vram ownership pair would break.
+                .flag("-fobjc-arc")
                 .warnings(true)
                 .extra_warnings(true)
                 .compile("cheetah_metal");
