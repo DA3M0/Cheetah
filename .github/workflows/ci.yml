@@ -181,6 +181,29 @@ jobs:
         run: cargo test --release --features metal -- --test-threads=1
         timeout-minutes: 25
 
+  windows-installer:
+    name: Windows — install.ps1 end-to-end (the checkout flow)
+    runs-on: windows-latest
+    # The Windows installer (the install.ps1 mirror of install.sh): the
+    # toolchain provisioning (the component tarballs — no rustup), the
+    # pwsh-Intrinsics tier probe, the MSVC gate (the runner carries the
+    # Build Tools the installer detects via vswhere), the tiered build and
+    # the %LOCALAPPDATA% install. Non-gating while it proves itself — the
+    # same posture the POSIX lane's first cycle had.
+    continue-on-error: true
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: "Install (the in-checkout flow: provisioning + the tier probe + the build)"
+        shell: pwsh
+        run: ./install.ps1
+      - name: "Verify (the installed binary reports its version)"
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:LOCALAPPDATA "cheetah\bin\cheetah.exe"
+          if (-not (Test-Path $exe)) { throw "the installed cheetah.exe is missing" }
+          & $exe --version
+
   linux-image:
     name: Linux — image feature (the vision tower)
     runs-on: ubuntu-latest

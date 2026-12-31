@@ -23,6 +23,7 @@ cheetah/
 │   │                           the capabilities: image, hub, speculative, ant-uma (2.1.0 beta) | the planned:
 │   │                           npu, audio, video
 ├── install.sh                  the zero-prerequisite installer (the toolchain provisioning + the tiered build; CI-gated)
+├── install.ps1                 the Windows mirror (the releases-driven flow, the pwsh-Intrinsics tier probe, the MSVC gate via vswhere; CI-gated)
 ├── build.rs                    shader discovery + generated model/precision/ops registries
 ├── substrate/                  ★ the C substrate — one home for all of it:
 │   ├── cheetah_platform.h      the platform layer: every OS difference lives here (mmap/fsync/clock wrappers; Win32 + POSIX branches) — call sites carry no #ifdefs
