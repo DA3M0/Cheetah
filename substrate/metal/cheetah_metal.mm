@@ -38,6 +38,10 @@ size_t g_pool_size = 0;
 // of truth, the binaries carry them embedded).
 NSMutableArray<id<MTLLibrary>> *g_libraries = nil;
 NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *g_pipelines = nil;
+// The compiled-source cache: the redundant load-per-test pattern dedupes
+// by content (the MSL compiles cost seconds each on the paravirtual
+// device — the 25-minute timeout was pure recompilation).
+NSMutableDictionary<NSString *, id<MTLLibrary>> *g_loaded_sources = nil;
 
 size_t pool_size_default() {
     const char *override_env = std::getenv("CHEETAH_VRAM_POOL_SIZE");
@@ -89,7 +93,13 @@ id<MTLComputePipelineState> pipeline_for(NSString *function) {
 /// the adjacent .rodata and compile whichever shaders (and Rust literals)
 /// happen to live there — the first macOS leg's heap-bleed compile, where
 /// one load silently swallowed all four shader sources plus the test
-/// strings. Returns 0 on success.
+/// strings.
+///
+/// The redundant loads dedupe by source content: the established
+/// load-per-test pattern re-compiles the same four sources dozens of
+/// times, and each newLibraryWithSource costs seconds on the CI's
+/// paravirtual device — the 25-minute timeout was pure recompilation.
+/// Returns 0 on success (including the cached hit).
 extern "C" int mt_load_library(const char *source, size_t length) {
     if (!g_device) {
         std::fprintf(stderr, "cheetah-metal: mt_load_library before the device init\n");
@@ -98,6 +108,9 @@ extern "C" int mt_load_library(const char *source, size_t length) {
     if (!g_libraries) {
         g_libraries = [NSMutableArray new];
     }
+    if (!g_loaded_sources) {
+        g_loaded_sources = [NSMutableDictionary new];
+    }
     NSString *ns_source = [[NSString alloc]
         initWithBytes:source
                length:static_cast<NSUInteger>(length)
@@ -105,6 +118,9 @@ extern "C" int mt_load_library(const char *source, size_t length) {
     if (!ns_source) {
         std::fprintf(stderr, "cheetah-metal: the MSL source is not valid UTF-8\n");
         return -1;
+    }
+    if (g_loaded_sources[ns_source]) {
+        return 0; // the same source compiled earlier in this process — cached
     }
     NSError *error = nil;
     id<MTLLibrary> library = [g_device newLibraryWithSource:ns_source
@@ -116,6 +132,7 @@ extern "C" int mt_load_library(const char *source, size_t length) {
         return -1;
     }
     [g_libraries addObject:library];
+    g_loaded_sources[ns_source] = library;
     std::fprintf(stderr, "cheetah-metal: the library loaded (%lu total)\n",
                  static_cast<unsigned long>(g_libraries.count));
     return 0;
@@ -376,6 +393,7 @@ extern "C" void shutdown_metal_device(void) {
     g_pool_size = 0;
     g_libraries = nil;
     g_pipelines = nil;
+    g_loaded_sources = nil;
 }
 
 extern "C" void *mt_alloc_vram(size_t size) {

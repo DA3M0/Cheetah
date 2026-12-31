@@ -179,7 +179,7 @@ jobs:
         run: cargo build --release --features metal
       - name: "Test (the device parity: the MSL libraries load + the kernels match the CPU references)"
         run: cargo test --release --features metal -- --test-threads=1
-        timeout-minutes: 25
+        timeout-minutes: 40
 
   windows-installer:
     name: Windows — install.ps1 end-to-end (the checkout flow)
