@@ -580,6 +580,17 @@ never fit a dev box):
 The tier never skips the modeling-source reading (the checklist above) —
 the conventions are cheap to get right and expensive to debug.
 
+**Validation attaches to mechanisms, not checkpoints.** The operator/
+mechanism catalog carries a validated set (KDA, MLA, the indexer forms,
+the gated norms, the rope pairings — each diff'd against a reference
+once, when it first landed). A registration reusing ONLY validated
+mechanisms needs assembly verification alone — the probes, the naming,
+the layer rhythm — no matter how many times those mechanisms recombine.
+llama.cpp never runs every added model either; the shape-reuse families
+inherit the community's runs, and we inherit our own catalog. The per-
+model tiers above price the FIRST instance of a mechanism; every later
+instance rides it.
+
 ## Step 4 — Validate (the acceptance workflow)
 
 1. **Prepare**: `cheetah init <source> <dest>` — the C-side writer
