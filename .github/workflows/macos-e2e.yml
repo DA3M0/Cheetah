@@ -23,7 +23,7 @@ jobs:
         run: ./target/release/cheetah init Qwen/Qwen2.5-0.5B-Instruct /tmp/qwen-model
       - name: Serve (CHEETAH_DEVICE=metal + the auto-fit plan)
         run: |
-          CHEETAH_DEVICE=metal ./target/release/cheetah serve /tmp/qwen-model --port 8080 > /tmp/serve.log 2>&1 &
+          CHEETAH_DEVICE=metal CHEETAH_METAL_DEBUG=1 ./target/release/cheetah serve /tmp/qwen-model --port 8080 > /tmp/serve.log 2>&1 &
           for i in $(seq 1 150); do
             curl -s -o /dev/null http://127.0.0.1:8080/health && break
             sleep 2

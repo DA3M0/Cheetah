@@ -3104,6 +3104,9 @@ impl QwenMetalExecutor {
     /// residual → norm → gate/up → silu → down → residual) → final norm →
     /// the lm head.
     fn decode_step(&mut self, token: usize, position: usize) -> Result<Vec<f32>, String> {
+        if metal_debug() {
+            eprintln!("cheetah-metal: decode step begin (token {token}, position {position})");
+        }
         let cfg = &self.config;
         // The embedding gather (op 8): the host f32 table rides b1 per call
         // (the dispatcher's transient buffers), the output is the one row.
@@ -3195,8 +3198,14 @@ impl QwenMetalExecutor {
             let activated = metal_silu_mul(&gate, &up)?;
             let mlp_out = metal_gemv(&layer.down, &activated)?;
             hidden = metal_add(&hidden, &mlp_out)?;
+            if metal_debug() {
+                eprintln!("cheetah-metal: layer {} done", layer_index + 1);
+            }
         }
         let normed = metal_rms_norm(&hidden, &self.final_norm, cfg.hidden_size, cfg.rms_norm_eps)?;
+        if metal_debug() {
+            eprintln!("cheetah-metal: the layers + the final norm done; the lm head next");
+        }
         Ok(lm_head_dots(
             &self.lm_head,
             &normed,
@@ -3212,6 +3221,16 @@ impl QwenMetalExecutor {
 /// the executor takes), so the descriptors construct inline — the codes are
 /// the shared ABI the shared_ops kernel implements.
 #[cfg(all(target_os = "macos", feature = "metal"))]
+/// The crash-localization switch: the per-stage markers print when
+/// CHEETAH_METAL_DEBUG is set (the e2e lane sets it; the serve.log's last
+/// line names the crashing stage).
+#[cfg(all(target_os = "macos", feature = "metal"))]
+fn metal_debug() -> bool {
+    use std::sync::OnceLock;
+    static DEBUG: OnceLock<bool> = OnceLock::new();
+    *DEBUG.get_or_init(|| std::env::var("CHEETAH_METAL_DEBUG").is_ok())
+}
+
 fn metal_op(op_code: u32, kind: OpKind) -> MetalOp {
     MetalOp {
         op_code,
