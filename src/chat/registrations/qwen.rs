@@ -3040,6 +3040,13 @@ impl QwenMetalExecutor {
                 v_cache: Vec::new(),
             });
         }
+        // The load-complete marker: the serve path's readiness signal (the
+        // health-wait polls until this line lands in the log).
+        eprintln!(
+            "cheetah-metal: the model resident ({} layers, embedding {} MiB)",
+            layers.len(),
+            embedding.len() * 4 / (1024 * 1024)
+        );
         Ok(Self {
             config: config.clone(),
             embedding,
