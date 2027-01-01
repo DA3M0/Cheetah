@@ -306,7 +306,7 @@ if ($buildExit -ne 0) {
 # ── the install: %LOCALAPPDATA%\cheetah\bin + the user PATH ────────────
 $installDir = Join-Path $env:LOCALAPPDATA "cheetah\bin"
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-$exe = Join-Path $SRC "target\release\cheetah.exe"
+$exe = Join-Path $SRC "target\${TRIPLE}\release\cheetah.exe"
 if (-not (Test-Path $exe)) {
     Fail "the build did not produce cheetah.exe"
 }

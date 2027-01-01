@@ -10,6 +10,7 @@
 #ifdef _WIN32
 
 #include <windows.h>
+#include <direct.h>
 #include <io.h>
 #include <fcntl.h>
 #include <malloc.h>

@@ -258,6 +258,8 @@ mod parity {
                 rms_eps: 1e-5,
                 rope_theta: 10_000.0,
                 rope_scaling: RopeScaling::None,
+                sliding_rope_theta: None,
+                unit_prefix: "model",
                 tie_word_embeddings: true,
                 sliding_window: 0,
                 sliding_window_pattern: 0,
