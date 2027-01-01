@@ -628,6 +628,17 @@ gaps — see PLAN_REDUCTIONS.md P3.4).
 
 ## The quick checklist
 
+- [ ] **The reference modeling source read BEFORE the forward is written**:
+      `transformers` ships the authoritative implementation for every
+      registered `model_type` (`transformers/models/<type>/modeling_*.py` —
+      pick the version matching the checkpoint's `transformers_version`).
+      The config.json carries the SHAPES; the modeling source carries the
+      MATH CONVENTIONS the config never states — the norm flavor
+      (`(1 + w)` vs plain), the gate position (on q vs on the output), which
+      branch owns the `dt_bias`, the rope pairing, the delta-rule read
+      order. The qwen3_5 session (2027-01-01) spent three hours blind-
+      writing these and ten minutes reading them — the rule is now: read
+      first, then implement, then diff per-layer against the reference run.
 - [ ] Step 0: the shape classified; the already-runs case tried first
 - [ ] The config.json + the tensor names read; the unit naming mapped
 - [ ] The tier's path: T0 validate / T1-T2 the family file / T3 the
