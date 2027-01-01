@@ -3,6 +3,62 @@
 The user-facing version history. The per-release pages live on the GitHub
 releases.
 
+## v2.1.0 — the Metal backend, the Ant-UMA capability and the auto-fit (2027-01-01)
+
+- **The Metal backend ships (beta, the `metal` capability — macOS)**: the
+  full compute stack in three layers — the ObjC++ substrate
+  (cheetah_metal.mm: the device lifecycle, the runtime-compiled MSL
+  libraries, the dispatch entries with the length-based source contract and
+  the hang-detection diagnostics), the op catalog (the shared-ops kernel
+  covering the catalog 0-22 including the device-KV GQA attention, the
+  quantized matmul/gemv families across q8/q4/q6, the custom-shader lane
+  with mish as the precedent), and the family executors (qwen/qwen3 and
+  mistral wired through `CHEETAH_DEVICE=metal`; the engine's load path
+  routes the metal selection through the per-family gate and the
+  capability-named refusals). The embedding gather and the lm head stay
+  host-side (the memory-bound one-row reads the GPU gains nothing from);
+  the weights upload resident once (mt_alloc_vram + the contents-bridge
+  write) and bind in place per dispatch. The Rust module mirrors the
+  vulkan tree (metal/{mod,ffi,dispatch,resident}). The correctness
+  validation on the GitHub-hosted runners covers the compile/load layers;
+  the kernel-execution validation requires real Apple hardware (the
+  hosted VMs' paravirtual GPU hangs compute — documented; the
+  self-hosted Mac runner is the 2.1.x validation path).
+- **The Ant-UMA capability (beta, the `ant-uma` feature)**: the memory
+  topology as a declared capability — the unified ladder executes on the
+  native backend (the host RAM IS the GPU-accessible pool), the
+  executable()/refusal() pairing tested both directions, the pressure
+  hook via the substrate. The charter: docs/CAPABILITIES.md §6.
+- **The auto-fit init derivation**: `cheetah init`'s automatic Ant plan
+  derives from the actual machine and the model's footprint instead of
+  the fixed defaults — the full-resident posture when the model fits
+  inside 60% of the machine (the zero pool = enforcement off), the tiered
+  budgets otherwise (the clamped derivation), the pure-function core
+  tested without a machine. The hand-tuned presets are never touched.
+- **The stable-only ARM ladder**: the aarch64 extension tiers compile
+  with plain stable rustc — neon/fp16/bf16 shipped and CI-proven on real
+  ARM; the nightly-gated dotprod/i8mm tiers removed (they return when
+  Rust stabilizes the gates); the installer's tier detection and the CI
+  lanes aligned. The aarch64 portable lane green end to end.
+- **The Windows installer (install.ps1)**: the install.sh contract
+  mirrored for the MSVC world — the releases-driven version resolution,
+  the toolchain provisioning from the channel manifest, the
+  pwsh-Intrinsics tier probe, the MSVC gate via vswhere + the winget
+  guidance, the %LOCALAPPDATA% install. CI-gated: the windows-installer
+  lane ran the in-checkout flow end to end.
+- **The macos-e2e lane**: the real-model inference diagnostic — the hub
+  download → the Ant auto-fit prepare → `CHEETAH_DEVICE=metal` serve →
+  the OpenAI-compatible completion. The lane caught the integration gaps
+  the unit suite structurally cannot see (the engine's load path, the
+  TTY-only REPL) and validated the compile/load layers on real Apple
+  silicon.
+- **Also in 2.1.0** (the earlier waves): the multi-model runtime tenants
+  (load/unload + the admission), the LoRA merge (`cheetah merge`), the
+  sliding-window dead-KV pruning (16×), the speculative capability beta,
+  the installer v2 (the releases-driven resolution + the tiered build),
+  the heterogeneous-concurrency switch for the serving lanes, and the capability
+  documentation (CAPABILITIES.md §6, the parity lane charter).
+
 ## v2.0.1 — the speculative capability gates as beta (2026-12-28)
 
 - **The speculative decoding path is now a cargo feature** (`speculative`):
