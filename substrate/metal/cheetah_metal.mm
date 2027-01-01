@@ -23,9 +23,12 @@
 
 #include "cheetah_metal.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <thread>
 
 namespace {
 
@@ -328,7 +331,29 @@ int dispatch_shared_op_pipeline(NSString *function,
     MTLSize threads_per_group = MTLSizeMake(64, 1, 1);
     [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threads_per_group];
     [encoder endEncoding];
-    [command waitUntilCompleted];
+    // The hang detection (the paravirtual device's first-dispatch hang):
+    // the completion flag + the 10-second poll — a hung execution errors
+    // with the shape instead of waiting forever.
+    static std::atomic<bool> done_flag;
+    done_flag.store(false);
+    __block id<MTLCommandBuffer> cb = command;
+    [command addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+        done_flag.store(true);
+        (void)finished;
+        (void)cb;
+    }];
+    std::fprintf(stderr, "cheetah-metal: the dispatch submitted (%lu groups x 64 threads, %zu invocations, the pipeline '%s')\n",
+                 static_cast<unsigned long>(threadgroups.width), threads,
+                 function.UTF8String ?: "?");
+    int waited_ms = 0;
+    while (!done_flag.load() && waited_ms < 10000) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        waited_ms += 50;
+    }
+    if (!done_flag.load()) {
+        std::fprintf(stderr, "cheetah-metal: the dispatch HUNG (no completion in 10s) — the paravirtual compute or the kernel\n");
+        return -2;
+    }
     if (command.status != MTLCommandBufferStatusCompleted) {
         std::fprintf(stderr, "cheetah-metal: the dispatch failed (%lu)\n",
                      static_cast<unsigned long>(command.status));
