@@ -228,6 +228,28 @@ The test: `cheetah init` must produce a prepared directory whose
 manifest lists every unit the forward assembly names — a missing unit
 is a naming mismatch, visible at init time, not at generation time.
 
+## Step 3b — The validation layering (the config-driven registration)
+
+The registration itself is **config-driven**: the probes read the
+config's fields, the shapes derive from it, and the profiles table lists
+the size variants — **the whole registration needs only the
+`config.json`** (under a kilobyte). The weights split across three
+layers, and the developer's machine never stores a full checkpoint:
+
+| Layer | What it needs | Where it runs |
+|-------|---------------|---------------|
+| **The registration** | `config.json` only (the field shapes, the architecture id, the chat template) | Local — kilobytes |
+| **The correctness suite** | The tiny fixture (the seed-42 random weights, generated locally by the fixture harness — zero downloads) | Local — kilobytes |
+| **The end-to-end validation** | The real checkpoint | **The CI cloud pulls it on demand** (the e2e-lane pattern: the hub download inside the runner — Qwen2.5-0.5B fetched in 6.3s) |
+
+The honest trade-off: the config sometimes disagrees with the actual
+tensors (a missing tokenizer, a dtype variance, a field the probes
+mis-derive) — those mismatches surface in the CI e2e (one round trip),
+not locally. The trade buys a zero-storage registration workflow: the
+real checkpoints join only when a model is demoed or benchmarked
+locally, or when a full-featured runner (the self-hosted one) runs the
+acceptance suite against the downloaded weights.
+
 ## Step 4 — Validate (the acceptance workflow)
 
 1. **Prepare**: `cheetah init <source> <dest>` — the C-side writer
