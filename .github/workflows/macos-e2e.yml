@@ -21,9 +21,20 @@ jobs:
         run: cargo build --release --features metal,hub
       - name: Init (the hub download + the Ant auto-fit prepare)
         run: ./target/release/cheetah init Qwen/Qwen2.5-0.5B-Instruct /tmp/qwen-model
-      - name: The real inference (CHEETAH_DEVICE=metal + the auto-fit plan)
+      - name: Serve (CHEETAH_DEVICE=metal + the auto-fit plan)
         run: |
-          echo "用一句话介绍你自己" | CHEETAH_DEVICE=metal ./target/release/cheetah chat /tmp/qwen-model --max-tokens 16 2>&1 | tee /tmp/inference.log
+          CHEETAH_DEVICE=metal ./target/release/cheetah serve /tmp/qwen-model --port 8080 > /tmp/serve.log 2>&1 &
+          for i in $(seq 1 60); do
+            curl -s -o /dev/null http://127.0.0.1:8080/health && break
+            sleep 2
+          done
+          curl -s http://127.0.0.1:8080/health || (cat /tmp/serve.log && exit 1)
+      - name: The real inference (the OpenAI-compatible chat completion)
+        run: |
+          curl -s http://127.0.0.1:8080/v1/chat/completions \
+            -H "Content-Type: application/json" \
+            -d '{"model":"qwen","messages":[{"role":"user","content":"用一句话介绍你自己"}],"max_tokens":48}' \
+            | tee /tmp/inference.log
       - name: The verdict
         run: |
           cat /tmp/inference.log
