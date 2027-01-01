@@ -35,6 +35,14 @@
         Ok(pointer)
     }
 
+    /// Writes the weight bytes THROUGH the handle (the .mm bridges to the
+    /// MTLBuffer's contents — the object pointer itself is the ObjC header,
+    /// never a destination). The upload's only legal write path.
+    pub(crate) fn write_vram(pointer: *mut c_void, bytes: &[u8]) -> Result<(), String> {
+        unsafe { mt_vram_write(pointer, bytes.as_ptr() as *const c_void, bytes.len()) }
+        Ok(())
+    }
+
     /// Releases one retained vram handle (the weight table's Drop).
     pub(crate) fn free_vram(pointer: *mut c_void) {
         unsafe { mt_free_vram(pointer) };

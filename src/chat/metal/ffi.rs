@@ -17,6 +17,7 @@
         /// or pool is down); the caller owns the handle and releases it
         /// through mt_free_vram.
         pub fn mt_alloc_vram(size: usize) -> *mut c_void;
+        pub fn mt_vram_write(pointer: *mut c_void, bytes: *const c_void, length: usize);
         pub fn mt_free_vram(pointer: *mut c_void);
         pub fn mt_matmul_checked(a: *const f32, b: *const f32, c: *mut f32,
                                  m: c_int, k: c_int, n: c_int) -> c_int;

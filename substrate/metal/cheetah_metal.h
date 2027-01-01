@@ -30,6 +30,12 @@ void shutdown_metal_device(void);
 /* Allocations are shared-mode MTLBuffer storage. A null return indicates
  * failure. Free only after submitted GPU work has finished. */
 void *mt_alloc_vram(size_t size);
+/* Writes the weight bytes THROUGH the mt_alloc_vram handle: the handle is
+ * an MTLBuffer OBJECT pointer (not contents) — the Rust side must never
+ * dereference it (the ObjC header lives there; the first macOS e2e's
+ * segfault was exactly this write). The bridge + memcpy into contents is
+ * the substrate's job. */
+void mt_vram_write(void *pointer, const void *bytes, size_t length);
 void mt_free_vram(void *pointer);
 
 /* The readiness probe: 1 when the device and the pool are up, 0 otherwise.

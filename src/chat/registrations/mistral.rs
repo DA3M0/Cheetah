@@ -2870,9 +2870,7 @@ fn upload_metal_linear(
     // SAFETY: the shared-mode MTLBuffer's length is exactly bytes.len();
     // the copy fills it before any dispatch binds it (the load path is
     // synchronous through here).
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), handle.cast::<u8>(), bytes.len());
-    }
+    resident::write_vram(handle, &bytes)?;
     Ok(std::sync::Arc::new(MistralMetalUnit {
         handle: MetalVram(handle),
         input_size,

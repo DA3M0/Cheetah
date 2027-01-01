@@ -410,6 +410,22 @@ extern "C" void *mt_alloc_vram(size_t size) {
     return buffer ? (__bridge_retained void *)buffer : nullptr;
 }
 
+extern "C" void mt_vram_write(void *pointer, const void *bytes, size_t length) {
+    if (!pointer || !bytes) {
+        return;
+    }
+    // The handle is the MTLBuffer OBJECT — the contents pointer lives one
+    // bridge away. Writing through the object pointer directly corrupts the
+    // ObjC header (the first e2e's segfault: the executor's weight upload).
+    id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)pointer;
+    if (length > static_cast<size_t>(buffer.length)) {
+        std::fprintf(stderr, "cheetah-metal: the vram write of %zu bytes exceeds the buffer's %lu\n",
+                     length, static_cast<unsigned long>(buffer.length));
+        return;
+    }
+    memcpy(buffer.contents, bytes, length);
+}
+
 extern "C" void mt_free_vram(void *pointer) {
     if (pointer) {
         id<MTLBuffer> buffer = (__bridge_transfer id<MTLBuffer>)pointer;
