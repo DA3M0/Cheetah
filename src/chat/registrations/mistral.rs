@@ -48,7 +48,7 @@ pub(crate) const REGISTRATION: ModelRegistration = ModelRegistration {
 /// Backends registered for this architecture: the native mmap backend (real
 /// Ant tiering) always, and Vulkan when compiled in.
 const fn model_backends() -> &'static [(&'static str, BackendLoader)] {
-    #[cfg(all(feature = "vulkan", feature = "metal"))]
+    #[cfg(all(feature = "vulkan", all(target_os = "macos", feature = "metal")))]
     {
         &[
             ("native", BackendLoader::Native(mistral_native_loader)),
@@ -56,21 +56,24 @@ const fn model_backends() -> &'static [(&'static str, BackendLoader)] {
             ("metal", BackendLoader::Metal(mistral_metal_loader)),
         ]
     }
-    #[cfg(all(not(feature = "vulkan"), feature = "metal"))]
+    #[cfg(all(
+        not(feature = "vulkan"),
+        all(target_os = "macos", feature = "metal")
+    ))]
     {
         &[
             ("native", BackendLoader::Native(mistral_native_loader)),
             ("metal", BackendLoader::Metal(mistral_metal_loader)),
         ]
     }
-    #[cfg(all(feature = "vulkan", not(feature = "metal")))]
+    #[cfg(all(feature = "vulkan", not(all(target_os = "macos", feature = "metal"))))]
     {
         &[
             ("native", BackendLoader::Native(mistral_native_loader)),
             ("vulkan", BackendLoader::Vulkan(mistral_vulkan_loader)),
         ]
     }
-    #[cfg(all(not(feature = "vulkan"), not(feature = "metal")))]
+    #[cfg(all(not(feature = "vulkan"), not(all(target_os = "macos", feature = "metal"))))]
     {
         &[("native", BackendLoader::Native(mistral_native_loader))]
     }
@@ -3728,7 +3731,7 @@ mod qwen3_batched_parity {
 
 
 
-#[cfg(all(test, feature = "metal"))]
+#[cfg(all(test, target_os = "macos", feature = "metal"))]
 mod mistral_metal_parity {
     use super::*;
     use crate::chat::native::ops::OpsToolbox;

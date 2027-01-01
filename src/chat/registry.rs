@@ -738,11 +738,19 @@ pub(crate) fn load_model_for_device(
     device: Device,
     plan: &std::collections::BTreeMap<String, String>,
 ) -> Result<(Device, Box<dyn ModelForward>), String> {
-    if std::env::var("CHEETAH_DEVICE")
+    let selected = std::env::var("CHEETAH_DEVICE")
         .unwrap_or_else(|_| "cpu".into())
-        .eq_ignore_ascii_case("vulkan")
-    {
+        .to_lowercase();
+    if selected == "vulkan" {
         return load_vulkan_or_fallback(weight_paths, config_bytes, raw_config, architecture, plan);
+    }
+    // The Metal branch (2.1.0): the engine's load path routes CHEETAH_DEVICE
+    // =metal to the family's Metal executor — the load_metal_or_fallback
+    // chain handles the per-family gate, the non-macOS targets and the
+    // capability-named errors (the e2e lane caught this branch's absence:
+    // the engine's path never saw the load_model wiring).
+    if selected == "metal" {
+        return load_metal_or_fallback(weight_paths, config_bytes, raw_config, architecture, plan);
     }
     let _ = device;
     Err(no_native_backend_message(architecture))
