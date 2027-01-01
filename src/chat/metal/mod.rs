@@ -23,16 +23,16 @@ pub const QUANTIZED_SOURCE: &str =
 pub const SHARED_OPS_SOURCE: &str =
     include_str!("../../../substrate/metal/shaders/shared_ops.metal");
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 mod ffi;
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 pub(crate) mod dispatch;
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 pub(crate) mod resident;
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 #[cfg(test)]
 mod parity {
     use super::ffi::*;

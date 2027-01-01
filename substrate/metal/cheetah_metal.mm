@@ -271,7 +271,8 @@ int dispatch_shared_op_pipeline(NSString *function,
                                 const void *const *sources,
                                 void *const *destinations,
                                 const size_t *byte_sizes,
-                                size_t threads) {
+                                size_t threads,
+                                id<MTLBuffer> const *resident) {
     if (!g_device || !g_queue) {
         std::fprintf(stderr, "cheetah-metal: not initialized\n");
         return -1;
@@ -287,6 +288,13 @@ int dispatch_shared_op_pipeline(NSString *function,
     for (int slot = 0; slot < 5; ++slot) {
         if (byte_sizes[slot] == 0) {
             continue; // unbound slot (the engine leaves it null/empty)
+        }
+        if (resident && resident[slot]) {
+            // The resident binding (the Ant residency): the weight/table
+            // buffer binds in place — no per-call copy (the embedding
+            // table's 519 MiB per-token upload was the jetsam kill).
+            buffers[slot] = resident[slot];
+            continue;
         }
         if (sources[slot]) {
             buffers[slot] =
@@ -547,7 +555,31 @@ extern "C" int mt_shared_op_checked(const uint32_t *params,
                                     const size_t *byte_sizes,
                                     size_t threads) {
     return dispatch_shared_op_pipeline(@"shared_op", params, sources,
-                                       destinations, byte_sizes, threads);
+                                       destinations, byte_sizes, threads,
+                                       nil);
+}
+
+/// The resident-binding variant: `resident[5]` carries the nullable
+/// mt_alloc_vram handles bound IN PLACE of the per-slot transient uploads —
+/// the embedding table / the KV cache class of buffers (the megabyte-scale
+/// per-call uploads were the jetsam kill on the VM). The null slots fall
+/// back to the per-call uploads.
+extern "C" int mt_shared_op_resident_checked(
+    const void *const *resident,
+    const uint32_t *params,
+    const void *const *sources,
+    void *const *destinations,
+    const size_t *byte_sizes,
+    size_t threads) {
+    id<MTLBuffer> bound[5];
+    for (int slot = 0; slot < 5; ++slot) {
+        bound[slot] = resident[slot]
+            ? (__bridge id<MTLBuffer>)resident[slot]
+            : nil;
+    }
+    return dispatch_shared_op_pipeline(@"shared_op", params, sources,
+                                       destinations, byte_sizes, threads,
+                                       bound);
 }
 
 extern "C" int mt_custom_op_checked(const char *source, size_t source_length,

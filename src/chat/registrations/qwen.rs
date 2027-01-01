@@ -2317,13 +2317,13 @@ impl AntTierControl for QwenVulkanExecutor {
 // defaults — the host-side cache keeps no snapshot form yet.
 // ===========================================================================
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 use crate::chat::metal::dispatch::{run_metal_op, run_metal_op_bytes};
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 use crate::chat::metal::resident;
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 use crate::chat::native::ops::RopeScaling;
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 use crate::chat::ops::{
     MetalOp, OpCall, OpKind, OP_BIAS_ADD, OP_EMBEDDING_GATHER, OP_ELEMENTWISE_ADD,
     OP_ELEMENTWISE_SILU_RHS, OP_ROTARY, OP_RMS_NORM,
@@ -2335,7 +2335,7 @@ use crate::chat::ops::{
 /// ops catalog carries no id for it (no `OpCall` variant — the cache
 /// buffers are the executor's own byte spans), so the code rides as the
 /// literal the metal parity tests dispatch.
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 const OP_KV_ATTENTION: u32 = 4;
 
 /// A resident MTLBuffer handle (the `mt_alloc_vram` return): a retained
@@ -2345,14 +2345,14 @@ const OP_KV_ATTENTION: u32 = 4;
 /// `Box<dyn ModelForward>` move requirements — the handle never crosses a
 /// thread boundary carrying its own lifetime, and the owning unit's Drop
 /// frees it exactly once (the Arc's last release).
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 #[derive(Clone, Copy)]
 struct MetalVram(*mut std::os::raw::c_void);
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 unsafe impl Send for MetalVram {}
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 unsafe impl Sync for MetalVram {}
 
 /// One resident projection unit's weight-table row: the vram handle, the
@@ -2360,7 +2360,7 @@ unsafe impl Sync for MetalVram {}
 /// The layer holds the unit behind an `Arc` — the retained MTLBuffer frees
 /// exactly once, when the last executor clone drops (the engine's
 /// per-generation `Box<dyn ModelForward>` clones share the buffers).
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 #[derive(Clone)]
 struct QwenMetalUnit {
     /// The retained shared-mode MTLBuffer.
@@ -2377,7 +2377,7 @@ struct QwenMetalUnit {
     kernel: &'static str,
 }
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 impl Drop for QwenMetalUnit {
     fn drop(&mut self) {
         resident::free_vram(self.handle.0);
@@ -2390,7 +2390,7 @@ impl Drop for QwenMetalUnit {
 /// vulkan config type is feature-gated, so a metal-only build cannot share
 /// it — the parse keeps the same semantics: config field → derived default
 /// → loud error).
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 #[derive(Clone, Debug)]
 struct QwenMetalConfig {
     vocab_size: usize,
@@ -2414,7 +2414,7 @@ struct QwenMetalConfig {
     qk_norm: bool,
 }
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 impl QwenMetalConfig {
     /// The sliding window for one layer: an explicit `layer_types` entry
     /// wins (true = window), then the hybrid pattern (every
@@ -2436,7 +2436,7 @@ impl QwenMetalConfig {
 /// One required unsigned config field — the vulkan `required_usize` mirror
 /// (the vulkan helper is feature-gated; the metal parse keeps the same
 /// loud-miss error).
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 fn required_metal_usize(config: &Value, name: &str) -> Result<usize, String> {
     config
         .get(name)
@@ -2449,7 +2449,7 @@ fn required_metal_usize(config: &Value, name: &str) -> Result<usize, String> {
 /// Resolves the RoPE frequency scaling from the config's `rope_scaling`
 /// block (linear / llama3; anything else errors — the native resolution's
 /// same contract).
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 fn metal_rope_scaling(raw: &Value) -> Result<RopeScaling, String> {
     match raw.get("rope_scaling") {
         None | Some(Value::Null) => Ok(RopeScaling::None),
@@ -2491,7 +2491,7 @@ fn metal_rope_scaling(raw: &Value) -> Result<RopeScaling, String> {
 /// a later segment), attention biases are unit-optional (the adds run when
 /// the checkpoint carries the bias units — the native path's same rule),
 /// and the qwen3 generation requires its per-head q/k norms.
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 fn qwen_metal_config(raw_config: &Value) -> Result<QwenMetalConfig, String> {
     let is_qwen3 = raw_config
         .get("model_type")
@@ -2615,7 +2615,7 @@ fn qwen_metal_config(raw_config: &Value) -> Result<QwenMetalConfig, String> {
 /// One raw shard tensor: the supported dtype, the shape, and the tensor's
 /// bytes (copied out of the mmap — the upload consumes them at load, the
 /// mapping does not outlive the gather).
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 struct QwenMetalTensor {
     dtype: MetalDtype,
     shape: Vec<usize>,
@@ -2624,7 +2624,7 @@ struct QwenMetalTensor {
 
 /// The supported shard dtypes (a Copy mirror of the safetensors dtype the
 /// shard reader rejects anything else with).
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MetalDtype {
     F32,
@@ -2636,7 +2636,7 @@ enum MetalDtype {
 /// `load_weights` mirror — the aligned `.cheetah/weights` shards are the
 /// same format the vulkan gather reads), skipping the internal padding
 /// tensors and rejecting duplicate names across shards.
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 fn load_metal_shards(
     paths: &[std::path::PathBuf],
 ) -> Result<BTreeMap<String, QwenMetalTensor>, String> {
@@ -2693,7 +2693,7 @@ fn load_metal_shards(
 
 /// Removes one tensor from the pool with exact shape validation (the vulkan
 /// `take_weight` mirror).
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 fn take_metal_weight(
     weights: &mut BTreeMap<String, QwenMetalTensor>,
     name: &str,
@@ -2714,7 +2714,7 @@ fn take_metal_weight(
 /// Dequantizes one tensor to f32 (the host-side tables' form: the embedding,
 /// the lm head, the norms and the biases never quantize — the shared ops
 /// read f32; the f16/bf16 decodes are exact widenings).
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 fn tensor_f32(tensor: QwenMetalTensor) -> Result<Vec<f32>, String> {
     match tensor.dtype {
         MetalDtype::F32 => Ok(tensor
@@ -2743,7 +2743,7 @@ fn tensor_f32(tensor: QwenMetalTensor) -> Result<Vec<f32>, String> {
 /// input-major `[input_size, output_size]` layout the Metal gemv kernels
 /// read (`B[index * n + column]`; the checkpoint tensors are
 /// `[output, input]` row-major). `width` is the element byte size.
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 fn transpose_bytes(bytes: &[u8], input_size: usize, output_size: usize, width: usize) -> Vec<u8> {
     let mut out = vec![0u8; bytes.len()];
     for row in 0..output_size {
@@ -2762,7 +2762,7 @@ fn transpose_bytes(bytes: &[u8], input_size: usize, output_size: usize, width: u
 /// load-time quantization (the quantized kernels read one row per output
 /// channel, the `[n, k]` layout the quantizers produce, no transpose).
 /// Returns the Arc'd weight-table row (the Arc owns the buffer's free).
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 fn upload_metal_linear(
     weights: &mut BTreeMap<String, QwenMetalTensor>,
     name: &str,
@@ -2845,7 +2845,7 @@ fn upload_metal_linear(
 /// Removes one unit-optional f32 vector (the attention biases): a missing
 /// unit is a None (the add is skipped — the native path's same rule), a
 /// present one must match the expected width.
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 fn optional_metal_vector(
     weights: &mut BTreeMap<String, QwenMetalTensor>,
     name: &str,
@@ -2868,7 +2868,7 @@ fn optional_metal_vector(
 /// One qwen decoder layer on the Metal device: the resident projection
 /// units (each `Arc` owns its MTLBuffer's free), the host-side norm/bias
 /// vectors, and the layer's host KV cache.
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 #[derive(Clone)]
 struct QwenMetalLayer {
     input_norm: Vec<f32>,
@@ -2895,7 +2895,7 @@ struct QwenMetalLayer {
 }
 
 /// The qwen family's Metal executor.
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 #[derive(Clone)]
 struct QwenMetalExecutor {
     config: QwenMetalConfig,
@@ -2907,7 +2907,7 @@ struct QwenMetalExecutor {
     layers: Vec<QwenMetalLayer>,
 }
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 impl QwenMetalExecutor {
     /// Load entry: the substrate session (device + the four MSL libraries),
     /// the shard gather, the resident upload, the host tables.
@@ -3108,9 +3108,14 @@ impl QwenMetalExecutor {
             eprintln!("cheetah-metal: decode step begin (token {token}, position {position})");
         }
         let cfg = &self.config;
-        // The embedding gather (op 8): the host f32 table rides b1 per call
-        // (the dispatcher's transient buffers), the output is the one row.
-        let mut hidden = metal_embedding(&self.embedding, token, cfg.hidden_size)?;
+        // The embedding gather stays HOST-side: the table is 519 MiB for the
+        // 0.5B model — uploading it per token (the transient slot b1) was
+        // both a gigabyte-per-token copy and the jetsam kill on the VM. The
+        // gather is a one-row memcpy the host does in nanoseconds; the GPU
+        // gains nothing from a memory-bound row read.
+        let row = token as usize;
+        let mut hidden =
+            self.embedding[row * cfg.hidden_size..(row + 1) * cfg.hidden_size].to_vec();
         for layer_index in 0..self.layers.len() {
             let layer = &mut self.layers[layer_index];
             // Input rms_norm (op 0).
@@ -3220,17 +3225,18 @@ impl QwenMetalExecutor {
 /// (the metal parity tests dispatch the op codes directly, the same route
 /// the executor takes), so the descriptors construct inline — the codes are
 /// the shared ABI the shared_ops kernel implements.
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 /// The crash-localization switch: the per-stage markers print when
 /// CHEETAH_METAL_DEBUG is set (the e2e lane sets it; the serve.log's last
 /// line names the crashing stage).
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 fn metal_debug() -> bool {
     use std::sync::OnceLock;
     static DEBUG: OnceLock<bool> = OnceLock::new();
     *DEBUG.get_or_init(|| std::env::var("CHEETAH_METAL_DEBUG").is_ok())
 }
 
+#[cfg(all(target_os = "macos", feature = "metal"))]
 fn metal_op(op_code: u32, kind: OpKind) -> MetalOp {
     MetalOp {
         op_code,
@@ -3242,7 +3248,7 @@ fn metal_op(op_code: u32, kind: OpKind) -> MetalOp {
 
 /// The f32 → native-endian byte view (the raw shared-op lane's ABI: every
 /// slot is a byte span; the metal parity tests ride the same convention).
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 fn f32_ne_bytes(values: &[f32]) -> Vec<u8> {
     values
         .iter()
@@ -3251,7 +3257,7 @@ fn f32_ne_bytes(values: &[f32]) -> Vec<u8> {
 }
 
 /// The native-endian byte view back to f32.
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 fn f32_ne_from_bytes(bytes: &[u8]) -> Vec<f32> {
     bytes
         .chunks_exact(4)
@@ -3259,20 +3265,8 @@ fn f32_ne_from_bytes(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
-fn metal_embedding(table: &[f32], token: usize, width: usize) -> Result<Vec<f32>, String> {
-    let op = metal_op(OP_EMBEDDING_GATHER, OpKind::Embedding);
-    Ok(run_metal_op(
-        &op,
-        OpCall::Embedding {
-            table,
-            row: token,
-            width,
-        },
-    )?
-    .primary)
-}
-
+#[cfg(feature = "metal")]
+#[cfg(feature = "metal")]
 #[cfg(all(target_os = "macos", feature = "metal"))]
 fn metal_rms_norm(x: &[f32], weight: &[f32], width: usize, eps: f32) -> Result<Vec<f32>, String> {
     let op = metal_op(OP_RMS_NORM, OpKind::Norm);
@@ -3294,7 +3288,7 @@ fn metal_rms_norm(x: &[f32], weight: &[f32], width: usize, eps: f32) -> Result<V
 /// The per-head RMSNorm (the qwen3 q/k-norm delta): op 0 over
 /// `rows = heads` rows of `head_dim` — the same math the native qk_norm
 /// runs, one head per row.
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 fn metal_per_head_rms_norm(
     x: &[f32],
     heads: usize,
@@ -3318,19 +3312,20 @@ fn metal_per_head_rms_norm(
     .primary)
 }
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 fn metal_bias_add(x: &[f32], bias: &[f32]) -> Result<Vec<f32>, String> {
     let op = metal_op(OP_BIAS_ADD, OpKind::InPlaceBinop);
     Ok(run_metal_op(&op, OpCall::InPlaceBinop { a: x, b: bias })?.primary)
 }
 
+#[cfg(feature = "metal")]
 #[cfg(all(target_os = "macos", feature = "metal"))]
 fn metal_add(lhs: &[f32], rhs: &[f32]) -> Result<Vec<f32>, String> {
     let op = metal_op(OP_ELEMENTWISE_ADD, OpKind::InPlaceBinop);
     Ok(run_metal_op(&op, OpCall::InPlaceBinop { a: lhs, b: rhs })?.primary)
 }
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 fn metal_silu_mul(gate: &[f32], up: &[f32]) -> Result<Vec<f32>, String> {
     let op = metal_op(OP_ELEMENTWISE_SILU_RHS, OpKind::InPlaceBinop);
     Ok(run_metal_op(&op, OpCall::InPlaceBinop { a: gate, b: up })?.primary)
@@ -3338,7 +3333,7 @@ fn metal_silu_mul(gate: &[f32], up: &[f32]) -> Result<Vec<f32>, String> {
 
 /// Rope (op 3) over one query span: the dispatcher resolves the frequency
 /// table (base theta + any scaling) and binds it through b4.
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 fn metal_rope(
     x: &[f32],
     heads: usize,
@@ -3371,6 +3366,7 @@ fn metal_rope(
 /// `position` is the query's absolute position — the append landed this
 /// step's row, so the cache covers `[0, position]` and the op's causal
 /// bound (`end = absolute_position + 1`) reads exactly those rows.
+#[cfg(feature = "metal")]
 #[cfg(all(target_os = "macos", feature = "metal"))]
 fn metal_attention(
     k_cache: &[f32],
@@ -3410,6 +3406,7 @@ fn metal_attention(
 
 /// The resident GEMV (m == 1, the decode path): the weight binds in place,
 /// the activation and the output ride the transient buffers.
+#[cfg(feature = "metal")]
 #[cfg(all(target_os = "macos", feature = "metal"))]
 fn metal_gemv(unit: &QwenMetalUnit, a: &[f32]) -> Result<Vec<f32>, String> {
     let mut out = vec![0f32; unit.output_size];
@@ -3429,7 +3426,7 @@ fn metal_gemv(unit: &QwenMetalUnit, a: &[f32]) -> Result<Vec<f32>, String> {
 /// path's same shape — the head stays host-side per the segment's weight
 /// split; the logits are the decode path's one host-computed readback
 /// outside the op outputs).
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 fn lm_head_dots(head: &[f32], normed: &[f32], vocab_size: usize, hidden: usize) -> Vec<f32> {
     (0..vocab_size)
         .map(|row| {
@@ -3442,7 +3439,7 @@ fn lm_head_dots(head: &[f32], normed: &[f32], vocab_size: usize, hidden: usize) 
         .collect()
 }
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 impl ModelForward for QwenMetalExecutor {
     fn forward(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
         QwenMetalExecutor::forward(self, tokens, offset)
@@ -3468,7 +3465,7 @@ impl ModelForward for QwenMetalExecutor {
 /// plan is accepted but not consulted in this first cut — everything
 /// uploads resident (the plan-tier split + the page-in/evict wiring is the
 /// documented follow-up).
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(feature = "metal")]
 fn qwen_metal_loader(
     weight_paths: &[std::path::PathBuf],
     _config_bytes: &[u8],
