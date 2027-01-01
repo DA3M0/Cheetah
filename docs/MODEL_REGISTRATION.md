@@ -554,6 +554,32 @@ real checkpoints join only when a model is demoed or benchmarked
 locally, or when a full-featured runner (the self-hosted one) runs the
 acceptance suite against the downloaded weights.
 
+### The validation tier by model scale (the 2.1.1 rule)
+
+The acceptance depth follows the checkpoint's size — the qwen3_5 session
+established both ends (the 2B model ran the full path; the 1T-class MoEs
+never fit a dev box):
+
+- **Tier 1 — the model fits the dev box (≲15B bf16)**: the full real run
+  — `init` → the generation smoke → the logits/argmax对拍 against the HF
+  run (the qwen3_5 template: the per-layer hidden-norm trace + the
+  full-vocabulary argmax).
+- **Tier 2 — large but shard-loadable on CPU (the 30-80B bf16 band)**:
+  the per-layer hidden-norm diff against the HF run over a short real
+  sequence (stream the shards — HF's `low_cpu_mem_usage` loads one at a
+  time) + the tiny-fixture machinery smoke below. No full real run.
+- **Tier 3 — not loadable at all (the 100B+/1T MoE band)**: the
+  **tiny random fixture of the same architecture** (tiny dims, the same
+  `layer_types`/mechanisms — the `write_fixture` pattern the families
+  already ship) runs the ENTIRE machinery mechanically (init, the
+  executor, the attention/delta paths) on the dev box; the real
+  checkpoint verifies statically (the tensor-name/shape map from its
+  index, the config conventions from the modeling source); and a remote
+  reference对拍 joins when a hosted run is affordable.
+
+The tier never skips the modeling-source reading (the checklist above) —
+the conventions are cheap to get right and expensive to debug.
+
 ## Step 4 — Validate (the acceptance workflow)
 
 1. **Prepare**: `cheetah init <source> <dest>` — the C-side writer
