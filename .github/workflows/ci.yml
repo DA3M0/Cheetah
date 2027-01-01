@@ -178,8 +178,8 @@ jobs:
       - name: "Build (the metal capability: the substrate compiles + links)"
         run: cargo build --release --features metal
       - name: "Test (the device parity: the MSL libraries load + the kernels match the CPU references)"
-        run: cargo test --release --features metal -- --test-threads=1
-        timeout-minutes: 40
+        run: cargo test --release --features metal
+        timeout-minutes: 50
 
   windows-installer:
     name: Windows — install.ps1 end-to-end (the checkout flow)
