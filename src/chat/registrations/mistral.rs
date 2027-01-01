@@ -3728,7 +3728,7 @@ mod qwen3_batched_parity {
 
 
 
-#[cfg(all(test, target_os = "macos", feature = "metal"))]
+#[cfg(all(test, feature = "metal"))]
 mod mistral_metal_parity {
     use super::*;
     use crate::chat::native::ops::OpsToolbox;
@@ -3786,11 +3786,11 @@ mod mistral_metal_parity {
         let raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
         let family = registry::family_for_architecture("mistral")
-            .expect("the qwen2 family constants are registered");
+            .expect("the mistral family constants are registered");
         let ctx = OpsToolbox::open(dir, &raw, &BTreeMap::new(), family)
             .map_err(|error| format!("open: {error}"))
             .unwrap();
-        let mut model = MistralNative::new(ctx, family.unit_prefix);
+        let mut model = MistralNative::new(ctx);
         model.ctx.force_kv_f32();
         model
     }
