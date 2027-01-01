@@ -3500,6 +3500,7 @@ fn mistral_metal_loader(
 #[cfg(all(test, feature = "vulkan"))]
 mod qwen3_vulkan_feature_tests {
     use super::*;
+    use crate::chat::qwen_registration::qwen3_vulkan_config;
 
     fn qwen3_raw() -> serde_json::Value {
         serde_json::json!({
@@ -3548,9 +3549,15 @@ mod qwen3_vulkan_feature_tests {
             config.rope_scaling,
             crate::chat::native::ops::RopeScaling::Linear { factor: 2.0 }
         ));
-        // Unsupported types still fail loudly.
-        raw["rope_scaling"] = serde_json::json!({"type": "yarn", "factor": 2.0});
-        assert!(qwen3_vulkan_config(&raw).is_err());
+        // Yarn resolves through the shared frequency-table path (the
+        // mscale rides the enum).
+        raw["rope_scaling"] =
+            serde_json::json!({"type": "yarn", "factor": 2.0, "beta_fast": 32.0, "beta_slow": 1.0, "original_max_position_embeddings": 4096});
+        assert!(matches!(
+            qwen3_vulkan_config(&raw).unwrap().rope_scaling,
+            crate::chat::native::ops::RopeScaling::YaRN { mscale, .. }
+                if (mscale - (0.1 * 2.0f32.ln() + 1.0)).abs() < 1e-6
+        ));
     }
 
     #[test]

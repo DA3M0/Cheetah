@@ -162,7 +162,16 @@ Log "installing ${CHEETAH_VERSION}"
 # The version resolves live from the channel manifest; the system rustc
 # is the fallback (the same stable channel by definition); every stable
 # release ships the component tarballs.
+#
+# The toolchain kind (2.1.1): MSVC is the default target; a GNU gcc on PATH
+# with no MSVC switches the whole flow to the GNU triple (the no-MSVC
+# machines' path — the CI windows-gnu leg proves the compile).
 $TRIPLE = "x86_64-pc-windows-msvc"
+$gnuGcc = Get-Command gcc.exe -ErrorAction SilentlyContinue
+if (-not (Find-Vcvars) -and $gnuGcc) {
+    $TRIPLE = "x86_64-pc-windows-gnu"
+    Log "no MSVC — the GNU toolchain detected ($($gnuGcc.Source)); targeting ${TRIPLE}"
+}
 $DIST_BASE = if (${env:CHEETAH_RUST_MIRROR}) { "${env:CHEETAH_RUST_MIRROR}".TrimEnd("/") + "/dist" } else { "https://static.rust-lang.org/dist" }
 
 function Detect-RustVersion {
@@ -220,17 +229,21 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     Fail "the toolchain extraction did not produce bin/cargo"
 }
 
-# ── the MSVC linker gate (the guidance, not a guess) ───────────────────
-$vcvars = Find-Vcvars
-if (-not $vcvars) {
-    Log "the MSVC C++ tools were not found — they are the ONE prerequisite"
-    Log "this installer cannot provision (the OS's own toolchain). One command:"
-    Log "  winget install --id Microsoft.VisualStudio.2022.BuildTools --override `"--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive`""
-    Log "…then re-run this installer."
-    Fail "the MSVC C++ tools are required for the msvc link"
+# ── the linker gate (the guidance, not a guess) ────────────────────────
+if ($TRIPLE -eq "x86_64-pc-windows-gnu") {
+    Log "the GNU cc: $((Get-Command gcc.exe).Source) — linking through the mingw ld"
+} else {
+    $vcvars = Find-Vcvars
+    if (-not $vcvars) {
+        Log "the MSVC C++ tools were not found and no GNU gcc is on PATH — two paths:"
+        Log "  winget install --id Microsoft.VisualStudio.2022.BuildTools --override `"--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive`""
+        Log "  (or, lighter)  choco install mingw --version=13.2.0   (the checksummed pinned MinGW-w64; a `gcc.exe` on PATH reroutes this installer to the GNU target)"
+        Log "…then re-run this installer."
+        Fail "a Windows C toolchain (MSVC or MinGW) is required for the link"
+    }
+    Log "the MSVC tools: $vcvars"
+    Import-Vcvars $vcvars
 }
-Log "the MSVC tools: $vcvars"
-Import-Vcvars $vcvars
 
 # ── the source: the checkout wins, then the pinned tag tarball ─────────
 $SRC = ""
@@ -273,6 +286,10 @@ Log "features='${featuresLabel}'"
 
 # ── the build (through vcvars so link.exe + the SDK resolve) ───────────
 $cargoArgs = @("build", "--release")
+# The explicit triple: the GNU flow's rust-std is the gnu component (the
+# host default would silently build for msvc); for msvc installs the flag is
+# a no-op restatement.
+$cargoArgs += @("--target", $TRIPLE)
 if ($FEATURES) {
     $cargoArgs += "--features"
     $cargoArgs += $FEATURES

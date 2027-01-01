@@ -32,8 +32,13 @@ pub(crate) struct VulkanTransformerConfig {
     pub(crate) layer_types: Option<Vec<bool>>,
     pub(crate) activation: Activation,
     /// Resolved RoPE frequency scaling from the config's `rope_scaling`
-    /// block (linear / llama3; other types error at resolution).
+    /// block (linear / llama3 / yarn / longrope; other types error at
+    /// resolution).
     pub(crate) rope_scaling: crate::chat::native::ops::RopeScaling,
+    /// Base frequency for the sliding-window layers when the model splits
+    /// rope by layer kind (gemma3's `rope_local_base_freq`); absent = every
+    /// layer uses `rope_theta` + `rope_scaling`.
+    pub(crate) sliding_rope_theta: Option<f32>,
     pub(crate) features: TransformerFeatures,
 }
 
@@ -43,6 +48,9 @@ pub(crate) struct TransformerFeatures {
     pub(crate) attention_bias: bool,
     pub(crate) attention_output_bias: bool,
     pub(crate) qk_norm: bool,
+    /// gemma2/3: the sandwich residual flow (norm-before-add on both blocks)
+    /// with the pre/post_feedforward_layernorm pair.
+    pub(crate) sandwich_norms: bool,
     pub(crate) head_dim_override: Option<usize>,
     pub(crate) norm_weight_offset: bool,
     pub(crate) embedding_scale: bool,
@@ -64,6 +72,7 @@ impl TransformerFeatures {
             attention_bias: false,
             attention_output_bias: false,
             qk_norm: false,
+            sandwich_norms: false,
             head_dim_override: None,
             norm_weight_offset: false,
             embedding_scale: false,
@@ -149,11 +158,44 @@ impl VulkanTransformerConfig {
         self.sliding_window
     }
 
+    /// The rope parameters for one layer: a sliding layer with a declared
+    /// local base frequency (gemma3) rotates at the small theta unscaled;
+    /// every other layer at `rope_theta` + `rope_scaling`.
+    pub(crate) fn rope_params_for_layer(
+        &self,
+        layer: usize,
+    ) -> (f32, crate::chat::native::ops::RopeScaling) {
+        if self.sliding_rope_theta.is_some() && self.window_for_layer(layer) != 0 {
+            return (
+                self.sliding_rope_theta.unwrap_or(self.rope_theta),
+                crate::chat::native::ops::RopeScaling::None,
+            );
+        }
+        (self.rope_theta, self.rope_scaling.clone())
+    }
+
     /// Config parsing + validation: derives `head_dim` and the kv-head count,
     /// applies family defaults, honors `use_sliding_window`, maps `hidden_act`,
     /// and fails loudly on rope scaling, inconsistent MoE counts, or any
     /// non-positive / non-finite dimension.
     pub(crate) fn from_raw(raw: &Value, features: TransformerFeatures) -> Result<Self, String> {
+        // VL wrappers (gemma3 / qwen3.5) nest the language-model fields under
+        // `text_config` — flatten once so every accessor reads the top level.
+        let flattened;
+        let raw = if let Some(text_config) = raw.get("text_config") {
+            let mut merged = raw.clone();
+            if let (Some(object), Some(text_object)) =
+                (merged.as_object_mut(), text_config.as_object())
+            {
+                for (key, value) in text_object {
+                    object.entry(key.clone()).or_insert(value.clone());
+                }
+            }
+            flattened = merged;
+            &flattened
+        } else {
+            raw
+        };
         let model_name = features.model_name;
         let vocab_size = required_usize(raw, "vocab_size")?;
         let hidden_size = required_usize(raw, "hidden_size")?;
@@ -252,9 +294,14 @@ impl VulkanTransformerConfig {
                 ));
             }
         };
-        // RoPE frequency scaling: linear and llama3 (NTK-by-parts) are
-        // supported through the shared frequency-table path; anything else
-        // fails loudly instead of silently rotating with the base theta.
+        // The local-window layers' base frequency (gemma3).
+        let sliding_rope_theta = raw
+            .get("rope_local_base_freq")
+            .and_then(Value::as_f64)
+            .map(|value| value as f32);
+        // RoPE frequency scaling: linear / llama3 / yarn / longrope ride the
+        // shared frequency-table path; anything else fails loudly instead of
+        // silently rotating with the base theta.
         let rope_scaling = match raw.get("rope_scaling") {
             None | Some(Value::Null) => crate::chat::native::ops::RopeScaling::None,
             Some(Value::Object(obj)) => {
@@ -282,9 +329,66 @@ impl VulkanTransformerConfig {
                             .unwrap_or(8192)
                             as usize,
                     },
+                    "yarn" => {
+                        let factor = obj.get("factor").and_then(Value::as_f64).unwrap_or(1.0)
+                            as f32;
+                        let mscale = if factor > 1.0 {
+                            0.1 * factor.ln() + 1.0
+                        } else {
+                            1.0
+                        };
+                        crate::chat::native::ops::RopeScaling::YaRN {
+                            factor,
+                            beta_fast: obj
+                                .get("beta_fast")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(32.0) as f32,
+                            beta_slow: obj
+                                .get("beta_slow")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(1.0) as f32,
+                            original_max_position: obj
+                                .get("original_max_position_embeddings")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(8192) as usize,
+                            mscale,
+                        }
+                    }
+                    "longrope" => {
+                        let original = obj
+                            .get("original_max_position_embeddings")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(4096) as usize;
+                        let max_pos = raw
+                            .get("max_position_embeddings")
+                            .and_then(Value::as_u64)
+                            .map(|value| value as usize)
+                            .unwrap_or(original);
+                        let key = if max_pos > original {
+                            "long_factor"
+                        } else {
+                            "short_factor"
+                        };
+                        let factors: Vec<f32> = obj
+                            .get(key)
+                            .and_then(Value::as_array)
+                            .map(|rows| {
+                                rows.iter()
+                                    .filter_map(Value::as_f64)
+                                    .map(|value| value as f32)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if factors.is_empty() {
+                            return Err(format!(
+                                "Vulkan {model_name}: rope_scaling longrope requires a non-empty long_factor/short_factor array."
+                            ));
+                        }
+                        crate::chat::native::ops::RopeScaling::LongRope { factors }
+                    }
                     other => {
                         return Err(format!(
-                            "Vulkan {model_name}: rope_scaling type '{other}' is not supported (linear and llama3 are)."
+                            "Vulkan {model_name}: rope_scaling type '{other}' is not supported (linear, llama3, yarn, and longrope are)."
                         ));
                     }
                 }
@@ -342,6 +446,7 @@ impl VulkanTransformerConfig {
             layer_types,
             activation,
             rope_scaling,
+            sliding_rope_theta,
             features,
         })
     }

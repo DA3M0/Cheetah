@@ -3,6 +3,45 @@
 The user-facing version history. The per-release pages live on the GitHub
 releases.
 
+## Unreleased — 2.1.1
+
+- **The gemma3 registration (native + vulkan)**: the gemma2/3 block topology
+  over the gemma offset-norm machinery — the sandwich residual flow
+  (norm-before-add on both blocks + the `pre/post_feedforward_layernorm`
+  pair), per-head q/k norms (the offset flavor), the 6:1 sliding pattern,
+  and the local/global rope split (`rope_local_base_freq`). The
+  `DecoderConfig` grows `sliding_rope_theta` + `rope_params_for_layer` (the
+  per-layer-kind rope) and `DenseFeatures` grows `qk_norm` +
+  `sandwich_norms`; the wrapper prefix (`language_model.model`) rides the
+  config. Compile-level validation (no local checkpoint yet).
+- **The qwen3_5 registration (the hybrid linear-attention family, native)**:
+  the 3:1 KDA/full hybrid executor — causal conv1d → SiLU → the gated delta
+  rule (the recurrence exactly as HF's, with the dt_bias on the decay branch
+  only), gated RMSNorm output; the full layers run gated GQA (per-head
+  [value|gate] q split, the sigmoid gate on the attention output), q/k
+  offset norms, and the partial half-split rope (the text mrope reduction).
+  **Real-model validated** against the 2B checkpoint: the per-layer hidden
+  norms track the HF run within ~1% across all 24 layers and the
+  full-vocabulary argmax matches (the bf16-reference drift makes per-logit
+  bounds meaningless — the acceptance is argmax + the top-5 set). The
+  groundwork operators (`causal_conv1d_step`, `gated_delta_step`,
+  `rmsnorm_gated`, the conv1d/gated-delta shaders) wire through here; the
+  metal/vulkan executor rows land with the catalog-dispatch port.
+- **The rope resolver workstream (one pass, five families)**: `RopeScaling`
+  grows **YaRN** (the correction-band recipe + the attention `mscale`
+  folded into the query, keeping every backend's `1/√dim` attention exact)
+  and **LongRope** (the phi per-dimension divisor tables, resolved long/short
+  at load); `partial_rotary_factor` resolves from `rope_parameters` too.
+  Feeds gpt-oss, Aion, phimoe/phi-4-mini, DeepSeek, and the per-layer-type
+  dual-rope families.
+- **The MinGW lane**: the CI `windows-gnu` leg (the substrate + the crate
+  compile and test under `x86_64-pc-windows-gnu` with the runner's pinned
+  mingw64) and the install.ps1 GNU branch — a `gcc.exe` on PATH with no MSVC
+  reroutes the installer to the GNU triple (the build pins `--target`); the
+  no-toolchain guidance names the checksummed pinned MinGW package.
+- The mistral/qwen test-module imports fixed (the pre-existing
+  `--features vulkan` test-compile breakage from the qwen family merge).
+
 ## v2.1.0 — the Metal backend, the Ant-UMA capability and the auto-fit (2027-01-01)
 
 - **The Metal backend ships (beta, the `metal` capability — macOS)**: the

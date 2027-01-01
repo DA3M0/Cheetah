@@ -54,8 +54,15 @@ pub struct DecoderConfig {
     /// Base frequency of the rotary embedding (`rope_theta`).
     pub rope_theta: f32,
     /// Resolved RoPE frequency scaling from the config's `rope_scaling`
-    /// block (linear / llama3; other types error at resolution).
+    /// block (linear / llama3 / yarn / longrope; other types error at
+    /// resolution).
     pub rope_scaling: RopeScaling,
+    /// Base frequency for the sliding-window layers when the model splits
+    /// rope by layer kind (gemma3's `rope_local_base_freq`: the local
+    /// layers rotate at the small theta with no scaling while the global
+    /// layers carry the config's `rope_theta` + `rope_scaling`). Absent =
+    /// every layer uses `rope_theta` + `rope_scaling`.
+    pub sliding_rope_theta: Option<f32>,
     /// Whether the lm head reuses the embedding table instead of reading a
     /// separate `lm_head.weight` unit.
     pub tie_word_embeddings: bool,
@@ -94,6 +101,9 @@ pub struct DecoderConfig {
     /// inspector) rather than by the hot path.
     #[allow(dead_code)]
     pub features: DenseFeatures,
+    /// The family's unit prefix (`model`, or `language_model.model` for the
+    /// HF wrapper releases) — the forwards build every unit id from it.
+    pub unit_prefix: &'static str,
 }
 
 /// Sparse-MoE expert naming layout. Mixtral-compatible defaults; other
@@ -203,6 +213,14 @@ pub struct DenseFeatures {
     /// phi: rope applies only to the first `round(factor * head_dim)` head
     /// dims (GPT-NeoX partial rotary); 1.0 = full rope over `head_dim`.
     pub partial_rotary_factor: f32,
+    /// gemma3: per-head RMSNorm on q and k (`self_attn.q_norm` / `k_norm`,
+    /// the family's offset flavor) between the projections and rope.
+    pub qk_norm: bool,
+    /// gemma3: the attention residual adds the NORMED projection and the MLP
+    /// block is wrapped in `pre_feedforward_layernorm` /
+    /// `post_feedforward_layernorm` (the gemma2/3 sandwich), instead of the
+    /// gemma1 flow (add unnormalized, norm the sum).
+    pub sandwich_norms: bool,
 }
 
 /// Baseline llama-shaped values: every structural delta disabled and a full
@@ -219,6 +237,8 @@ impl Default for DenseFeatures {
             fused_qkv: false,
             fc_mlp: false,
             partial_rotary_factor: 1.0,
+            qk_norm: false,
+            sandwich_norms: false,
         }
     }
 }
@@ -236,6 +256,8 @@ pub const LLAMA_BASELINE: DenseFeatures = DenseFeatures {
     fused_qkv: false,
     fc_mlp: false,
     partial_rotary_factor: 1.0,
+    qk_norm: false,
+    sandwich_norms: false,
 };
 
 /// gemma family deltas: llama tensor naming with offset RMSNorms, a
@@ -249,6 +271,23 @@ pub const GEMMA_FEATURES: DenseFeatures = DenseFeatures {
     fused_qkv: false,
     fc_mlp: false,
     partial_rotary_factor: 1.0,
+    qk_norm: false,
+    sandwich_norms: false,
+};
+
+/// gemma3 deltas over the gemma baseline: per-head q/k RMSNorms (the same
+/// offset flavor) between the projections and rope.
+pub const GEMMA3_FEATURES: DenseFeatures = DenseFeatures {
+    norm_weight_offset: true,
+    embedding_scale: true,
+    mlp_gelu: true,
+    layer_norm: false,
+    parallel_residual: false,
+    fused_qkv: false,
+    fc_mlp: false,
+    partial_rotary_factor: 1.0,
+    qk_norm: true,
+    sandwich_norms: true,
 };
 
 /// phi family deltas: LayerNorms with biases, a parallel attention/MLP
@@ -264,6 +303,8 @@ pub const PHI_FEATURES: DenseFeatures = DenseFeatures {
     fused_qkv: true,
     fc_mlp: true,
     partial_rotary_factor: 0.4,
+    qk_norm: false,
+    sandwich_norms: false,
 };
 
 /// Config resolution: turn the optional model config.json plus the units
@@ -283,6 +324,32 @@ impl DecoderConfig {
             return 0;
         }
         self.sliding_window
+    }
+
+    /// The rope parameters for one layer: a sliding layer with a declared
+    /// local base frequency (gemma3) rotates at the small theta with no
+    /// scaling; every other layer rotates at `rope_theta` + `rope_scaling`.
+    /// The family forwards call this instead of reading `rope_theta` raw, so
+    /// a per-layer-kind split is config-driven, not hardcoded.
+    pub fn rope_params_for_layer(&self, layer: usize) -> (f32, &RopeScaling) {
+        if self.sliding_rope_theta.is_some()
+            && self.window_for_layer(layer) != 0
+        {
+            return (
+                self.sliding_rope_theta.unwrap_or(self.rope_theta),
+                &RopeScaling::None,
+            );
+        }
+        (self.rope_theta, &self.rope_scaling)
+    }
+
+    /// The attention-score multiplier the resolved scaling carries (YaRN's
+    /// `0.1·ln(factor)+1`; every other variant scores unmodified). The
+    /// registration multiplies the query by this after rope — folding the
+    /// score scale into q keeps every backend's `1/√dim` attention correct
+    /// without touching the kernels.
+    pub fn attn_mscale(&self) -> f32 {
+        ops::attn_mscale(&self.rope_scaling)
     }
 
     /// Resolve the configuration through the parameter fallback chain:
@@ -371,8 +438,29 @@ impl DecoderConfig {
             field_u("num_hidden_layers").unwrap_or((store.max_layer_id() + 1).max(1) as usize);
         // Attention projection naming: phi fuses q/k/v into one `qkv_proj`
         // tensor, the llama-shaped families carry split `q/k_proj` units.
+        // Hybrid families (qwen3.5's linear/full rhythm) may not carry
+        // attention tensors on layer 0 — probe forward to the first layer
+        // that does.
         let features = family.features;
-        let layer0_prefix = format!("{}.layers.0.", family.unit_prefix);
+        let mut attention_layer = 0usize;
+        for layer in 0..num_layers {
+            let probe = if features.fused_qkv {
+                format!(
+                    "{}.layers.{layer}.self_attn.qkv_proj.weight",
+                    family.unit_prefix
+                )
+            } else {
+                format!(
+                    "{}.layers.{layer}.self_attn.q_proj.weight",
+                    family.unit_prefix
+                )
+            };
+            if store.unit_shape(&probe).is_some() {
+                attention_layer = layer;
+                break;
+            }
+        }
+        let layer0_prefix = format!("{}.layers.{attention_layer}.", family.unit_prefix);
         let q_unit = if features.fused_qkv {
             format!("{layer0_prefix}self_attn.qkv_proj.weight")
         } else {
@@ -479,10 +567,18 @@ impl DecoderConfig {
         } else {
             0
         };
-        // RoPE frequency scaling: linear and llama3 (NTK-by-parts) are
+        // RoPE frequency scaling: linear / llama3 / yarn / longrope are
         // supported; anything else fails loudly instead of silently rotating
-        // with the base theta.
-        let rope_scaling = match raw.and_then(|value| value.get("rope_scaling")) {
+        // with the base theta. The lookup falls back into `text_config` like
+        // the scalar fields (the VL wrappers nest rope under it).
+        let get_field = |name: &str| {
+            raw.and_then(|value| {
+                value
+                    .get(name)
+                    .or_else(|| value.get("text_config").and_then(|tc| tc.get(name)))
+            })
+        };
+        let rope_scaling = match get_field("rope_scaling") {
             None | Some(Value::Null) => ops::RopeScaling::None,
             Some(Value::Object(obj)) => {
                 let rope_type = obj
@@ -509,9 +605,71 @@ impl DecoderConfig {
                             .unwrap_or(8192)
                             as usize,
                     },
+                    "yarn" => {
+                        let factor = obj.get("factor").and_then(Value::as_f64).unwrap_or(1.0)
+                            as f32;
+                        // HF's default attn_factor 1: the softmax score
+                        // multiplier rides the factor (the registration
+                        // folds it into the query after rope).
+                        let mscale = if factor > 1.0 {
+                            0.1 * factor.ln() + 1.0
+                        } else {
+                            1.0
+                        };
+                        ops::RopeScaling::YaRN {
+                            factor,
+                            beta_fast: obj
+                                .get("beta_fast")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(32.0) as f32,
+                            beta_slow: obj
+                                .get("beta_slow")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(1.0) as f32,
+                            original_max_position: obj
+                                .get("original_max_position_embeddings")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(8192) as usize,
+                            mscale,
+                        }
+                    }
+                    "longrope" => {
+                        // phi3's per-dimension divisor tables: the long table
+                        // serves checkpoints whose own max_position claim
+                        // extends past the original training span, the short
+                        // table otherwise. Resolving at load keeps the enum
+                        // Copy-agnostic and the runtime branch-free.
+                        let original = obj
+                            .get("original_max_position_embeddings")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(4096) as usize;
+                        let max_pos = field_u("max_position_embeddings").unwrap_or(original);
+                        let key = if max_pos > original {
+                            "long_factor"
+                        } else {
+                            "short_factor"
+                        };
+                        let factors: Vec<f32> = obj
+                            .get(key)
+                            .and_then(Value::as_array)
+                            .map(|rows| {
+                                rows.iter()
+                                    .filter_map(Value::as_f64)
+                                    .map(|value| value as f32)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if factors.is_empty() {
+                            return Err(
+                                "Native backend: rope_scaling longrope requires a non-empty long_factor/short_factor array."
+                                    .into(),
+                            );
+                        }
+                        ops::RopeScaling::LongRope { factors }
+                    }
                     other => {
                         return Err(format!(
-                            "Native backend: rope_scaling type '{other}' is not supported (linear and llama3 are)."
+                            "Native backend: rope_scaling type '{other}' is not supported (linear, llama3, yarn, and longrope are)."
                         ));
                     }
                 }
@@ -520,6 +678,12 @@ impl DecoderConfig {
                 return Err("Native backend: rope_scaling must be an object.".into());
             }
         };
+        // The local-window layers' base frequency (gemma3's
+        // `rope_local_base_freq`): present = sliding layers rotate at this
+        // theta with no scaling, global layers at `rope_theta` + scaling.
+        let sliding_rope_theta = get_field("rope_local_base_freq")
+            .and_then(Value::as_f64)
+            .map(|value| value as f32);
         // Hybrid attention: `sliding_window_pattern` (every Nth layer full)
         // or an explicit `layer_types` list (true = sliding). Both default to
         // absent, i.e. every layer uses the global window resolution.
@@ -584,6 +748,13 @@ impl DecoderConfig {
         // wins over the family constant; the resolved rotary dim rounds to the
         // nearest head-dim share. 1.0 (or an absent factor) = full rope.
         let rotary_factor = field_f("partial_rotary_factor")
+            .or_else(|| {
+                // transformers ≥ 5 also nests it under `rope_parameters`
+                // (qwen3.5 carries it there).
+                raw.and_then(|value| value.get("rope_parameters"))
+                    .and_then(|rope| rope.get("partial_rotary_factor"))
+                    .and_then(Value::as_f64)
+            })
             .unwrap_or(features.partial_rotary_factor as f64) as f32;
         let rotary_dim = if rotary_factor >= 1.0 {
             head_dim
@@ -632,6 +803,8 @@ impl DecoderConfig {
                 })
                 .unwrap_or(family.rope_theta) as f32,
             rope_scaling,
+            sliding_rope_theta,
+            unit_prefix: family.unit_prefix,
             tie_word_embeddings: field_b("tie_word_embeddings")
                 .unwrap_or(family.tie_word_embeddings),
             sliding_window,
@@ -1005,6 +1178,8 @@ mod forward_tests {
             rms_eps: 1e-5,
             rope_theta: 10_000.0,
             rope_scaling: ops::RopeScaling::None,
+            sliding_rope_theta: None,
+            unit_prefix: "model",
             tie_word_embeddings: true,
             sliding_window,
             sliding_window_pattern: 0,
@@ -1676,6 +1851,8 @@ mod forward_tests {
             rms_eps: 1e-5, // phi's layer_norm_eps
             rope_theta: 10_000.0,
             rope_scaling: RopeScaling::None,
+            sliding_rope_theta: None,
+            unit_prefix: "model",
             tie_word_embeddings: false,
             sliding_window: 0,
             sliding_window_pattern: 0,

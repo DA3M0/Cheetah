@@ -60,6 +60,30 @@ jobs:
       - name: Test (default features; the C substrate on MSVC + the native backend)
         run: cargo test
 
+  windows-gnu:
+    name: Windows — MinGW (the GNU toolchain lane)
+    runs-on: windows-latest
+    # The MinGW lane (2.1.1): the C substrate + the whole crate compile and
+    # test under the GNU toolchain (x86_64-pc-windows-gnu) — the
+    # no-MSVC machines' path. The runner image ships mingw-w64 at
+    # C:\mingw64 (the image pins the version; the leg pins the PATH
+    # ordering so the GNU cc wins the cc-crate probe).
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: "Pin the GNU cc (the runner's mingw64 first on PATH)"
+        shell: pwsh
+        run: |
+          $mingw = "C:\mingw64\bin"
+          if (-not (Test-Path "$mingw\gcc.exe")) { throw "the runner's mingw64 gcc is missing — the image moved; pin the new path" }
+          echo "$mingw" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$mingw\gcc.exe" --version | Select-Object -First 1
+      - name: Test (the GNU gate: the substrate + the native backend)
+        run: cargo test --target x86_64-pc-windows-gnu
+
   linux-cpu-features:
     name: Linux — CPU feature tiers
     runs-on: ubuntu-latest

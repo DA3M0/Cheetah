@@ -2193,6 +2193,29 @@ pub fn rmsnorm_offset(x: &mut [f32], weight: &[u8], dtype: WeightDType, eps: f32
     }
 }
 
+/// Per-head RMSNorm over a row-major `[heads, head_dim]` slice: the weight is
+/// one `head_dim` wide and shared by every head (gemma3's q/k norms). `offset`
+/// selects the gemma `(1 + weight)` flavor over the plain scale.
+pub fn rmsnorm_per_head(
+    x: &mut [f32],
+    weight: &[u8],
+    dtype: WeightDType,
+    eps: f32,
+    head_dim: usize,
+    offset: bool,
+) {
+    assert!(head_dim > 0 && x.len() % head_dim == 0, "per-head rmsnorm needs a whole-head slice");
+    for head_slice in x.chunks_mut(head_dim) {
+        let mean_square =
+            head_slice.iter().map(|value| value * value).sum::<f32>() / head_dim as f32;
+        let inv = 1.0 / (mean_square + eps).sqrt();
+        for (value, index) in head_slice.iter_mut().zip(0..) {
+            let w = scalar_at(weight, index, dtype);
+            *value *= if offset { inv * (1.0 + w) } else { inv * w };
+        }
+    }
+}
+
 /// LayerNorm with affine parameters (phi): `(x - mean) / sqrt(var + eps)`
 /// scaled by the weight and shifted by the bias, both stored-dtype reads. An
 /// empty bias slice skips the shift.
@@ -2251,8 +2274,14 @@ pub fn rope_in_place(
 /// by the factor (equivalently: rotate at position / factor). `Llama3`
 /// applies NTK-by-parts: the highest-frequency dimensions stay unscaled, the
 /// lowest are divided by the factor, and a smooth ramp blends in between —
-/// the llama-3.1/3.2/3.3 long-context recipe.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// the llama-3.1/3.2/3.3 long-context recipe. `YaRN` is the gpt-oss-style
+/// correction-range recipe (beta rotation counts fix the ramp band, the
+/// interpolation factor applies inside it, and `mscale` — the HF default
+/// `0.1·ln(factor)+1` — multiplies the attention scores). `LongRope` is the
+/// phi-3.5/phi-4 family's per-dimension divisor table (the resolution picks
+/// the long or short table by the config's own context claim, so the enum
+/// carries only the chosen row).
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum RopeScaling {
     #[default]
     None,
@@ -2264,6 +2293,22 @@ pub enum RopeScaling {
         low_freq_factor: f32,
         high_freq_factor: f32,
         original_max_position: usize,
+    },
+    YaRN {
+        factor: f32,
+        beta_fast: f32,
+        beta_slow: f32,
+        original_max_position: usize,
+        /// The attention-score multiplier (`0.1·ln(factor)+1` for the HF
+        /// default attn_factor 1; 1.0 when factor ≤ 1). The registration
+        /// applies it to the query after rope — folding the score scale into
+        /// q keeps every backend's hardcoded `1/√dim` attention correct.
+        mscale: f32,
+    },
+    LongRope {
+        /// The resolved per-dimension divisors, one per rotary index (the
+        /// decoder validates the length against the rotary dim).
+        factors: Vec<f32>,
     },
 }
 
@@ -2298,6 +2343,39 @@ pub fn scaled_freqs(theta: f32, rotary_dim: usize, scaling: &RopeScaling) -> Vec
                             / (high_freq_factor - low_freq_factor);
                         (1.0 - smooth) * base / factor + smooth * base
                     }
+                }
+                RopeScaling::YaRN {
+                    factor,
+                    beta_fast,
+                    beta_slow,
+                    original_max_position,
+                    ..
+                } => {
+                    // HF's yarn correction range: the beta rotation counts
+                    // locate the band of dimensions that transitions from
+                    // extrapolation (the raw base frequency) to interpolation
+                    // (base / factor); a linear ramp blends inside the band.
+                    let dim = rotary_dim as f32;
+                    let ln_base = theta.ln().max(f32::EPSILON);
+                    let low = dim
+                        * (*original_max_position as f32 / (beta_fast * std::f32::consts::TAU))
+                            .ln()
+                        / (2.0 * ln_base);
+                    let high = dim
+                        * (*original_max_position as f32 / (beta_slow * std::f32::consts::TAU))
+                            .ln()
+                        / (2.0 * ln_base);
+                    let span = (high - low).max(f32::EPSILON);
+                    let ramp = ((index as f32 - low) / span).clamp(0.0, 1.0);
+                    (base / factor) * ramp + base * (1.0 - ramp)
+                }
+                RopeScaling::LongRope { factors } => {
+                    // Per-dimension divisors: the resolved long/short table
+                    // divides the base frequency index by dimension. An
+                    // undersized table pads with 1 (unscaled tail) rather
+                    // than panicking — the decoder validates the length.
+                    let divisor = factors.get(index.min(factors.len().saturating_sub(1)));
+                    base / divisor.copied().unwrap_or(1.0).max(f32::EPSILON)
                 }
             }
         })
@@ -2346,6 +2424,50 @@ pub fn rope_heads_scaled(
             values[first] = a * cos - b * sin;
             values[second] = b * cos + a * sin;
         }
+    }
+}
+
+/// Interleaved-pairing RoPE (the GPT-J / Qwen3.5 `mrope_interleaved` style):
+/// the rotation pairs `(2i, 2i+1)` instead of the NeoX half-split's
+/// `(i, i + rotary_dim/2)`. The frequency table and the leading
+/// `rotary_dim` lanes are identical to [`rope_heads_scaled`] — only the lane
+/// pairing differs. On plain text a multi-section (mrope) model reduces to
+/// this: every section reads the same position, so the angle per index is
+/// `position · freqs[index]` regardless of the section split.
+pub fn rope_heads_scaled_interleaved(
+    values: &mut [f32],
+    heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    position: usize,
+    theta: f32,
+    scaling: &RopeScaling,
+) {
+    let freqs = scaled_freqs(theta, rotary_dim, scaling);
+    for head in 0..heads {
+        let base = head * head_dim;
+        for (index, &freq) in freqs.iter().enumerate() {
+            let angle = position as f32 * freq;
+            let (sin, cos) = angle.sin_cos();
+            let first = base + 2 * index;
+            let second = first + 1;
+            let (a, b) = (values[first], values[second]);
+            values[first] = a * cos - b * sin;
+            values[second] = b * cos + a * sin;
+        }
+    }
+}
+
+/// The YaRN attention-score multiplier for a resolved scaling: HF's
+/// `0.1·ln(factor)+1` above factor 1, 1.0 otherwise. Every other scaling
+/// variant scores unmodified.
+pub fn attn_mscale(scaling: &RopeScaling) -> f32 {
+    match scaling {
+        RopeScaling::YaRN { factor, mscale, .. } => {
+            let _ = factor;
+            *mscale
+        }
+        _ => 1.0,
     }
 }
 
@@ -3521,6 +3643,21 @@ impl OpsToolbox {
     pub(crate) fn rmsnorm_offset(&self, unit: &str, target: &mut [f32]) -> Result<(), String> {
         let (weight, dtype, _) = self.store.slice(&format!("{unit}.weight"))?;
         rmsnorm_offset(target, weight, dtype, self.cfg.rms_eps);
+        Ok(())
+    }
+
+    /// Per-head RMSNorm against `{unit}.weight` (one head_dim-wide row shared
+    /// by every head) — gemma3's q/k norms, in the family's offset flavor when
+    /// `offset` is set.
+    pub(crate) fn rmsnorm_per_head_unit(
+        &self,
+        unit: &str,
+        target: &mut [f32],
+        head_dim: usize,
+        offset: bool,
+    ) -> Result<(), String> {
+        let (weight, dtype, _) = self.store.slice(&format!("{unit}.weight"))?;
+        rmsnorm_per_head(target, weight, dtype, self.cfg.rms_eps, head_dim, offset);
         Ok(())
     }
 
@@ -5337,6 +5474,87 @@ mod tests {
         let smooth = (8192.0 / wavelen - 1.0) / (4.0 - 1.0);
         let expected = (1.0 - smooth) * base1 / 8.0 + smooth * base1;
         assert!((llama3[1] - expected).abs() < expected.abs() * 1e-6);
+    }
+
+    /// scaled_freqs: YaRN's correction band — the dimensions below `low`
+    /// extrapolate (raw base), those above `high` interpolate (base/factor),
+    /// and the band blends linearly. Mirrors HF's `_compute_yarn` with the
+    /// gpt-oss constants (beta_fast 32, beta_slow 1, factor 32).
+    #[test]
+    fn scaled_freqs_implements_yarn_correction_band() {
+        let theta = 150_000.0f32;
+        let rotary_dim = 64usize;
+        let scaling = RopeScaling::YaRN {
+            factor: 32.0,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            original_max_position: 4096,
+            mscale: 0.1 * 32.0f32.ln() + 1.0,
+        };
+        let yarn = scaled_freqs(theta, rotary_dim, &scaling);
+        let dim = rotary_dim as f32;
+        let ln_base = theta.ln();
+        let low = dim * (4096.0 / (32.0 * std::f32::consts::TAU)).ln() / (2.0 * ln_base);
+        let high = dim * (4096.0 / (1.0 * std::f32::consts::TAU)).ln() / (2.0 * ln_base);
+        let span = high - low;
+        for (index, &freq) in yarn.iter().enumerate() {
+            let base = theta.powf(-2.0 * index as f32 / rotary_dim as f32);
+            let ramp = ((index as f32 - low) / span).clamp(0.0, 1.0);
+            let expected = (base / 32.0) * ramp + base * (1.0 - ramp);
+            assert!(
+                (freq - expected).abs() < expected.abs() * 1e-5,
+                "yarn freq {index} diverged: {freq} vs {expected}"
+            );
+        }
+        // The mscale contract: 0.1·ln(32)+1.
+        assert!((attn_mscale(&scaling) - (0.1 * 32.0f32.ln() + 1.0)).abs() < 1e-6);
+        assert_eq!(attn_mscale(&RopeScaling::None), 1.0);
+    }
+
+    /// scaled_freqs: LongRope divides each dimension's base frequency by its
+    /// row of the resolved table; a padded tail stays unscaled.
+    #[test]
+    fn scaled_freqs_implements_longrope_tables() {
+        let theta = 10_000.0f32;
+        let rotary_dim = 4usize;
+        let scaling = RopeScaling::LongRope {
+            factors: vec![1.0, 2.0],
+        };
+        let long = scaled_freqs(theta, rotary_dim, &scaling);
+        // The table is rotary_dim/2 long: index 0 base 1.0 / 1.0, index 1
+        // base 0.01 / 2.0. (A table shorter than half pads with divisor 1.)
+        assert_eq!(long, vec![1.0, 0.005]);
+    }
+
+    /// The interleaved kernel rotates adjacent pairs `(2i, 2i+1)` while the
+    /// half-split kernel rotates `(i, i + half)` — same angle table, same
+    /// lanes touched, different pairing.
+    #[test]
+    fn interleaved_rope_pairs_adjacent_lanes() {
+        let heads = 1usize;
+        let head_dim = 4usize;
+        let rotary_dim = 4usize;
+        let mut interleaved = vec![1.0, 2.0, 3.0, 4.0];
+        rope_heads_scaled_interleaved(
+            &mut interleaved,
+            heads,
+            head_dim,
+            rotary_dim,
+            3,
+            10_000.0,
+            &RopeScaling::None,
+        );
+        let freq = 10_000.0f32.powf(-2.0 * 0.0 / 4.0); // index 0 → 1.0
+        let (sin, cos) = (3.0f32 * freq).sin_cos();
+        let expected0 = 1.0 * cos - 2.0 * sin;
+        let expected1 = 2.0 * cos + 1.0 * sin;
+        assert!((interleaved[0] - expected0).abs() < 1e-6);
+        assert!((interleaved[1] - expected1).abs() < 1e-6);
+        // Lane 2/3 pair at freq index 1 (base 1e-2).
+        let freq1 = 10_000.0f32.powf(-2.0 * 1.0 / 4.0);
+        let (sin1, cos1) = (3.0f32 * freq1).sin_cos();
+        assert!((interleaved[2] - (3.0 * cos1 - 4.0 * sin1)).abs() < 1e-6);
+        assert!((interleaved[3] - (4.0 * cos1 + 3.0 * sin1)).abs() < 1e-6);
     }
 
     #[test]

@@ -163,12 +163,12 @@ impl GemmaNative {
     /// cache.
     fn lm_head(&mut self) -> Result<Vec<f32>, String> {
         let head_unit = if self.cfg.tie_word_embeddings {
-            "model.embed_tokens.weight"
+            format!("{}.embed_tokens.weight", self.cfg.unit_prefix)
         } else {
-            "lm_head.weight"
+            "lm_head.weight".to_string()
         };
         self.ctx
-            .lm_head_into(head_unit, &self.scratch.hidden, &mut self.scratch.logits)?;
+            .lm_head_into(head_unit.as_str(), &self.scratch.hidden, &mut self.scratch.logits)?;
         self.ctx.drop_disk_units_of_layer(0);
         Ok(std::mem::take(&mut self.scratch.logits))
     }
@@ -191,7 +191,7 @@ impl GemmaNative {
             self.ctx.drop_disk_units_of_layer(layer as i32);
         }
         self.ctx
-            .rmsnorm_offset("model.norm", &mut self.scratch.hidden)?;
+            .rmsnorm_offset(&format!("{}.norm", self.cfg.unit_prefix), &mut self.scratch.hidden)?;
         Ok(())
     }
 
@@ -247,7 +247,7 @@ impl GemmaNative {
             .hidden
             .extend_from_slice(&self.chunk.hidden[last_row_start..last_row_start + hidden]);
         self.ctx
-            .rmsnorm_offset("model.norm", &mut self.scratch.hidden)?;
+            .rmsnorm_offset(&format!("{}.norm", self.cfg.unit_prefix), &mut self.scratch.hidden)?;
         Ok(())
     }
 
@@ -265,7 +265,7 @@ impl GemmaNative {
         let kv_dim = cfg.kv_heads * cfg.head_dim;
         let hidden = cfg.hidden_size;
         let intermediate = cfg.intermediate_size;
-        let prefix = format!("model.layers.{layer}.");
+        let prefix = format!("{}.layers.{layer}.", self.cfg.unit_prefix);
 
         // Input norm per row.
         self.chunk.normed.clear();
@@ -322,6 +322,14 @@ impl GemmaNative {
                 &format!("{prefix}self_attn.v_proj"),
             );
         }
+        let owned_prefix = prefix.clone();
+        Self::qk_norms(
+            &self.ctx,
+            &self.cfg,
+            owned_prefix.as_str(),
+            &mut self.chunk.q,
+            &mut self.chunk.k,
+        )?;
 
         // Rope all rows, append ALL rows' K/V in row order — the causal
         // prefix exactly as the per-position path builds it — then ONE
@@ -332,6 +340,8 @@ impl GemmaNative {
         // window rides the kernel's per-layer window.
         self.chunk.attn_out.clear();
         self.chunk.attn_out.resize(rows * q_dim, 0.0);
+        let (rope_theta, rope_scaling) = cfg.rope_params_for_layer(layer);
+        let mscale = cfg.attn_mscale();
         for row in 0..rows {
             let position = offset + row;
             ops::rope_heads_scaled(
@@ -340,8 +350,8 @@ impl GemmaNative {
                 cfg.head_dim,
                 cfg.rotary_dim,
                 position,
-                cfg.rope_theta,
-            &cfg.rope_scaling,
+                rope_theta,
+                rope_scaling,
             );
             ops::rope_heads_scaled(
                 &mut self.chunk.k[row * kv_dim..(row + 1) * kv_dim],
@@ -349,9 +359,14 @@ impl GemmaNative {
                 cfg.head_dim,
                 cfg.rotary_dim,
                 position,
-                cfg.rope_theta,
-            &cfg.rope_scaling,
+                rope_theta,
+                rope_scaling,
             );
+        }
+        if mscale != 1.0 {
+            for value in self.chunk.q.iter_mut() {
+                *value *= mscale;
+            }
         }
         for row in 0..rows {
             self.ctx.cache_append(
@@ -385,25 +400,57 @@ impl GemmaNative {
                 &format!("{prefix}self_attn.o_proj"),
             );
         }
-        for (value, residual) in self
-            .chunk
-            .attn_projected
-            .iter()
-            .zip(self.chunk.hidden.iter_mut())
-        {
-            *residual += *value;
-        }
+        if self.cfg.features.sandwich_norms {
+            // gemma2/3: norm the projection first, then add it.
+            for row in 0..rows {
+                let range = row * hidden..(row + 1) * hidden;
+                self.ctx.rmsnorm_offset(
+                    &format!("{prefix}post_attention_layernorm"),
+                    &mut self.chunk.attn_projected[range.clone()],
+                )?;
+            }
+            for (value, residual) in self
+                .chunk
+                .attn_projected
+                .iter()
+                .zip(self.chunk.hidden.iter_mut())
+            {
+                *residual += *value;
+            }
+            // The pre-FFN norm reads the residual directly.
+            self.chunk.normed.clear();
+            self.chunk
+                .normed
+                .extend_from_slice(&self.chunk.hidden);
+            for row in 0..rows {
+                let range = row * hidden..(row + 1) * hidden;
+                self.ctx.rmsnorm_offset(
+                    &format!("{prefix}pre_feedforward_layernorm"),
+                    &mut self.chunk.normed[range.clone()],
+                )?;
+            }
+        } else {
+            for (value, residual) in self
+                .chunk
+                .attn_projected
+                .iter()
+                .zip(self.chunk.hidden.iter_mut())
+            {
+                *residual += *value;
+            }
 
-        // Post-attention norm per row.
-        self.chunk.normed.clear();
-        self.chunk.normed.resize(rows * hidden, 0.0);
-        for row in 0..rows {
-            let range = row * hidden..(row + 1) * hidden;
-            self.chunk.normed[range.clone()].copy_from_slice(&self.chunk.hidden[range.clone()]);
-            self.ctx.rmsnorm_offset(
-                &format!("{prefix}post_attention_layernorm"),
-                &mut self.chunk.normed[range],
-            )?;
+            // Post-attention norm per row.
+            self.chunk.normed.clear();
+            self.chunk.normed.resize(rows * hidden, 0.0);
+            for row in 0..rows {
+                let range = row * hidden..(row + 1) * hidden;
+                self.chunk.normed[range.clone()]
+                    .copy_from_slice(&self.chunk.hidden[range.clone()]);
+                self.ctx.rmsnorm_offset(
+                    &format!("{prefix}post_attention_layernorm"),
+                    &mut self.chunk.normed[range],
+                )?;
+            }
         }
 
         // Feed-forward as batched GEMMs: gate/up, per-row SwiGLU, down.
@@ -440,6 +487,17 @@ impl GemmaNative {
             &self.chunk.gate,
             &mut self.chunk.mlp_out,
         )?;
+        if self.cfg.features.sandwich_norms {
+            // gemma2/3: the post-FFN norm applies to the MLP output before
+            // the residual add.
+            for row in 0..rows {
+                let range = row * hidden..(row + 1) * hidden;
+                self.ctx.rmsnorm_offset(
+                    &format!("{prefix}post_feedforward_layernorm"),
+                    &mut self.chunk.mlp_out[range.clone()],
+                )?;
+            }
+        }
         for (value, residual) in self
             .chunk
             .mlp_out
@@ -454,7 +512,7 @@ impl GemmaNative {
     /// One decoder layer: offset input norm → attention → residual add →
     /// offset post-attention norm → GeGLU → residual add.
     fn forward_layer(&mut self, layer: usize, position: usize) -> Result<(), String> {
-        let prefix = format!("model.layers.{layer}.");
+        let prefix = format!("{}.layers.{layer}.", self.cfg.unit_prefix);
 
         // Input norm: the attention reads it.
         self.scratch.normed.clear();
@@ -466,30 +524,83 @@ impl GemmaNative {
 
         self.forward_attention(&prefix, layer, position)?;
 
-        // Residual add: hidden += attn_projected.
-        for (value, residual) in self
-            .scratch
-            .attn_projected
-            .iter()
-            .zip(self.scratch.hidden.iter_mut())
-        {
-            *residual += *value;
-        }
+        if self.cfg.features.sandwich_norms {
+            // gemma2/3: the post-attention norm applies to the projection
+            // BEFORE the residual add (the sandwich flow).
+            self.ctx.rmsnorm_offset(
+                &format!("{prefix}post_attention_layernorm"),
+                &mut self.scratch.attn_projected,
+            )?;
+            for (value, residual) in self
+                .scratch
+                .attn_projected
+                .iter()
+                .zip(self.scratch.hidden.iter_mut())
+            {
+                *residual += *value;
+            }
+            // The pre-FFN norm reads the residual directly (no extra copy).
+            self.scratch.normed.clear();
+            self.scratch
+                .normed
+                .extend_from_slice(&self.scratch.hidden);
+            self.ctx.rmsnorm_offset(
+                &format!("{prefix}pre_feedforward_layernorm"),
+                &mut self.scratch.normed,
+            )?;
+        } else {
+            // Residual add: hidden += attn_projected.
+            for (value, residual) in self
+                .scratch
+                .attn_projected
+                .iter()
+                .zip(self.scratch.hidden.iter_mut())
+            {
+                *residual += *value;
+            }
 
-        // Post-attention norm, then the feed-forward block, then its residual.
-        self.scratch.normed.clear();
-        self.scratch.normed.extend_from_slice(&self.scratch.hidden);
-        self.ctx.rmsnorm_offset(
-            &format!("{prefix}post_attention_layernorm"),
-            &mut self.scratch.normed,
-        )?;
+            // Post-attention norm, then the feed-forward block, then its residual.
+            self.scratch.normed.clear();
+            self.scratch.normed.extend_from_slice(&self.scratch.hidden);
+            self.ctx.rmsnorm_offset(
+                &format!("{prefix}post_attention_layernorm"),
+                &mut self.scratch.normed,
+            )?;
+        }
         self.forward_mlp(&prefix)?;
-        let mlp_out = std::mem::take(&mut self.scratch.mlp_out);
+        let mut mlp_out = std::mem::take(&mut self.scratch.mlp_out);
+        if self.cfg.features.sandwich_norms {
+            // gemma2/3: the post-FFN norm applies to the MLP output before
+            // the residual add.
+            self.ctx.rmsnorm_offset(
+                &format!("{prefix}post_feedforward_layernorm"),
+                &mut mlp_out,
+            )?;
+        }
         for (value, residual) in mlp_out.iter().zip(self.scratch.hidden.iter_mut()) {
             *residual += value;
         }
         self.scratch.mlp_out = mlp_out;
         Ok(())
+    }
+
+    /// gemma3's per-head q/k RMSNorms (the family's offset flavor) between
+    /// the projections and rope — a no-op under the gemma1/2 feature set.
+    /// A free-standing form: the call sites hold `&mut self.chunk.*`, so the
+    /// helper borrows the toolbox and config instead of `self`.
+    fn qk_norms(
+        ctx: &OpsToolbox,
+        cfg: &DecoderConfig,
+        prefix: &str,
+        q: &mut [f32],
+        k: &mut [f32],
+    ) -> Result<(), String> {
+        if !cfg.features.qk_norm {
+            return Ok(());
+        }
+        let head_dim = cfg.head_dim;
+        ctx.rmsnorm_per_head_unit(&format!("{prefix}self_attn.q_norm"), q, head_dim, true)?;
+        ctx.rmsnorm_per_head_unit(&format!("{prefix}self_attn.k_norm"), k, head_dim, true)
     }
 
     /// Attention block over `scratch.normed`, written to
@@ -542,16 +653,23 @@ impl GemmaNative {
         )?;
         self.ctx
             .add_bias(&mut self.scratch.v, &format!("{prefix}self_attn.v_proj"));
+        let mut q = std::mem::take(&mut self.scratch.q);
+        let mut k = std::mem::take(&mut self.scratch.k);
+        Self::qk_norms(&self.ctx, cfg, prefix, &mut q, &mut k)?;
+        self.scratch.q = q;
+        self.scratch.k = k;
 
-        // Rotate-half rope over the full head span of every head.
+        // Rotate-half rope over the full head span of every head (layer-aware
+        // theta/scaling: gemma3's local layers rotate at the small theta).
+        let (rope_theta, rope_scaling) = cfg.rope_params_for_layer(layer);
         ops::rope_heads_scaled(
             &mut self.scratch.q,
             cfg.q_heads,
             cfg.head_dim,
             cfg.rotary_dim,
             position,
-            cfg.rope_theta,
-        &cfg.rope_scaling,
+            rope_theta,
+        rope_scaling,
         );
         ops::rope_heads_scaled(
             &mut self.scratch.k,
@@ -559,9 +677,15 @@ impl GemmaNative {
             cfg.head_dim,
             cfg.rotary_dim,
             position,
-            cfg.rope_theta,
-        &cfg.rope_scaling,
+            rope_theta,
+        rope_scaling,
         );
+        let mscale = cfg.attn_mscale();
+        if mscale != 1.0 {
+            for value in self.scratch.q.iter_mut() {
+                *value *= mscale;
+            }
+        }
 
         // Append K/V to the cache for this position, then GQA attention over
         // the visible cached keys (the resolved sliding window applies —
@@ -680,9 +804,9 @@ impl ModelForward for GemmaNative {
         self.forward_chunked(tokens, offset, ops::prefill_chunk_size())?;
         let hidden = self.cfg.hidden_size;
         let head_unit = if self.cfg.tie_word_embeddings {
-            "model.embed_tokens.weight"
+            format!("{}.embed_tokens.weight", self.cfg.unit_prefix)
         } else {
-            "lm_head.weight"
+            "lm_head.weight".to_string()
         };
         let mut all = Vec::with_capacity(tokens.len() * self.cfg.vocab_size);
         let mut logits = std::mem::take(&mut self.scratch.logits);
@@ -692,11 +816,11 @@ impl ModelForward for GemmaNative {
                 .hidden
                 .extend_from_slice(&self.chunk.hidden[row * hidden..(row + 1) * hidden]);
             self.ctx
-                .rmsnorm_offset("model.norm", &mut self.scratch.hidden)?;
+                .rmsnorm_offset(&format!("{}.norm", self.cfg.unit_prefix), &mut self.scratch.hidden)?;
             logits.clear();
             logits.resize(self.cfg.vocab_size, 0.0);
             self.ctx
-                .lm_head_into(head_unit, &self.scratch.hidden, &mut logits)?;
+                .lm_head_into(head_unit.as_str(), &self.scratch.hidden, &mut logits)?;
             all.extend_from_slice(&logits);
         }
         self.scratch.logits = logits;
@@ -733,7 +857,7 @@ impl AntTierControl for GemmaNative {
 /// Native backend loader for this registration: opens the mmap store,
 /// resolves the decoder config through the parameter fallback chain, and
 /// installs the Ant residency plan before the first forward.
-fn gemma_native_loader(
+pub(crate) fn gemma_native_loader(
     model_dir: &Path,
     _config_bytes: &[u8],
     raw_config: &Value,
@@ -776,6 +900,15 @@ fn gemma_vulkan_config(
     features.tie_word_embeddings = true;
     features.max_position_embeddings_default = Some(4096);
     features.rms_norm_eps_default = Some(1e-6);
+    // gemma3 carries per-head q/k norms (the offset flavor); the local/global
+    // rope split resolves from the flattened config (rope_local_base_freq).
+    let text_model_type = raw_config
+        .get("text_config")
+        .and_then(|text| text.get("model_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    features.qk_norm = text_model_type == "gemma3_text";
+    features.sandwich_norms = text_model_type == "gemma3_text";
     features.attention_bias = raw_config
         .get("attention_bias")
         .and_then(Value::as_bool)
@@ -787,7 +920,7 @@ fn gemma_vulkan_config(
 /// Vulkan loader for this registration: build the gemma family's own
 /// executor (the decode graph below) around the gemma feature set.
 #[cfg(feature = "vulkan")]
-fn gemma_vulkan_loader(
+pub(crate) fn gemma_vulkan_loader(
     weight_paths: &[std::path::PathBuf],
     _config_bytes: &[u8],
     raw_config: Value,
@@ -833,7 +966,30 @@ struct GemmaVulkanLayer {
     gate: Linear,
     up: Linear,
     down: Linear,
+    /// gemma3's per-head q/k norm rows (one head_dim-wide f32 row, loaded
+    /// only when the feature set declares them).
+    q_norm: Option<Vec<f32>>,
+    k_norm: Option<Vec<f32>>,
+    /// gemma3's sandwich norms (the offset copy pre-baked, matching the
+    /// input/post_attention norms), loaded only under the feature flag.
+    pre_feedforward_norm: Option<WeightData>,
+    post_feedforward_norm: Option<WeightData>,
     kv: GpuKvCache,
+}
+
+/// Host-side per-head RMSNorm over a row-major `[rows, head_dim]` buffer with
+/// one shared f32 row of weights — gemma3's q/k norms in the eager Vulkan
+/// path. `offset` selects the gemma `(1 + weight)` flavor.
+#[cfg(feature = "vulkan")]
+fn norm_per_head_f32(values: &mut [f32], weight: &[f32], eps: f32, offset: bool) {
+    for head_slice in values.chunks_mut(weight.len()) {
+        let mean_square =
+            head_slice.iter().map(|value| value * value).sum::<f32>() / weight.len() as f32;
+        let inv = 1.0 / (mean_square + eps).sqrt();
+        for (value, w) in head_slice.iter_mut().zip(weight) {
+            *value *= if offset { inv * (1.0 + w) } else { inv * w };
+        }
+    }
 }
 
 /// The gemma family's Vulkan executor.
@@ -980,6 +1136,54 @@ impl GemmaVulkanExecutor {
                 gate,
                 up,
                 down,
+                q_norm: if config.features.qk_norm {
+                    let weight = take_weight(
+                        &mut weights,
+                        &format!("{attention}.{}", layout.q_norm),
+                        &[head_dim],
+                    )?
+                    .data;
+                    Some((0..weight.len()).map(|index| weight.value(index)).collect())
+                } else {
+                    None
+                },
+                k_norm: if config.features.qk_norm {
+                    let weight = take_weight(
+                        &mut weights,
+                        &format!("{attention}.{}", layout.k_norm),
+                        &[head_dim],
+                    )?
+                    .data;
+                    Some((0..weight.len()).map(|index| weight.value(index)).collect())
+                } else {
+                    None
+                },
+                pre_feedforward_norm: if config.features.sandwich_norms {
+                    Some(
+                        take_weight(
+                            &mut weights,
+                            &format!("{prefix}.pre_feedforward_layernorm.weight"),
+                            &[config.hidden_size],
+                        )?
+                        .data
+                        .add_one(),
+                    )
+                } else {
+                    None
+                },
+                post_feedforward_norm: if config.features.sandwich_norms {
+                    Some(
+                        take_weight(
+                            &mut weights,
+                            &format!("{prefix}.post_feedforward_layernorm.weight"),
+                            &[config.hidden_size],
+                        )?
+                        .data
+                        .add_one(),
+                    )
+                } else {
+                    None
+                },
                 kv: GpuKvCache::default(),
             });
         }
@@ -1082,11 +1286,24 @@ Ok(Self {
             let mut query = layer.q_proj.forward(&normalized, sequence)?;
             let mut keys = layer.k_proj.forward(&normalized, sequence)?;
             let values = layer.v_proj.forward(&normalized, sequence)?;
-            let rope_freqs = crate::chat::native::ops::scaled_freqs(
-                self.config.rope_theta,
-                self.config.head_dim,
-                &self.config.rope_scaling,
-            );
+            // gemma3's per-head q/k norms (host-side — the rows are tiny).
+            if let (Some(q_weight), Some(k_weight)) = (&layer.q_norm, &layer.k_norm) {
+                norm_per_head_f32(
+                    &mut query,
+                    q_weight,
+                    self.config.rms_norm_eps,
+                    self.config.features.norm_weight_offset,
+                );
+                norm_per_head_f32(
+                    &mut keys,
+                    k_weight,
+                    self.config.rms_norm_eps,
+                    self.config.features.norm_weight_offset,
+                );
+            }
+            let (rope_theta, rope_scaling) = self.config.rope_params_for_layer(layer_index);
+            let rope_freqs =
+                crate::chat::native::ops::scaled_freqs(rope_theta, self.config.head_dim, &rope_scaling);
             (query, keys) = cheetah::native::vulkan::rotary(
                 &query,
                 &keys,
@@ -1098,6 +1315,12 @@ Ok(Self {
                 self.config.head_dim,
                 &rope_freqs,
             )?;
+            let mscale = crate::chat::native::ops::attn_mscale(&rope_scaling);
+            if mscale != 1.0 {
+                for value in query.iter_mut() {
+                    *value *= mscale;
+                }
+            }
             layer.kv.append_rows(&keys, &values);
             let attention = layer.kv.attention_eager(
                 &query,
@@ -1109,20 +1332,41 @@ Ok(Self {
                 self.config.window_for_layer(layer_index),
             )?;
             let attention = layer.o_proj.forward(&attention, sequence)?;
-            activations = cheetah::native::vulkan::add(&residual, &attention)?;
+            if let (Some(pre_ff), Some(post_ff)) =
+                (&layer.pre_feedforward_norm, &layer.post_feedforward_norm)
+            {
+                // gemma2/3 sandwich: norm the projection before the residual
+                // add, and wrap the MLP block in its own norm pair.
+                let attention_normed = layer
+                    .post_attention_norm
+                    .rms_norm(&attention, sequence, hidden, self.config.rms_norm_eps)?;
+                activations = cheetah::native::vulkan::add(&residual, &attention_normed)?;
+                let residual = activations.clone();
+                let normalized =
+                    pre_ff.rms_norm(&activations, sequence, hidden, self.config.rms_norm_eps)?;
+                let gate = layer.gate.forward(&normalized, sequence)?;
+                let up = layer.up.forward(&normalized, sequence)?;
+                let activated = apply_activation(self.config.activation, &gate, &up)?;
+                let feed_forward = layer.down.forward(&activated, sequence)?;
+                let ff_normed =
+                    post_ff.rms_norm(&feed_forward, sequence, hidden, self.config.rms_norm_eps)?;
+                activations = cheetah::native::vulkan::add(&residual, &ff_normed)?;
+            } else {
+                activations = cheetah::native::vulkan::add(&residual, &attention)?;
 
-            let residual = activations.clone();
-            let normalized = layer.post_attention_norm.rms_norm(
-                &activations,
-                sequence,
-                hidden,
-                self.config.rms_norm_eps,
-            )?;
-            let gate = layer.gate.forward(&normalized, sequence)?;
-            let up = layer.up.forward(&normalized, sequence)?;
-            let activated = apply_activation(self.config.activation, &gate, &up)?;
-            let feed_forward = layer.down.forward(&activated, sequence)?;
-            activations = cheetah::native::vulkan::add(&residual, &feed_forward)?;
+                let residual = activations.clone();
+                let normalized = layer.post_attention_norm.rms_norm(
+                    &activations,
+                    sequence,
+                    hidden,
+                    self.config.rms_norm_eps,
+                )?;
+                let gate = layer.gate.forward(&normalized, sequence)?;
+                let up = layer.up.forward(&normalized, sequence)?;
+                let activated = apply_activation(self.config.activation, &gate, &up)?;
+                let feed_forward = layer.down.forward(&activated, sequence)?;
+                activations = cheetah::native::vulkan::add(&residual, &feed_forward)?;
+            }
         }
 
         let last = &activations[(sequence - 1) * hidden..sequence * hidden];
@@ -1174,11 +1418,9 @@ Ok(Self {
         let head_dim = cfg.head_dim;
         let rms_norm_eps = cfg.rms_norm_eps;
         let activation = cfg.activation;
-        let rope_freqs =
-            crate::chat::native::ops::scaled_freqs(cfg.rope_theta, head_dim, &cfg.rope_scaling);
         if self.embedding_slot.is_none() {
             self.embedding_slot = crate::chat::vulkan::weights::upload_slot(
-                "model.embed_tokens.weight",
+                cfg.features.layout.embedding,
                 &self.embedding,
                 0,
             );
@@ -1208,6 +1450,13 @@ Ok(Self {
             let q = batch.linear_resident(&layer.q_proj, &normed, sequence)?;
             let k = batch.linear_resident(&layer.k_proj, &normed, sequence)?;
             let v = batch.linear_resident(&layer.v_proj, &normed, sequence)?;
+            // Per-layer rope (the gemma3 local/global theta split).
+            let (rope_theta, rope_scaling) = self.config.rope_params_for_layer(layer_index);
+            let rope_freqs = crate::chat::native::ops::scaled_freqs(
+                rope_theta,
+                head_dim,
+                &rope_scaling,
+            );
             let (q, k) = batch.rotary(
                 &q,
                 &k,
