@@ -228,6 +228,21 @@ The test: `cheetah init` must produce a prepared directory whose
 manifest lists every unit the forward assembly names — a missing unit
 is a naming mismatch, visible at init time, not at generation time.
 
+### The gated models (the license-gated repos)
+
+The license-gated repos (the Gemma/LLaMA-class) block the anonymous
+pulls. Three routes, in preference order:
+
+1. **The community ungated copies** — the identical configs/weights
+   re-uploaded ungated (e.g. `unsloth/gemma-3-4b-it`): the fastest route
+   for the registration analysis (the config is byte-identical).
+2. **`HF_TOKEN`** — the hub reads it natively (hub.rs); the token needs
+   the gated repo's license accepted on the account.
+3. **The mirrors** pass the auth through for the ungated repos only.
+
+The registration analysis needs only the config — the ungated copy
+suffices; the license-clean weights remain the user's init choice.
+
 ## Step 3b — The validation layering (the config-driven registration)
 
 The registration itself is **config-driven**: the probes read the
