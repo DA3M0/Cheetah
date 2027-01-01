@@ -70,7 +70,7 @@ cargo build --release --features avx512-vnni
 ```
 
 Device selection is `CHEETAH_DEVICE` (`cpu` default → native; `vulkan` → the
-independent executor and the sole GPU strategy). See
+independent executor; `metal` → the Metal executor on macOS). See
 [docs/CODEBASE.md](docs/CODEBASE.md) §4 for the full environment surface.
 
 ---

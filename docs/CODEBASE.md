@@ -315,7 +315,7 @@ run_init_command      src/main.rs:90
 
 | Variable | Read by | Values | Effect |
 |----------|---------|--------|--------|
-| `CHEETAH_DEVICE` | registry.rs, engine.rs | `cpu` / `vulkan` | backend selection. `cpu` (default) → native mmap backend for architecture-resolved families; `vulkan` → independent executor (the sole GPU strategy — a CUDA backend will not be built). |
+| `CHEETAH_DEVICE` | registry.rs, engine.rs | `cpu` / `vulkan` / `metal` | backend selection. `cpu` (default) → native mmap backend for architecture-resolved families; `vulkan` → independent executor (Linux-first); `metal` → Metal executor (macOS + the `metal` feature — the paravirtual CI runners hang compute, the execution validates on real Apple hardware). |
 | `RUST_LOG` | tracing/env-filter (serve) | `info` in serve | per-request TTFT/prefill timing on stderr; standard env-filter syntax |
 | `CHEETAH_NATIVE` | engine.rs | `0` / `1` | `0` skips native selection (surfaces the guidance error for architectures without a native backend on CPU). Kept for policy testing. |
 | `CHEETAH_QUANT_Q8` | precision registry (`chat::precision::selected_format`) → both backends | `1` / `true` | Selects the registered `q8` format: Linear projections quantize to row-wise int8 at load time through the format's registered operators — Vulkan (streaming + resident matmul) and native (quantize-at-first-use gemv, source pages released). Halves the weight footprint; norms/biases/embeddings stay in original precision. |

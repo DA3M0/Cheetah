@@ -322,6 +322,14 @@ loop — see the device & driver requirements above).
 
 You also need a Vulkan-capable device and its driver. If `glslc` is not on `PATH`, set `GLSLC` to its executable path before building. Vulkan inference is available for Qwen2, Qwen3, Gemma, Llama, Phi, Mistral, and Mixtral when built with `--features vulkan`; support depends on compatible model configuration and weights. Vulkan builds on platforms other than Linux require a compatible Vulkan SDK and loader.
 
+**Metal (macOS, beta — the `metal` feature):**
+
+```sh
+cargo build --release --features metal
+```
+
+Metal inference runs the same families on Apple silicon through the native Metal substrate (no SDK install — the MSL compiles at runtime). The Metal capability is beta in 2.1.0: the hosted CI runners' paravirtual GPUs cannot execute compute, so the kernel-execution validation lands with real Apple hardware (the self-hosted runner path); the compile/load layers are CI-proven.
+
 #### Vulkan device & driver requirements
 
 **Hard requirements** (checked at device init with clear errors):
@@ -607,7 +615,7 @@ Speculative decoding (beta, the `speculative` capability — `cargo build --feat
   (LLaVA-OneVision family first — see [docs/CAPABILITIES.md](docs/CAPABILITIES.md)), with
   audio/video as future declared domains. Supported families: Qwen2, Llama, Qwen3, Qwen3-MoE, the Qwen2 embedding family (mean-pooled text embeddings), Mixtral (native CPU backend, Ant-tiered; Mixtral and Qwen3-MoE are mixture-of-experts with per-token expert routing via `num_experts_per_tok`), plus the dense delta families Mistral / Mistral-Nemo (decoding-time sliding window), Gemma (offset norms, sqrt(hidden) embedding scale, GeGLU), and Phi (biased LayerNorms, parallel residual, fused projections, partial rotary). Every family also runs on the independent Vulkan executor with F32, F16, BF16, Q8 (row-wise int8) or Q4 (row-wise int4) weights, subject to model configuration compatibility.
 - **Inspection and preparation:** Safetensors model directories and weight files.
-- **Not supported:** encoder or encoder–decoder architectures (BERT/T5-style), GGUF inference, ONNX, and PyTorch `.bin`/pickle inference. Cheetah's `formats` command lists its supported inputs. Multimodal model inputs arrive as the `image` capability feature in v1.5 (see [docs/CAPABILITIES.md](docs/CAPABILITIES.md)); audio/video follow as future declared domains. Also not supported by policy: a CUDA backend — Vulkan is the sole GPU strategy.
+- **Not supported:** encoder or encoder–decoder architectures (BERT/T5-style), GGUF inference, ONNX, and PyTorch `.bin`/pickle inference. Cheetah's `formats` command lists its supported inputs. Multimodal model inputs arrive as the `image` capability feature in v1.5 (see [docs/CAPABILITIES.md](docs/CAPABILITIES.md)); audio/video follow as future declared domains. Also not supported by policy: a CUDA backend — Vulkan and Metal are the GPU strategies (macOS and Windows/Linux respectively).
 
 Model inference requires enough system or GPU memory for the weights, context, and generated output. Actual performance depends on model size, backend, and hardware.
 
