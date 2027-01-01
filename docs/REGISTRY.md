@@ -70,6 +70,11 @@ Resolution order at load time:
      constants the native backend's parameter fallback chain reads
    - the Vulkan load path (`load_vulkan_or_fallback`) dispatches through
      `vulkan_loader_for_architecture(arch)`, which reads the same table
+     `metal_loader_for_architecture(arch)` (2.1.0 — macOS + the `metal`
+     feature) reads the same table for the Metal executor: the per-family
+     gate + `load_metal_or_fallback` (the capability-named refusals; the
+     paravirtual CI runners hang compute — the execution validates on real
+     Apple hardware).
 
 Every published family (llama / mixtral / qwen2 / qwen3 / mistral / gemma /
 phi) serves `["native", "vulkan"]`; mixtral carries the mixture-of-experts

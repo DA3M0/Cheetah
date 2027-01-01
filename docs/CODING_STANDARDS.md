@@ -824,6 +824,46 @@ composes the same shared machinery.
 Device parity (every operator output vs the CPU reference) is verified per
 vendor: Intel Haswell iGPU, NVIDIA GT 730M (470.256.02), and Lavapipe.
 
+### 10.21b `src/chat/metal/` + `substrate/metal/` — the Metal backend (2.1.0, the `metal` feature — macOS)
+
+`mod.rs` (the four shader sources + the parity suite), `ffi.rs` (the extern
+"C" surface — the length-based source contract), `dispatch.rs` (the catalog's
+Metal dispatch: `run_metal_op` mirrors `run_vulkan_op`, `run_metal_op_bytes`
+for the byte-level lane op 4 needs), `resident.rs` (the substrate session +
+the Ant residency's alloc/write/free + the resident gemv/matmul wrappers).
+The substrate (`substrate/metal/cheetah_metal.mm`): the ObjC++ containment —
+the device lifecycle, the runtime MSL compilation (the libraries dedupe by
+source), the pipeline resolution by name across libraries, and the dispatch
+entries. The family executors live in the registration files (the qwen/
+mistral Metal executors mirror their vulkan shapes; the embedding gather and
+the lm head stay host-side). The shaders (`substrate/metal/shaders/*.metal`):
+matmul, gemv (five precisions), quantized_matmul, shared_ops (the catalog
+0-22 incl. the device-KV GQA attention), and the custom-op `.metal` files
+under `src/chat/ops/shaders/` (mish the precedent).
+
+| Function | Analysis |
+|---|---|
+| `dispatch::run_metal_op(op, call)` | The OpCall marshalling mirror of `run_vulkan_op`: the 5-buffer/8-param layout through `mt_shared_op_checked`, the custom lane through `mt_custom_op_checked` (the length-based source, the env-overridable path). Every parameter mirrors the vulkan dispatcher's numbers. |
+| `dispatch::run_metal_op_bytes` | The byte-level lane (op 4's cache arrays have no `OpCall` variant): the same marshalling over raw byte slots. |
+| `resident::load_session` / `shutdown_session` | The substrate session: the device init (idempotent) + the four library loads (deduped by source content in the substrate — the per-test redundant loads are cached hits). The tests leave the device up for the process lifetime. |
+| `resident::alloc_vram` / `write_vram` / `free_vram` | The Ant residency's Metal lane: `mt_alloc_vram` returns a retained shared-mode MTLBuffer (the OBJECT pointer — `write_vram` is the only legal write, bridging to contents in the substrate; the direct object-pointer writes corrupt the ObjC header — the first e2e's segfault). `free_vram` on the owning unit's Drop. |
+| `resident::gemv_resident` / `matmul_resident` | The resident-weight dispatches: the weight buffer binds IN PLACE (no per-call copy), the activations and the output ride the transient buffers. `row_bytes`/`word4` carry what the kernel's dimension slot reads per format. |
+| `substrate: mt_load_library(source, length)` | The runtime MSL compile into the library set — deduped by source content (the redundant loads are cached hits; the compile costs seconds each on the paravirtual device). |
+| `substrate: pipeline_for(function)` | Cross-library kernel resolution by name — the built-in and the custom entries share one namespace. |
+| `substrate: dispatch_shared_op_pipeline(..., resident)` | The shared-op dispatch: the 5-slot binding (a slot may be source+destination for the recurrent state), the 64-thread groups mirroring the .comp, the zero-init for the deterministic tails, the copy-back. The completion handler + the 10s poll detect the paravirtual device's compute hangs (the hosted runners' virtual GPU submits but never completes — documented). |
+| `substrate: mt_gemv_resident_checked` / `mt_matmul_resident_checked` | The resident-weight dispatches: the weight binds in place, `row_bytes`/`word4` per format. |
+| `substrate: mt_custom_op_checked` | The custom-shader lane: the library load + the by-name dispatch (the custom MSL's entry carries the shader's stem — MSL rejects `main`). |
+| `substrate: mt_os_available_memory` | The Mach equivalent of os_proc_available_memory (the current SDKs mark it unavailable on macOS) — free + inactive + purgeable pages via host_statistics64: the Ant-UMA budget hook's macOS source. |
+| `QwenMetalExecutor::decode_step` (registrations/qwen.rs) | The decode graph: host embedding gather (the 519 MiB table never rides a dispatch — the per-token upload jetsam-killed the serve) → per layer op 0 → resident q/k/v gemvs (+ the unit-optional biases) → op 3 rope → host KV append + op 4 device-KV GQA attention → o-proj → op 1 → op 0 → gate/up → op 2 → down → op 1 → op 0 → host lm head. The stage markers under CHEETAH_METAL_DEBUG localize the device-side failures. |
+| `MistralMetalExecutor` (registrations/mistral.rs) | The mistral clone (the qwen-minus-q/k-norms shape — the unit-optional design absorbs the absent norms). |
+
+The validation boundary (the honest one): the hosted macOS runners'
+paravirtual GPUs submit but never complete compute — the CI proves the
+compile/load layers; the kernel execution validates on real Apple
+hardware (the self-hosted runner path, 2.1.x). The Linux flip-check
+(`cargo check --features metal --tests` with the target_os gates
+relaxed) type-checks the whole metal surface locally.
+
 ### 10.22 `src/serve/` — OpenAI-compatible API + MCP endpoint (92 runtime + 46 tests)
 
 `mod.rs` (9 runtime), `http.rs` (39 runtime), `mcp.rs` (8 runtime),

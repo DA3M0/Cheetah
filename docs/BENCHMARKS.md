@@ -7,6 +7,12 @@ cheetah `1.5.0` (release, `--features avx2,vulkan`) · llama.cpp `e43fe3ba5`
 same weights both engines (cheetah: prepared runtime quantization; llama.cpp:
 HF→GGUF f16 + `llama-quantize` q8_0).
 
+**The Metal lane (2.1.0)**: no Metal numbers yet — the hosted CI runners'
+paravirtual GPUs submit but never complete compute (documented), so the
+Metal benchmarks measure on real Apple hardware via the self-hosted
+runner (the 2.1.x validation path). The compile/load layers are
+CI-proven.
+
 Protocol: fixed 24-token prompt (the chat template wraps "Hello" into
 exactly 24 prompt tokens), greedy, 64 generated tokens; cheetah side
 median of 3 runs after one warmup discard (the "Generated/Prefill" line of

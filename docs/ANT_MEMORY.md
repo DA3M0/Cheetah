@@ -610,6 +610,35 @@ permits it, and updates the engine accounting plus the real pages via
 
 ---
 
+## 7b. The auto-fit derivation (2.1.0) — the machine-aware automatic plan
+
+The absent-preset branch of `resolve_ant_settings` (main.rs) no longer
+writes the fixed defaults: `auto_fit_settings(model_bytes, machine_ram)`
+(ant.rs, PURE — the machine RAM is a parameter, the platform read is a
+thin shell: Linux /proc/meminfo, macOS sysctl hw.memsize) derives:
+
+- **The full-resident posture** when the model fits inside 60% of the
+  machine: `vram_pool_bytes = 0` (the engine reads a zero pool as
+  enforcement OFF — `ant_apply_budget`/`enforce_ant_budget` skip it) and
+  `ram_budget_bytes = model × 1.25`, floored at 256 MiB;
+- **The tiered posture** otherwise: `ram_budget_bytes = machine/2 −
+  model/4`, clamped to [256 MiB, 8 GiB]; `vram_pool_bytes` keeps the
+  default (the discrete ladder's VRAM tier stays available when a GPU is
+  present).
+
+The output keeps the existing schema (the values change, never the
+format); the hand-tuned presets are never touched; the reads failing
+degrade to the defaults (the derivation never guesses). Four branch
+tests cover the arithmetic without a real machine.
+
+**The Metal residency (2.1.0)**: on macOS the Metal executor uploads the
+weights through `mt_alloc_vram` (the retained shared-mode MTLBuffers —
+the same physical pages serve the GPU and the host on the unified
+memory) and writes them through `mt_vram_write` (the contents bridge —
+the object pointer itself is the ObjC header, never a destination). The
+Ant plan labels the units `full-vram` on the Metal path; the tier-split
+and the page-in/evict wiring for Metal ride the later segments.
+
 ## 8. C layer (`cheetah_memory.c`)
 
 The C manager predates the native backend and today fills two roles:
