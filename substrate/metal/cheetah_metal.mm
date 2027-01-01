@@ -603,5 +603,5 @@ extern "C" int mt_custom_op_checked(const char *source, size_t source_length,
     }
     return dispatch_shared_op_pipeline([NSString stringWithUTF8String:kernel_name],
                                        params, sources, destinations,
-                                       byte_sizes, threads);
+                                       byte_sizes, threads, nullptr);
 }
