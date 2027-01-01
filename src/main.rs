@@ -257,9 +257,61 @@ pub(crate) fn resolve_ant_settings(model_dir: &Path) -> Result<ant::AntSettings,
     let probe_ant = runtime(ant::Ant::with_settings(&ant::AntSettings::default()))?;
     let settings = match probe_ant.settings_for_model(model_dir) {
         Ok(preset) if preset.enabled => preset,
-        _ => ant::AntSettings::default(),
+        _ => {
+            // The auto-fit (2.1.0): the absent preset derives its budgets
+            // from the machine and the model's footprint. The hand-tuned
+            // presets above are never touched; the reads failing degrades
+            // to the conservative defaults, it never guesses.
+            match (model_weight_bytes(model_dir), machine_ram_bytes()) {
+                (Some(model_bytes), Some(ram)) => ant::auto_fit_settings(model_bytes, ram),
+                _ => ant::AntSettings::default(),
+            }
+        }
     };
     Ok(settings)
+}
+
+/// The machine's total physical RAM, per OS — the auto-fit derivation's
+/// signal. The substrate ships no memory wrapper, so this is the plain
+/// per-OS read; `None` (and the conservative defaults) when it fails.
+fn machine_ram_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let line = meminfo.lines().find(|line| line.starts_with("MemTotal:"))?;
+        let kib: u64 = line["MemTotal:".len()..].trim().split_whitespace().next()?.parse().ok()?;
+        Some(kib * 1024)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("sysctl")
+            .arg("-n")
+            .arg("hw.memsize")
+            .output()
+            .ok()?;
+        String::from_utf8(output.stdout).ok()?.trim().parse().ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None // the documented fallback: the conservative defaults
+    }
+}
+
+/// The model's weight bytes: the prepared directory's safetensors shards,
+/// summed. `None` when the directory reads empty (the derivation degrades).
+fn model_weight_bytes(model_dir: &Path) -> Option<u64> {
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(model_dir).ok()? {
+        let entry = entry.ok()?;
+        if entry.file_name().to_string_lossy().ends_with(".safetensors") {
+            total += entry.metadata().ok()?.len();
+        }
+    }
+    if total == 0 {
+        None
+    } else {
+        Some(total)
+    }
 }
 
 /// `cheetah inspect` / `cheetah load`: inspect a Safetensors file or model

@@ -221,7 +221,7 @@ impl Lifetime {
 /// Layering: built-in defaults → user preset file (`settings_for_model`)
 /// → CLI overrides (`apply_ant_overrides`). The result is what every Ant
 /// entry point (init/chat/serve) executes with.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AntSettings {
     /// Master switch; disabled Ant skips all planning (empty plan).
     pub enabled: bool,
@@ -263,6 +263,51 @@ impl Default for AntSettings {
             allow_vram_swap: true,
         }
     }
+}
+
+/// The auto-fit derivation (2.1.0): the automatic plan derives its budgets
+/// from the actual machine and the model's footprint instead of the fixed
+/// defaults. PURE — the machine's RAM is a parameter, so the derivation is
+/// testable without a real machine; the platform read is a thin shell in
+/// main.rs (`machine_ram_bytes`). The output keeps the EXISTING schema (the
+/// derivation changes the values, never the format), and the hand-tuned
+/// presets are never touched (this only fills the absent-preset branch of
+/// `resolve_ant_settings`).
+///
+/// The policy — the engine treats `vram_pool_bytes = 0` as enforcement OFF
+/// (`ant_apply_budget`/`enforce_ant_budget` skip a zero pool), which is the
+/// full-resident posture's whole point:
+/// - the model fits inside 60% of the machine: EVERYTHING resident —
+///   `vram_pool_bytes = 0`, `ram_budget_bytes = model × 1.25` (the
+///   activations/KV headroom), floored at 256 MiB;
+/// - otherwise TIERED: the RAM budget = half the machine minus a quarter
+///   of the model, clamped to [256 MiB, 8 GiB]; `vram_pool_bytes` keeps
+///   the 8 GiB default (the discrete ladder's VRAM tier stays available
+///   when a GPU is actually present — the plan demotes gracefully when
+///   it is not).
+/// `prefetch_stages` keeps the default (the derivation does not know the
+/// unit count; the unit-aware tuning is the follow-up). No signal (a zero
+/// operand — the reads failed upstream) returns the conservative defaults:
+/// the derivation degrades, it never guesses.
+pub(crate) fn auto_fit_settings(model_bytes: u64, machine_ram_bytes: u64) -> AntSettings {
+    let mut settings = AntSettings::default();
+    if model_bytes == 0 || machine_ram_bytes == 0 {
+        return settings;
+    }
+    const MIB: u64 = 1024 * 1024;
+    let model_mib = model_bytes / MIB;
+    let ram_mib = machine_ram_bytes / MIB;
+    if model_bytes <= machine_ram_bytes * 60 / 100 {
+        // The full-resident posture: everything pages in, enforcement off.
+        settings.vram_pool_bytes = 0;
+        settings.ram_budget_bytes = (model_mib * 5 / 4).max(256) * MIB;
+    } else {
+        // The tiered posture: the RAM budget = half the machine minus a
+        // quarter of the model, clamped; the VRAM pool keeps the default.
+        settings.ram_budget_bytes =
+            (ram_mib / 2).saturating_sub(model_mib / 4).clamp(256, 8 * 1024) * MIB;
+    }
+    settings
 }
 
 /// One atomic unit from `cheetah_units.json`: a single weight tensor with
@@ -777,6 +822,51 @@ impl Drop for Ant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The auto-fit's full-resident branch: the model inside 60% of the
+    /// machine pages in completely (enforcement off — the zero pool), the
+    /// RAM budget carries the 1.25 headroom.
+    #[test]
+    fn auto_fit_full_resident_when_the_model_fits() {
+        let mib = 1024 * 1024u64;
+        let settings = auto_fit_settings(2 * 1024 * mib, 8 * 1024 * mib);
+        assert_eq!(settings.vram_pool_bytes, 0, "the full-resident posture disables enforcement");
+        assert_eq!(settings.ram_budget_bytes, (2 * 1024 + 512) * mib, "model × 1.25");
+        assert!(settings.enabled);
+    }
+
+    /// The tiered branch: an oversized model derives the RAM budget as
+    /// half the machine minus a quarter of the model, clamped, and keeps
+    /// the default VRAM pool (the discrete ladder's VRAM tier stays
+    /// available when a GPU is present).
+    #[test]
+    fn auto_fit_tiered_when_the_model_does_not_fit() {
+        let mib = 1024 * 1024u64;
+        let settings = auto_fit_settings(10 * 1024 * mib, 8 * 1024 * mib);
+        // (4096 − 2560) MiB = 1536 MiB — inside the clamp.
+        assert_eq!(settings.ram_budget_bytes, 1536 * mib);
+        assert_eq!(settings.vram_pool_bytes, 8 * 1024 * 1024 * 1024);
+    }
+
+    /// The clamp floor: a huge model on a small machine bottoms the RAM
+    /// budget at 256 MiB (the plan still boots, the tiers do the work).
+    #[test]
+    fn auto_fit_clamps_the_tiered_budget_floor() {
+        let mib = 1024 * 1024u64;
+        let settings = auto_fit_settings(30 * 1024 * mib, 2 * 1024 * mib);
+        // (1024 − 7680) saturates to 0 → the 256 MiB floor.
+        assert_eq!(settings.ram_budget_bytes, 256 * mib);
+    }
+
+    /// No signal — a zero operand returns the conservative defaults: the
+    /// derivation degrades, it never guesses.
+    #[test]
+    fn auto_fit_degrades_to_the_defaults_without_signal() {
+        let settings = auto_fit_settings(0, 8 * 1024 * 1024 * 1024);
+        assert_eq!(settings, AntSettings::default());
+        let settings = auto_fit_settings(2 * 1024 * 1024 * 1024, 0);
+        assert_eq!(settings, AntSettings::default());
+    }
 
     fn unit(unit_id: &str, bytes: u64) -> AntUnit {
         AntUnit {
