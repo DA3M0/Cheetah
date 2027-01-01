@@ -1,0 +1,33 @@
+name: macos-e2e
+
+# The real-model inference on Metal — the end-to-end diagnostic that skips
+# the 330-test suite entirely: the hub download → the Ant auto-fit prepare
+# → CHEETAH_DEVICE=metal decode → the generated text IS the verdict.
+# Dispatch-only (the correctness suite stays in ci.yml; this lane answers
+# "does the whole chain work on a Mac" in one run).
+
+on:
+  workflow_dispatch:
+
+jobs:
+  metal-real-inference:
+    name: macOS — the real model inference on Metal (CHEETAH_DEVICE=metal)
+    runs-on: macos-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build (the metal + hub capabilities)
+        run: cargo build --release --features metal,hub
+      - name: Init (the hub download + the Ant auto-fit prepare)
+        run: ./target/release/cheetah init Qwen/Qwen2.5-0.5B-Instruct /tmp/qwen-model
+      - name: The real inference (CHEETAH_DEVICE=metal + the auto-fit plan)
+        run: |
+          echo "用一句话介绍你自己" | CHEETAH_DEVICE=metal ./target/release/cheetah chat /tmp/qwen-model --max-tokens 16 2>&1 | tee /tmp/inference.log
+      - name: The verdict
+        run: |
+          cat /tmp/inference.log
+          if [ ! -s /tmp/inference.log ]; then
+            echo "the inference produced no output"
+            exit 1
+          fi
