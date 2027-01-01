@@ -477,7 +477,6 @@ pub(crate) mod resident {
     #[allow(dead_code)] // the readers are the Metal parity tests only (the
     // engine leaves the device up for the process lifetime)
     pub(crate) fn shutdown_session() {
-        unsafe { shutdown_metal_device() };
     }
 
     /// The resident GEMV (m == 1, the decode path): `weight` binds in place
@@ -806,7 +805,6 @@ mod parity {
                 );
             }
         }
-        unsafe { shutdown_metal_device() };
     }
 
     /// The bf16 variant: the packed-lanes B side, the same tolerance gate
@@ -848,7 +846,6 @@ mod parity {
                 );
             }
         }
-        unsafe { shutdown_metal_device() };
     }
 
     /// The GEMV (the decode path's m == 1): the three main precisions vs
@@ -902,7 +899,6 @@ mod parity {
                 );
             }
         }
-        unsafe { shutdown_metal_device() };
     }
 
     /// The quantized GEMV (the segment-2 leftover): q4/q6/q8 weight rows
@@ -945,7 +941,6 @@ mod parity {
                 );
             }
         }
-        unsafe { shutdown_metal_device() };
     }
 
     /// The quantized matmul family (the M>1 prefill path, wired with the
@@ -989,7 +984,6 @@ mod parity {
                 }
             }
         }
-        unsafe { shutdown_metal_device() };
     }
 
     /// op 0 + op 12: rms_norm and the gemma-style (1 + weight) offset
@@ -1036,7 +1030,6 @@ mod parity {
             .expect("the rms_norm_offset dispatch");
             cmp(id, &native, &out, 1e-5);
         }
-        unsafe { shutdown_metal_device() };
     }
 
     /// op 7 + op 13: layer_norm (one thread per row, bias rides b4) and
@@ -1084,7 +1077,6 @@ mod parity {
             .expect("the group_norm dispatch");
             cmp(id, &native, &out, 1e-5);
         }
-        unsafe { shutdown_metal_device() };
     }
 
     /// op 14 + op 15: the per-head L2 norm and the row-wise softmax.
@@ -1128,7 +1120,6 @@ mod parity {
             .expect("the softmax dispatch");
             cmp(id, &native, &out, 1e-5);
         }
-        unsafe { shutdown_metal_device() };
     }
 
     /// ops 1/2/5/6: the elementwise family — plain add, silu ⊙ rhs
@@ -1217,7 +1208,6 @@ mod parity {
             .expect("the gelu_tanh_rhs dispatch");
             cmp(id, &native, &out, 1e-5);
         }
-        unsafe { shutdown_metal_device() };
     }
 
     /// op 3: rotary embedding over one query span — the host-resolved
@@ -1265,7 +1255,6 @@ mod parity {
         )
         .expect("the rotary dispatch");
         cmp(id, &native, &out, 1e-4);
-        unsafe { shutdown_metal_device() };
     }
 
     /// op 8 + op 9: the embedding gather (the token id rides b0 as a raw
@@ -1314,7 +1303,6 @@ mod parity {
             .expect("the bias_add dispatch");
             cmp(id, &native, &out, 1e-6);
         }
-        unsafe { shutdown_metal_device() };
     }
 
     /// op 10: the full unary activation catalog through the sub-op
@@ -1350,7 +1338,6 @@ mod parity {
             run_shared_op(params, &x, &[], &mut out, None, &[], x.len()).expect(id);
             cmp(id, &native, &out, *tol);
         }
-        unsafe { shutdown_metal_device() };
     }
 
     /// op 11: the binary elementwise catalog through the sub-op selector,
@@ -1386,7 +1373,6 @@ mod parity {
             .expect(id);
             cmp(id, &native, &out, 1e-6);
         }
-        unsafe { shutdown_metal_device() };
     }
 
     /// op 16: the causal conv1d step — a multi-token sequence whose state
@@ -1426,7 +1412,6 @@ mod parity {
             cmp(&format!("{id} out step {step}"), &out_n, &out_m, 1e-5);
             cmp(&format!("{id} state step {step}"), &state_n, &state_m, 1e-5);
         }
-        unsafe { shutdown_metal_device() };
     }
 
     /// op 17: the gated-delta-rule step — the [value | gate | beta] packing
@@ -1509,7 +1494,6 @@ mod parity {
             cmp(&format!("{id} out step {step}"), &out_n, &out_m, 1e-4);
             cmp(&format!("{id} state step {step}"), &state_n, &state_m, 1e-4);
         }
-        unsafe { shutdown_metal_device() };
     }
 
     /// op 18: the reduction catalog (sum / mean / max / argmax) over both
@@ -1554,7 +1538,6 @@ mod parity {
                 cmp(&format!("{id} axis {axis}"), &native, &out, *tol);
             }
         }
-        unsafe { shutdown_metal_device() };
     }
 
     /// op 22: pool.last — the final-row gather out of a 5×8 buffer vs the
@@ -1580,7 +1563,6 @@ mod parity {
         )
         .expect("the pool_last dispatch");
         cmp(id, &native, &out, 1e-6);
-        unsafe { shutdown_metal_device() };
     }
 
     /// op 4: GQA attention over the f32 KV cache — sequence 2, offset 0,
@@ -1650,7 +1632,6 @@ mod parity {
         .expect("the attention dispatch");
         let metal = from_bytes(&out_bytes);
         cmp("op4.attention", &native, &metal, 1e-5);
-        unsafe { shutdown_metal_device() };
     }
 
     /// op 20: the Q8 counterpart — the same shape, with the K/V rows
@@ -1750,7 +1731,6 @@ mod parity {
         .expect("the attention_q8 dispatch");
         let metal = from_bytes(&out_bytes);
         cmp("op20.attention_q8", &native, &metal, 1e-4);
-        unsafe { shutdown_metal_device() };
     }
 
     /// op 21: quantize-append — the appended int8 codes and interleaved
@@ -1847,7 +1827,6 @@ mod parity {
             assert_eq!(scales[row * 2].to_bits(), key_scale.to_bits());
             assert_eq!(scales[row * 2 + 1].to_bits(), value_scale.to_bits());
         }
-        unsafe { shutdown_metal_device() };
     }
 
     /// act.mish — the custom-shader Metal lane: the mish.metal mirror loads
@@ -1874,8 +1853,7 @@ mod parity {
             eprintln!(
                 "SKIP act.mish metal: custom shader not published and no CHEETAH_MISH_OPS_MSL"
             );
-            unsafe { shutdown_metal_device() };
-            return;
+                return;
         };
         // The length contract: the .mm builds its NSString from the exact
         // byte range (the source is NOT NUL-terminated — a C-string read
@@ -1919,6 +1897,5 @@ mod parity {
         assert_eq!(status, 0, "the mish custom-op dispatch");
         let metal = from_bytes(&out_bytes);
         cmp(id, &native, &metal, 1e-5);
-        unsafe { shutdown_metal_device() };
     }
 }
