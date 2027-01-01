@@ -556,7 +556,7 @@ extern "C" int mt_shared_op_checked(const uint32_t *params,
                                     size_t threads) {
     return dispatch_shared_op_pipeline(@"shared_op", params, sources,
                                        destinations, byte_sizes, threads,
-                                       nil);
+                                       nullptr);
 }
 
 /// The resident-binding variant: `resident[5]` carries the nullable
