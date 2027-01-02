@@ -3,7 +3,13 @@
 The user-facing version history. The per-release pages live on the GitHub
 releases.
 
-## Unreleased — 2.1.2
+## Unreleased — 2.1.4
+
+- **The audio domain's first code** (the `audio` feature flag, the
+  conv/DDPM executor, the serve audio endpoint — the code plan and the
+  model table are in MODEL_REGISTRATION.md §"The audio domain").
+
+## v2.1.3 — gemma4, the Muse Glimmer line and the dual-primary lanes (2027-01-02)
 
 - **The qwen3_5_moe registration** (Qwen3.6-35B-A3B and its riders): the
   hybrid KDA/full executor branches into the MoE feed-forward block —
