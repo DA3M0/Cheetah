@@ -3515,12 +3515,6 @@ impl OpsToolbox {
         &self.store
     }
 
-    /// The mapped weight store handle (the sibling registrations' probe
-    /// access — the MTP draft executor loads from the target's units).
-    pub(crate) fn store(&self) -> &Arc<MmapWeightStore> {
-        &self.store
-    }
-
     pub(crate) fn with_store(cfg: DecoderConfig, store: Arc<MmapWeightStore>) -> Self {
         Self::with_store_kv_q8(cfg, store, false)
     }
