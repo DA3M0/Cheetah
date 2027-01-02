@@ -659,12 +659,18 @@ gaps — see PLAN_REDUCTIONS.md P3.4).
   checkpoint — the multimodal release — run `cheetah init` + the
   generation smoke + the parity fixture); the batched vulkan path gains
   the per-head qk-norm op (it falls back to eager meanwhile).
-- **qwen3_5**: the vulkan + metal executor rows (the linear path's
-  catalog-dispatch port — `conv.causal1d_step` /
+- **qwen3_5 / qwen3_5_moe**: the vulkan + metal executor rows (the
+  linear path's catalog-dispatch port — `conv.causal1d_step` /
   `attn.gated_delta_step` already carry the GPU kernels; the marshaling
   is the work); the **Qwen3.8 second profile** (the 64L / 5120 config —
   joins when its checkpoint is local; the family file + the probes are
   the only work).
+- **minicpmo**: Tier 2 validation stays checkpoint-pending — the ~28GB
+  bf16 checkpoint exceeds the dev box's memory (the user's call,
+  2027-01-02: no real-run); the registration rides on the shared
+  modeling source + the Qwen3.6 static tensor map (the shape-identical
+  core). A local copy (the NVFP4 community cut at ~8GB would fit) or a
+  remote对拍 joins when available.
 - **install.ps1**: the full auto-provisioning of MinGW with the pinned
   version + the SHA-256 checksum verify (today: a GNU gcc on PATH
   reroutes to the gnu target; the no-toolchain guidance names the
