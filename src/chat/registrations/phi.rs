@@ -796,9 +796,18 @@ impl VulkanPhiConfig {
             || layer_norm_eps <= 0.0
             || !rope_theta.is_finite()
             || rope_theta <= 0.0
+            // The rope_scaling guard: the 2.1.1 resolver handles
+            // linear/llama3/yarn/longrope/proportional through the shared
+            // DecoderConfig. The vulkan executor's rope path resolves the
+            // scaling through the same rope_params_for_layer chain, so the
+            // supported types are safe here too.
             || raw
                 .get("rope_scaling")
-                .is_some_and(|value| !value.is_null())
+                .and_then(|value| value.get("rope_type").or_else(|| value.get("type")))
+                .and_then(Value::as_str)
+                .is_some_and(|rope_type| {
+                    !matches!(rope_type, "linear" | "llama3" | "yarn" | "longrope" | "proportional" | "default")
+                })
         {
             return Err("Vulkan Phi model dimensions or RoPE settings are inconsistent.".into());
         }
