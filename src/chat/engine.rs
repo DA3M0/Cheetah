@@ -4666,6 +4666,47 @@ mod speculative_tests {
     /// prepared dir, whose checkpoint ships the `mtp.*` units); env-gated
     /// like the other speculative tests.
     #[test]
+    /// The deterministic-inference proof (2.1.3): the same seed produces
+    /// the identical output across two runs (the sampled path, not greedy —
+    /// the greedy path is already deterministic). Env-gated on the model.
+    #[test]
+    fn seeded_sampling_is_reproducible() {
+        if std::env::var("CHEETAH_TEST_SPEC").is_err() {
+            eprintln!("skipping (set CHEETAH_TEST_SPEC=1)");
+            return;
+        }
+        let model_path = std::path::PathBuf::from("/home/benny/models/qwen-0.5b-prepared");
+        if !model_path.is_dir() {
+            eprintln!("skipping: {} not present", model_path.display());
+            return;
+        }
+        let options = ChatOptions {
+            temperature: 0.7,
+            top_p: 0.95,
+            seed: Some(42),
+            max_tokens: 12,
+            ..ChatOptions::default()
+        };
+        let prompt: Vec<u32> = (1..=8).collect();
+
+        let engine1 = Engine::load(&model_path, None, 512, None).unwrap();
+        let mut ctx1 = engine1.new_context().unwrap();
+        let mut sink1 = CaptureSink { text: String::new() };
+        let gen1 = engine1
+            .generate(&mut ctx1, &prompt, &options, &[], &mut sink1, &std::collections::HashSet::new())
+            .unwrap();
+
+        let engine2 = Engine::load(&model_path, None, 512, None).unwrap();
+        let mut ctx2 = engine2.new_context().unwrap();
+        let mut sink2 = CaptureSink { text: String::new() };
+        let gen2 = engine2
+            .generate(&mut ctx2, &prompt, &options, &[], &mut sink2, &std::collections::HashSet::new())
+            .unwrap();
+
+        assert_eq!(gen1.text, gen2.text, "the same seed must produce the same text");
+        assert_eq!(gen1.generated_tokens, gen2.generated_tokens);
+    }
+
     fn mtp_draft_greedy_matches_plain_loop() {
         if std::env::var("CHEETAH_TEST_SPEC").is_err() {
             eprintln!("skipping (set CHEETAH_TEST_SPEC=1)");

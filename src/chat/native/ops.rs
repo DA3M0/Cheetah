@@ -3535,7 +3535,6 @@ impl OpsToolbox {
     /// production path (`open`) follows `kv_q8_enabled`.
     /// Read handle to the mapped store — the image tower's loader reads
     /// its weights as ordinary units through this.
-    #[cfg(feature = "image")]
     pub(crate) fn store(&self) -> &Arc<MmapWeightStore> {
         &self.store
     }
