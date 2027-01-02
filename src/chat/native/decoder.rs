@@ -104,6 +104,13 @@ pub struct DecoderConfig {
     /// The family's unit prefix (`model`, or `language_model.model` for the
     /// HF wrapper releases) — the forwards build every unit id from it.
     pub unit_prefix: &'static str,
+    /// The hybrid families' linear-attention dims (qwen3.5's `linear_*`
+    /// config fields). Zero = the family carries no linear layers.
+    pub linear_num_k_heads: usize,
+    pub linear_num_v_heads: usize,
+    pub linear_head_k_dim: usize,
+    pub linear_head_v_dim: usize,
+    pub linear_conv_kernel: usize,
 }
 
 /// Sparse-MoE expert naming layout. Mixtral-compatible defaults; other
@@ -805,6 +812,11 @@ impl DecoderConfig {
             rope_scaling,
             sliding_rope_theta,
             unit_prefix: family.unit_prefix,
+            linear_num_k_heads: field_u("linear_num_key_heads").unwrap_or(0),
+            linear_num_v_heads: field_u("linear_num_value_heads").unwrap_or(0),
+            linear_head_k_dim: field_u("linear_key_head_dim").unwrap_or(0),
+            linear_head_v_dim: field_u("linear_value_head_dim").unwrap_or(0),
+            linear_conv_kernel: field_u("linear_conv_kernel_dim").unwrap_or(0),
             tie_word_embeddings: field_b("tie_word_embeddings")
                 .unwrap_or(family.tie_word_embeddings),
             sliding_window,
@@ -1180,6 +1192,11 @@ mod forward_tests {
             rope_scaling: ops::RopeScaling::None,
             sliding_rope_theta: None,
             unit_prefix: "model",
+            linear_num_k_heads: 0,
+            linear_num_v_heads: 0,
+            linear_head_k_dim: 0,
+            linear_head_v_dim: 0,
+            linear_conv_kernel: 0,
             tie_word_embeddings: true,
             sliding_window,
             sliding_window_pattern: 0,
@@ -1853,6 +1870,11 @@ mod forward_tests {
             rope_scaling: RopeScaling::None,
             sliding_rope_theta: None,
             unit_prefix: "model",
+            linear_num_k_heads: 0,
+            linear_num_v_heads: 0,
+            linear_head_k_dim: 0,
+            linear_head_v_dim: 0,
+            linear_conv_kernel: 0,
             tie_word_embeddings: false,
             sliding_window: 0,
             sliding_window_pattern: 0,

@@ -99,7 +99,7 @@ const fn qwen3_5_family() -> ModelFamily {
 
 /// The two attention kinds, parsed from the config's `layer_types`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum LayerKind {
+pub(crate) enum LayerKind {
     Linear,
     Full,
 }
@@ -155,11 +155,11 @@ impl Qwen35Native {
     /// allocate the recurrent states.
     fn build(ctx: OpsToolbox, cfg: DecoderConfig) -> Self {
         let linear = LinearDims {
-            num_k_heads: 16,
-            num_v_heads: 16,
-            head_k_dim: 128,
-            head_v_dim: 128,
-            conv_kernel: 4,
+            num_k_heads: cfg.linear_num_k_heads,
+            num_v_heads: cfg.linear_num_v_heads,
+            head_k_dim: cfg.linear_head_k_dim,
+            head_v_dim: cfg.linear_head_v_dim,
+            conv_kernel: cfg.linear_conv_kernel,
         };
         let linear_count = cfg.num_layers * 3 / 4;
         Self {
@@ -389,8 +389,13 @@ impl Qwen35Native {
             *residual += *value;
         }
 
-        // The feed-forward block — every decoder layer carries one.
-        self.forward_mlp(layer, hidden_state)?;
+        // The feed-forward block — every decoder layer carries one (dense
+        // MLP or the MoE block; the config's expert count decides).
+        if cfg.num_local_experts > 0 {
+            self.forward_moe_mlp(layer, hidden_state)?;
+        } else {
+            self.forward_mlp(layer, hidden_state)?;
+        }
         Ok(())
     }
 
@@ -501,8 +506,129 @@ impl Qwen35Native {
             *residual += *value;
         }
 
-        // Post-attention norm, then the SiLU MLP, then the residual add.
-        self.forward_mlp(layer, hidden_state)?;
+        // Post-attention norm, then the SiLU MLP (or the MoE block), then
+        // the residual add.
+        if self.cfg.num_local_experts > 0 {
+            self.forward_moe_mlp(layer, hidden_state)?;
+        } else {
+            self.forward_mlp(layer, hidden_state)?;
+        }
+        Ok(())
+    }
+
+    /// The MoE feed-forward block (the qwen3.5-moe conventions, locked from
+    /// the HF modeling source): the softmax top-k router with renormalized
+    /// scores, the FUSED per-expert `gate_up_proj` rows
+    /// (`[gate_half; up_half]` per expert), the gated shared expert
+    /// (`sigmoid(shared_expert_gate) × shared_out`), and the routed sum.
+    fn forward_moe_mlp(&mut self, layer: usize, hidden_state: &mut [f32]) -> Result<(), String> {
+        let cfg = &self.cfg;
+        let prefix = cfg.unit_prefix;
+        let base = format!("{prefix}.layers.{layer}.mlp");
+        let mut normed = hidden_state.to_vec();
+        self.ctx.rmsnorm_offset(
+            &format!("{prefix}.layers.{layer}.post_attention_layernorm"),
+            &mut normed,
+        )?;
+
+        // Router: softmax → top-k → renormalize (the shared select_experts
+        // rule — bit-identical to HF's router block).
+        let mut router = vec![0.0f32; cfg.num_local_experts];
+        self.ctx.linear(
+            &format!("{base}.gate.weight"),
+            cfg.num_local_experts,
+            cfg.hidden_size,
+            &normed,
+            &mut router,
+        )?;
+        let num_experts_per_tok = cfg.num_experts_per_tok.min(cfg.num_local_experts);
+        let selected = crate::chat::moe::select_experts(&router, num_experts_per_tok)?;
+
+        // The routed experts: fused gate_up rows per expert (gate = the first
+        // moe_intermediate rows, up = the second), then the down projection.
+        let moe_inter = cfg.intermediate_size; // resolved from moe_intermediate_size
+        let fused_gate_up = format!("{base}.experts.gate_up_proj");
+        let fused_down = format!("{base}.experts.down_proj");
+        let mut routed = vec![0.0f32; cfg.hidden_size];
+        for (expert, route_weight) in &selected {
+            let row_base = expert * 2 * moe_inter;
+            let mut gate = vec![0.0f32; moe_inter];
+            self.ctx.linear_expert_row(
+                &fused_gate_up,
+                row_base,
+                moe_inter,
+                cfg.hidden_size,
+                &normed,
+                &mut gate,
+            )?;
+            let mut up = vec![0.0f32; moe_inter];
+            self.ctx.linear_expert_row(
+                &fused_gate_up,
+                row_base + moe_inter,
+                moe_inter,
+                cfg.hidden_size,
+                &normed,
+                &mut up,
+            )?;
+            ops::silu_multiply(&mut gate, &mut up);
+            let mut expert_out = vec![0.0f32; cfg.hidden_size];
+            self.ctx.linear_expert_row(
+                &fused_down,
+                expert * cfg.hidden_size,
+                cfg.hidden_size,
+                moe_inter,
+                &gate,
+                &mut expert_out,
+            )?;
+            for (value, acc) in expert_out.iter().zip(routed.iter_mut()) {
+                *acc += value * route_weight;
+            }
+        }
+
+        // The gated shared expert: sigmoid(shared_expert_gate) × shared_out,
+        // added to the routed sum (HF: expert_output + shared_expert_output).
+        let shared_inter = cfg.intermediate_size;
+        let mut shared_gate = vec![0.0f32; shared_inter];
+        self.ctx.linear(
+            &format!("{base}.shared_expert.gate_proj.weight"),
+            shared_inter,
+            cfg.hidden_size,
+            &normed,
+            &mut shared_gate,
+        )?;
+        let mut shared_up = vec![0.0f32; shared_inter];
+        self.ctx.linear(
+            &format!("{base}.shared_expert.up_proj.weight"),
+            shared_inter,
+            cfg.hidden_size,
+            &normed,
+            &mut shared_up,
+        )?;
+        ops::silu_multiply(&mut shared_gate, &mut shared_up);
+        let mut shared_out = vec![0.0f32; cfg.hidden_size];
+        self.ctx.linear(
+            &format!("{base}.shared_expert.down_proj.weight"),
+            cfg.hidden_size,
+            shared_inter,
+            &shared_gate,
+            &mut shared_out,
+        )?;
+        let mut gate_scalar = vec![0.0f32; 1];
+        self.ctx.linear(
+            &format!("{base}.shared_expert_gate.weight"),
+            1,
+            cfg.hidden_size,
+            &normed,
+            &mut gate_scalar,
+        )?;
+        let shared_scale = 1.0 / (1.0 + (-gate_scalar[0]).exp());
+        for (value, acc) in shared_out.iter().zip(routed.iter_mut()) {
+            *acc += value * shared_scale;
+        }
+
+        for (value, residual) in routed.iter().zip(hidden_state.iter_mut()) {
+            *residual += *value;
+        }
         Ok(())
     }
 
@@ -672,7 +798,7 @@ pub(crate) fn qwen3_5_native_loader(
 /// The per-layer attention kinds from the config's `layer_types`
 /// (`linear_attention` / `full_attention`); an absent list falls back to the
 /// 3:1 rhythm the family always ships.
-fn parse_layer_kinds(raw_config: &Value) -> Result<Vec<LayerKind>, String> {
+pub(crate) fn parse_layer_kinds(raw_config: &Value) -> Result<Vec<LayerKind>, String> {
     let text = raw_config
         .get("text_config")
         .unwrap_or(raw_config);

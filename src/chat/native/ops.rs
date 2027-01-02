@@ -3827,6 +3827,92 @@ impl OpsToolbox {
         Ok(())
     }
 
+    /// Row-ranged linear against a FUSED 3D expert tensor (`[E, rows, cols]`,
+    /// row-major): computes `y[rows] = x[cols] · W[e]ᵀ` for one expert index
+    /// `e`. The qwen3.5-moe family's fused `mlp.experts.{gate_up,down}_proj`
+    /// carries every expert in one unit — per-expert units don't exist — so
+    /// the expert matvec addresses a row RANGE of the parent unit.
+    ///
+    /// The lazy per-expert quantization mirrors [`OpsToolbox::linear_base`],
+    /// keyed by the virtual id `{unit}#{e}`: the selected expert's rows
+    /// dequantize to f32 once, quantize into the shared buffer table, and
+    /// the parent's byte range releases (`drop_range` — a whole-unit drop
+    /// would kill the sibling experts' pages).
+    pub(crate) fn linear_expert_row(
+        &mut self,
+        unit: &str,
+        row_offset: usize,
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+        y: &mut [f32],
+    ) -> Result<(), String> {
+        let virtual_id = format!("{unit}#{row_offset}");
+        let cached = self
+            .quant
+            .buffers
+            .lock()
+            .expect("quantized-buffer table lock poisoned")
+            .get(&virtual_id)
+            .cloned();
+        if let Some(buffer) = cached {
+            let gemv = self
+                .quant
+                .gemv
+                .expect("quantized expert rows present without a registered gemv operator");
+            (gemv)(buffer.buffer(), buffer.rows(), buffer.cols(), x, y);
+            return Ok(());
+        }
+        let (bytes, dtype, _) = self.store.slice(unit)?;
+        let count = rows
+            .checked_mul(cols)
+            .ok_or_else(|| format!("Expert row unit '{virtual_id}' size overflow."))?;
+        let element = dtype.element_size();
+        let row_elements = cols;
+        let expert_elements = rows
+            .checked_mul(row_elements)
+            .ok_or_else(|| format!("Expert row unit '{virtual_id}' row stride overflow."))?;
+        let byte_offset = row_offset
+            .checked_mul(row_elements)
+            .and_then(|elements| elements.checked_mul(element))
+            .ok_or_else(|| format!("Expert row unit '{virtual_id}' byte offset overflow."))?;
+        let byte_len = expert_elements
+            .checked_mul(element)
+            .ok_or_else(|| format!("Expert row unit '{virtual_id}' byte length overflow."))?;
+        if byte_offset + byte_len > bytes.len() {
+            return Err(format!(
+                "Expert row unit '{virtual_id}' reads past the fused tensor ({unit})."
+            ));
+        }
+        if let (Some(quantize), Some(gemv)) = (self.quant.quantize, self.quant.gemv) {
+            let values = dequant_values(&bytes[byte_offset..byte_offset + byte_len], dtype, count);
+            let buffer = quantize(&values, rows, cols)?;
+            self.quant
+                .buffers
+                .lock()
+                .expect("quantized-buffer table lock poisoned")
+                .insert(virtual_id.clone(), buffer.clone());
+            // Release THIS expert's byte range — the siblings stay mapped.
+            self.store.drop_range(unit, byte_offset, byte_len);
+            (gemv)(buffer.buffer(), buffer.rows(), buffer.cols(), x, y);
+            return Ok(());
+        }
+        // The f32-native path: decode the expert's rows and run the plain dot.
+        for row in 0..rows {
+            let mut dot = 0.0f32;
+            for col in 0..cols {
+                dot += x[col]
+                    * scalar_at(
+                        &bytes[byte_offset..byte_offset + byte_len],
+                        row * cols + col,
+                        dtype,
+                    );
+            }
+            y[row] = dot;
+        }
+        Ok(())
+    }
+
     /// Batched linear: `y[n, rows] = x[n, cols] · Wᵀ` against `unit` — the
     /// chunked-prefill counterpart of [`OpsToolbox::linear`]. Stored-precision
     /// bf16 runs the batched [`gemm`]; quantized units (registered buffer or
