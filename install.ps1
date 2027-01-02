@@ -130,7 +130,7 @@ $releases = (Get-Content $releasesFile -Raw | ConvertFrom-Json) |
     ForEach-Object { $_.tag_name } | Where-Object { $_ -match "^v[0-9]" }
 $latest = $releases | Select-Object -First 1
 if (-not $latest) {
-    $latest = if (${env:CHEETAH_VERSION}) { ${env:CHEETAH_VERSION} } else { "v2.1.1" }
+    $latest = if (${env:CHEETAH_VERSION}) { ${env:CHEETAH_VERSION} } else { "v2.1.2" }
     Log "the releases parse failed — falling back to ${latest}"
 }
 

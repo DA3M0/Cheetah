@@ -3,6 +3,36 @@
 The user-facing version history. The per-release pages live on the GitHub
 releases.
 
+## Unreleased — 2.1.2
+
+- **The qwen3_5_moe registration** (Qwen3.6-35B-A3B and its riders): the
+  hybrid KDA/full executor branches into the MoE feed-forward block —
+  the softmax top-8 router with renormalized scores, the FUSED per-expert
+  `gate_up_proj` rows (addressed through the new row-ranged
+  `OpsToolbox::linear_expert_row` — per-expert lazy quantization,
+  sibling-safe page release), and the gated shared expert. Tier-3
+  validated (the tiny-fixture machinery run; the conventions locked from
+  the HF modeling source).
+- **The MTP auto-wiring (the speculative capability)**: the checkpoint's
+  own `mtp.*` units as the drafter — the `MtpDraftExecutor` loads from the
+  target's prepared store (zero extra artifacts), the per-round draft KV
+  restarts every round (no cross-round rollback), and the engine
+  AUTO-ATTACHES at load (zero config; the explicit trained head wins;
+  `CHEETAH_NO_MTP=1` opts out). The `HeadDrafter` trait unifies the
+  trained MLP head (2.0) and the MTP block (2.1.2) under one speculative
+  loop. **The lossless contract, real model**: the MTP-drafted output ==
+  the plain loop's output, token for token (the qwen3.5-2B prepared dir).
+- **The minicpmo registration** (the MiniCPM-o 5.5 omni wrapper — the
+  sweep's T0 rider over the `qwen3_5_moe_text` core): the `llm.model`
+  wrapper prefix, untied embeddings, the 248168 vocab cut; the
+  audio/TTS towers ride the audio domain. Tier 2 validation (a local
+  checkpoint pending).
+- qwen3_5's speculative trait surfaces (`forward_last_hidden`,
+  `lm_head_score`, `embedding_row`, `forward_verify_with_hidden` —
+  run_forward splits into the layer stack + the norm/lm-head tail).
+- The hybrid families' linear-attention dims resolve from the config
+  (`DecoderConfig`'s `linear_*` fields — no executor hardcoding).
+
 ## v2.1.1 — the hybrid linear-attention family, gemma3 and the rope resolver (2027-01-02)
 
 - **The gemma3 registration (native + vulkan)**: the gemma2/3 block topology

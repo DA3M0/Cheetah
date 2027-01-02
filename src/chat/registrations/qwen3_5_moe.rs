@@ -54,7 +54,7 @@ const fn model_backends() -> &'static [(&'static str, BackendLoader)] {
 
 /// Native loader adapter: the qwen3_5 hybrid executor — the MoE branch
 /// keys off the resolved `num_local_experts`.
-fn qwen3_5_moe_native(
+pub(crate) fn qwen3_5_moe_native(
     model_dir: &Path,
     config_bytes: &[u8],
     raw_config: &Value,
