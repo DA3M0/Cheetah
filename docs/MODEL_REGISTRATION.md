@@ -271,32 +271,39 @@ Two cross-batch conclusions close the sweep:
   flags (audio on → the components resolve). The registration
   system's layering pays off before any code is written.
 
-### The Microsoft-first expansion lane
+### The dual-primary expansion lanes (Microsoft + Google, 2027-01-02)
 
-Microsoft is the primary vendor for the domain rollout — the only
-organization whose open catalog maps one-to-one onto the domain
-ladder: text (phi-2→phi-4, Aion), extreme quantization (BitNet),
-vision (phi4mm, Florence-2, OmniParser), audio/omni (VibeVoice
-streaming ASR/TTS, the phi4mm conformer), perception (MoGe depth/4D),
-3D (TRELLIS.2), agents (Sico-GUI riding qwen3_5, Mu-0.83B), and a
-large-cup rider (MAI-DS-R1 on the deepseek_v3 shape — lights up
-automatically if the absorption sequence covers V3; no slot of its
-own). No second vendor spans the ladder.
+Two vendors earn primary treatment — the only organizations whose open
+catalogs span the whole domain ladder with an edge posture:
 
-Three concrete commitments:
+- **Microsoft**: text (phi-2→phi-4, Aion), extreme quantization
+  (BitNet), vision (phi4mm, Florence-2, OmniParser), audio/omni
+  (VibeVoice streaming pairs, the phi4mm conformer), perception
+  (MoGe depth/4D), 3D (TRELLIS.2), agents (Sico-GUI riding qwen3_5,
+  Mu-0.83B), the MAI-DS-R1 large-cup rider.
+- **Google**: text (gemma2→4, the E-cups, gemma3n, the 270m micro),
+  the omni arm (gemma4_unified's audio), the verticals (medgemma,
+  cellgemma, translategemma, functiongemma — T0 riders),
+  **diffusion_gemma** (the generation domain's text wing), the
+  embeddings rider (embeddinggemma-2), magenta-realtime (audio
+  generation, tflite), and the QAT-quantization convention (the
+  qat-q4_0 line across gemma 3/4).
 
-1. **The Microsoft compatibility matrix** — a dedicated tracking
-   table beside the 2.2.0 matrix; the goal line reads "the entire
-   Microsoft open catalog runs on cheetah." That sentence is the
-   runtime identity made testable.
-2. **The Microsoft lane cuts in line**: phi-4 / phi-4-mini (T0/T1,
-   near-zero cost) join the 2.1.x validation batch; the VibeVoice
-   pair is the audio domain's first delivery (smaller steps than
-   the MiniCPM all-in-one).
-3. **The ONNX Runtime benchmark slot** (BENCHMARKS): Microsoft
-   models' official runtime is ONNX Runtime — winning tokens/s on
-   Microsoft's own models (Phi-4, BitNet) on the same hardware is
-   the flagship evidence for the phase-3 moat.
+The shared commitments (both lanes):
+
+1. **The vendor compatibility matrices** — one tracking table each,
+   beside the 2.2.0 matrix; the goal lines read "the entire Microsoft
+   open catalog runs on cheetah" and "the entire Google gemma-family
+   catalog runs on cheetah."
+2. **The lanes cut in line**: phi-4 / phi-4-mini (T0/T1) and the
+   VibeVoice pair join the 2.1.x validation batch; the gemma3
+   checkpoint closure is already scheduled (the qat-q4_0 target); the
+   E-cup + unified arms ride the gemma4 registration.
+3. **The official-runtime benchmark slots** (BENCHMARKS): Microsoft's
+   models face **ONNX Runtime**; Google's gemma line faces **LiteRT**
+   (the litert-lm/preview variants are Google's own edge runtime) —
+   winning tokens/s on each vendor's own models under their own
+   runtimes is the phase-3 moat's flagship evidence, two fronts.
 
 ### The variant reality — the three-tier release pattern
 
