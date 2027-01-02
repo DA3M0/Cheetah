@@ -223,6 +223,9 @@ pub struct DenseFeatures {
     /// gemma3: per-head RMSNorm on q and k (`self_attn.q_norm` / `k_norm`,
     /// the family's offset flavor) between the projections and rope.
     pub qk_norm: bool,
+    /// gemma4: the value head also carries a per-head norm — but with
+    /// NO affine scale (`with_scale=False`), i.e. a pure normalize.
+    pub v_norm_no_scale: bool,
     /// gemma3: the attention residual adds the NORMED projection and the MLP
     /// block is wrapped in `pre_feedforward_layernorm` /
     /// `post_feedforward_layernorm` (the gemma2/3 sandwich), instead of the
@@ -246,6 +249,7 @@ impl Default for DenseFeatures {
             partial_rotary_factor: 1.0,
             qk_norm: false,
             sandwich_norms: false,
+            v_norm_no_scale: false,
         }
     }
 }
@@ -265,6 +269,7 @@ pub const LLAMA_BASELINE: DenseFeatures = DenseFeatures {
     partial_rotary_factor: 1.0,
     qk_norm: false,
     sandwich_norms: false,
+    v_norm_no_scale: false,
 };
 
 /// gemma family deltas: llama tensor naming with offset RMSNorms, a
@@ -280,6 +285,25 @@ pub const GEMMA_FEATURES: DenseFeatures = DenseFeatures {
     partial_rotary_factor: 1.0,
     qk_norm: false,
     sandwich_norms: false,
+    v_norm_no_scale: false,
+};
+
+/// gemma4 deltas over the gemma baseline: per-head q/k norms (offset
+/// flavor), a NO-SCALE v norm, the sandwich residual flow, and the
+/// proportional rope (the rope resolver's Proportional arm handles the
+/// zero tail — the caller passes rotary_dim = head_dim).
+pub const GEMMA4_FEATURES: DenseFeatures = DenseFeatures {
+    norm_weight_offset: true,
+    embedding_scale: true,
+    mlp_gelu: true,
+    layer_norm: false,
+    parallel_residual: false,
+    fused_qkv: false,
+    fc_mlp: false,
+    partial_rotary_factor: 1.0,
+    qk_norm: true,
+    sandwich_norms: true,
+    v_norm_no_scale: true,
 };
 
 /// gemma3 deltas over the gemma baseline: per-head q/k RMSNorms (the same
@@ -295,6 +319,7 @@ pub const GEMMA3_FEATURES: DenseFeatures = DenseFeatures {
     partial_rotary_factor: 1.0,
     qk_norm: true,
     sandwich_norms: true,
+    v_norm_no_scale: false,
 };
 
 /// phi family deltas: LayerNorms with biases, a parallel attention/MLP
@@ -312,6 +337,7 @@ pub const PHI_FEATURES: DenseFeatures = DenseFeatures {
     partial_rotary_factor: 0.4,
     qk_norm: false,
     sandwich_norms: false,
+    v_norm_no_scale: false,
 };
 
 /// Config resolution: turn the optional model config.json plus the units
@@ -612,6 +638,17 @@ impl DecoderConfig {
                             .unwrap_or(8192)
                             as usize,
                     },
+                    "proportional" => {
+                        let factor = obj.get("factor").and_then(Value::as_f64).unwrap_or(1.0)
+                            as f32;
+                        ops::RopeScaling::Proportional {
+                            factor,
+                            rope_proportion: obj
+                                .get("partial_rotary_factor")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(0.25) as f32,
+                        }
+                    }
                     "yarn" => {
                         let factor = obj.get("factor").and_then(Value::as_f64).unwrap_or(1.0)
                             as f32;
@@ -763,7 +800,14 @@ impl DecoderConfig {
                     .and_then(Value::as_f64)
             })
             .unwrap_or(features.partial_rotary_factor as f64) as f32;
-        let rotary_dim = if rotary_factor >= 1.0 {
+        // Proportional rope: the FULL head span is the rotary span — the
+        // zero tail in the frequency table handles the non-rotary dims
+        // inside the same rotate-half pass.
+        let is_proportional =
+            matches!(rope_scaling, ops::RopeScaling::Proportional { .. });
+        let rotary_dim = if is_proportional {
+            head_dim
+        } else if rotary_factor >= 1.0 {
             head_dim
         } else {
             ((rotary_factor * head_dim as f32).round() as usize).clamp(1, head_dim)

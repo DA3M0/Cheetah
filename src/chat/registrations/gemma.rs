@@ -653,6 +653,13 @@ impl GemmaNative {
         )?;
         self.ctx
             .add_bias(&mut self.scratch.v, &format!("{prefix}self_attn.v_proj"));
+        if cfg.features.v_norm_no_scale {
+            // gemma4: the value head's pure normalize (no affine scale).
+            self.ctx.rmsnorm(
+                &format!("{prefix}self_attn.v_norm"),
+                &mut self.scratch.v,
+            )?;
+        }
         let mut q = std::mem::take(&mut self.scratch.q);
         let mut k = std::mem::take(&mut self.scratch.k);
         Self::qk_norms(&self.ctx, cfg, prefix, &mut q, &mut k)?;

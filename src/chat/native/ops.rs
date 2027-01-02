@@ -2310,6 +2310,17 @@ pub enum RopeScaling {
         /// decoder validates the length against the rotary dim).
         factors: Vec<f32>,
     },
+    /// Proportional RoPE (gemma4's full-attention layers): the first
+    /// `rope_proportion × rotary_dim/2` frequency indices carry the
+    /// standard `base^(-2i/rotary_dim)` values; the remaining tail indices
+    /// carry **zero** (cos=1, sin=0 — those dims never rotate). The caller
+    /// passes `rotary_dim = head_dim` (the FULL head span, not the partial
+    /// share — the zero tail handles the non-rotary dims inside the same
+    /// table). `/factor` divides the nonzero entries.
+    Proportional {
+        factor: f32,
+        rope_proportion: f32,
+    },
 }
 
 /// The per-index rotary frequencies for one head span under `scaling` — the
@@ -2376,6 +2387,20 @@ pub fn scaled_freqs(theta: f32, rotary_dim: usize, scaling: &RopeScaling) -> Vec
                     // than panicking — the decoder validates the length.
                     let divisor = factors.get(index.min(factors.len().saturating_sub(1)));
                     base / divisor.copied().unwrap_or(1.0).max(f32::EPSILON)
+                }
+                RopeScaling::Proportional { factor, rope_proportion } => {
+                    // The proportional band: the first rope_proportion share
+                    // of the half-table rotates at the standard exponent
+                    // (base^(-2i/rotary_dim) — the head-dim denominator),
+                    // the zero tail never rotates (cos=1, sin=0 is a no-op
+                    // in the rotate-half kernel).
+                    let rope_angles =
+                        (rope_proportion * (rotary_dim as f32 / 2.0)) as usize;
+                    if index < rope_angles {
+                        base / factor
+                    } else {
+                        0.0
+                    }
                 }
             }
         })
