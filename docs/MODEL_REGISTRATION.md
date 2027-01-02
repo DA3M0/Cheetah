@@ -248,18 +248,46 @@ becoming domain sprawl, every candidate domain passes three gates:
   (the hard parts live beyond inference). Out of the roadmap, not
   on a watchlist — by decision.
 
-### The audio domain's mechanism catalog (the first entry, 2.1.3)
+### The audio domain's mechanism catalog (the scoping entry, 2.1.3 — the CODE is the 2.1.4 first ticket)
 
 The VibeVoice pair established the audio domain's mechanism set — the
-conv tokenizer (depthwise causal conv, rides op 16 + the new
+conv tokenizer (depthwise causal conv, rides op 16 + the existing
 `causal_conv1d_step`), the DDPM diffusion head (v_prediction, cosine
 schedule, 20 inference steps — the same denoise-loop class the
-generation domain uses), and the qwen2 decoder (the existing family).
-The TTS/ASR inference loop (text → semantic tokens → DDPM → conv
-decoder → audio samples) is the omni v1 delivery (2.2–2.3 per the omni
-line). The conv tokenizer and the DDPM head are catalogued as the
-audio domain's first non-causal mechanisms — the LLM executor doesn't
-serve them; a dedicated audio runtime does.
+generation domain uses), and the qwen2 decoder (the existing family,
+T0).
+
+**The honest status: zero audio inference code exists.** The
+mechanisms are catalogued and the models judged, but the `audio`
+feature flag, the conv tokenizer encode/decode loop, the DDPM
+inference scheduler, the WAV/PCM IO layer, and the serve audio
+endpoint are all unwritten. This is a full session's work (comparable
+to the gemma4 or qwen3_5_moe tickets).
+
+**The 2.1.4 code plan:**
+
+1. The `audio` feature flag in Cargo.toml (the optional dependency
+   set: no new crates needed — the conv/DDPM math is f32 native).
+2. The `audio/` module: the conv tokenizer encode (wav/mel → latents)
+   and decode (latents → wav samples) loops; the DDPM v-prediction
+   scheduler (cosine schedule, 20 steps); the duration head.
+3. The VibeVoice executor: the qwen2 backbone (T0 via the existing
+   qwen2 family) + the conv tokenizer + the diffusion head wired into
+   a single streaming inference pipeline (text → semantic tokens →
+   DDPM → conv decoder → wav samples).
+4. The serve endpoint: `POST /v1/audio/speech` (the OpenAI-compatible
+   TTS surface) — text in, WAV bytes out. The streaming variant
+   (chunked transfer) rides the omni v2 ticket.
+
+**The models needed (the user downloads):**
+
+| model | size | role |
+|---|---|---|
+| `microsoft/VibeVoice-Realtime-0.5B` | ~1GB bf16 | the TTS backbone (the qwen2 0.5B decoder + the acoustic tokenizer + the diffusion head) |
+| `microsoft/VibeVoice-ASR-Streaming-1.5B` | ~3GB bf16 | the ASR encoder (the Whisper-class mel → token stream into the qwen2 core) |
+
+Both are ungated, MIT-licensed, and fit the dev box for a Tier 1
+real-model validation.
 
 ### The vendor coverage (the sweep's closing state)
 
