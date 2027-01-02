@@ -174,7 +174,7 @@ every later family a free rider.
 | hyper-connections | Qwen4 family, GLM-5.3-Flash |
 | sigmoid / noaux_tc MoE | DeepSeek, GLM, Kimi, MiniMax |
 | clamp-SwiGLU | gpt-oss, MiniMax |
-| FP4 loaders (mxfp4-pack g32 / mxfp4 native / NVFP4) | Kimi, gpt-oss, MiniMax M3.1 |
+| FP4 loaders (mxfp4-pack g32 / mxfp4 native / NVFP4 / the q4_0 QAT line) | Kimi, gpt-oss, MiniMax M3.1, **the QAT checkpoints as the validation set** — Meta (Glimmer NVFP4/INT4) and Google (Gemma 3/4 qat-q4_0 across the whole line) both ship quantization-AWARE-trained 4-bit weights: the loaders' acceptance checkpoints of choice, first-class accuracy |
 | YaRN rope scaling | gpt-oss first; DeepSeek V4 (×16) at absorption 1 |
 
 The standing rule holds: no absorption stage is built for a single
@@ -635,7 +635,7 @@ instance rides it.
 | `mixtral.rs` | Mixtral MoE | the MoE routing + the batched expert template (the Qwen3MoE fusion source) |
 | `phi.rs` | Phi family | the fused-projection template |
 | `gemma.rs` | Gemma (the simplified full-span attention) | Gemma 3's QK-norm/window deltas are the documented wiring tier |
-| `gemma3.rs` | **Gemma 3 (the multimodal wrapper)** — registered 2.1.1 | the gemma offset-norm machinery with the gemma2/3 deltas: the sandwich residual flow (norm-before-add + the pre/post_feedforward pair), per-head q/k norms (offset flavor), the 6:1 sliding pattern, and the local/global rope split (`rope_local_base_freq`); the tensor prefix is `language_model.model`. Validated compile-level (no local checkpoint yet); native + vulkan |
+| `gemma3.rs` | **Gemma 3 (the multimodal wrapper)** — registered 2.1.1 | the gemma offset-norm machinery with the gemma2/3 deltas: the sandwich residual flow (norm-before-add + the pre/post_feedforward pair), per-head q/k norms (offset flavor), the 6:1 sliding pattern, and the local/global rope split (`rope_local_base_freq`); the tensor prefix is `language_model.model`. Validated compile-level (no local checkpoint yet); native + vulkan. The validation target is **google/gemma-3-12b-it-qat-q4_0-unquantized** (the official QAT release — 12B bf16-equivalent shapes, the q4_0 payload doubles as the FP4 loader's first real checkpoint) |
 | `qwen3_5.rs` | **Qwen3.5 (the hybrid linear-attention family)** — registered + real-model-validated 2.1.1 | the 3:1 KDA/full hybrid: causal conv1d → SiLU → the gated delta rule (the dt_bias rides the decay branch only — `g = -exp(A_log)·softplus(a + dt_bias)`, `β = sigmoid(b)`), gated RMSNorm output; the full layers run gated GQA (per-head [value\|gate] q split, the sigmoid gate multiplies the attention OUTPUT), q/k offset norms, and the partial half-split rope (the text mrope reduction). Validated against the 2B checkpoint: the per-layer hidden norms track the HF run within ~1% across all 24 layers, and the full-vocabulary argmax matches (bf16-reference drift makes per-logit bounds meaningless). Qwen3.8 (the second family profile) joins when its checkpoint is local. Native backend; the vulkan/metal rows land with the catalog-dispatch port of the linear path (the op entries already carry the GPU kernels) |
 | `qwen2_embedding.rs` | the Qwen embedding family | the mean-pooled sentence vector + `/v1/embeddings` |
 
