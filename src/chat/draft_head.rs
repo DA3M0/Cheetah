@@ -510,3 +510,326 @@ fn head_step_rejects_wrong_width() {
     let error = head.step(&[0.0; 7], &[0.0; 8]).unwrap_err();
     assert!(error.contains("expected 8"), "{error}");
 }
+
+// ---------------------------------------------------------------------------
+// The MTP draft executor (2.1.2): the target checkpoint's OWN mtp.* block as
+// the drafter — the auto-wiring contract. The qwen3.5-class checkpoints ship
+// the draft block inline (`mtp.fc`, `mtp.pre_fc_norm_{hidden,embedding}`,
+// `mtp.layers.0.*`, `mtp.norm`), structurally the EAGLE recipe with a
+// gated-attention layer instead of the MLP-only head. The executor loads
+// from the TARGET's prepared store (zero extra downloads) and holds the
+// per-round draft KV: the block's self-attention is causal over the round's
+// draft span, and every round RESTARTS (the target's verify provides the
+// fresh hidden), so the state is reset-per-round — no cross-round rollback.
+// ---------------------------------------------------------------------------
+
+pub(crate) struct MtpDraftExecutor {
+    /// The compress projection: `[hidden, 2*hidden]`.
+    fc: Vec<f32>,
+    pre_fc_norm_hidden: Vec<f32>,
+    pre_fc_norm_embedding: Vec<f32>,
+    /// The block's gated-attention layer: the q projection is the family's
+    /// gated shape (`[2·heads·head_dim, hidden]` — the value half and the
+    /// sigmoid gate half).
+    q_proj: Vec<f32>,
+    k_proj: Vec<f32>,
+    v_proj: Vec<f32>,
+    o_proj: Vec<f32>,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    input_norm: Vec<f32>,
+    post_norm: Vec<f32>,
+    /// The block's dense MLP.
+    mlp_gate: Vec<f32>,
+    mlp_up: Vec<f32>,
+    mlp_down: Vec<f32>,
+    out_norm: Vec<f32>,
+    /// Dims (the family's head layout; the MTP block mirrors a full layer).
+    hidden: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    mtp_intermediate: usize,
+    /// The per-round draft KV (one attention layer).
+    kv_k: Vec<f32>,
+    kv_v: Vec<f32>,
+    kv_len: usize,
+    /// The offset-norm epsilon (the family's rms_norm_eps).
+    eps: f32,
+}
+
+impl MtpDraftExecutor {
+    /// Load from the TARGET's prepared store: every weight reads from the
+    /// `mtp.*` units (the same store the target's executor holds), so the
+    /// drafter ships inside the checkpoint — zero extra artifacts.
+    pub(crate) fn open_from_store(
+        store: &crate::chat::native::store::MmapWeightStore,
+        hidden: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        mtp_intermediate: usize,
+        eps: f32,
+    ) -> Result<Self, String> {
+        let value = |unit: &str, elements: usize| -> Result<Vec<f32>, String> {
+            let (bytes, dtype, _) = store.slice(unit)?;
+            if bytes.len() != elements * dtype.element_size() {
+                return Err(format!(
+                    "MTP draft: `{unit}` carries {} bytes, expected {} ({elements} × {}).",
+                    bytes.len(),
+                    elements * dtype.element_size(),
+                    dtype.element_size()
+                ));
+            }
+            Ok(dequant_values(bytes, dtype, elements))
+        };
+        Ok(Self {
+            fc: value("mtp.fc.weight", hidden * 2 * hidden)?,
+            pre_fc_norm_hidden: value("mtp.pre_fc_norm_hidden.weight", hidden)?,
+            pre_fc_norm_embedding: value("mtp.pre_fc_norm_embedding.weight", hidden)?,
+            q_proj: value("mtp.layers.0.self_attn.q_proj.weight", 2 * heads * head_dim * hidden)?,
+            k_proj: value("mtp.layers.0.self_attn.k_proj.weight", kv_heads * head_dim * hidden)?,
+            v_proj: value("mtp.layers.0.self_attn.v_proj.weight", kv_heads * head_dim * hidden)?,
+            o_proj: value("mtp.layers.0.self_attn.o_proj.weight", hidden * heads * head_dim)?,
+            q_norm: value("mtp.layers.0.self_attn.q_norm.weight", head_dim)?,
+            k_norm: value("mtp.layers.0.self_attn.k_norm.weight", head_dim)?,
+            input_norm: value("mtp.layers.0.input_layernorm.weight", hidden)?,
+            post_norm: value("mtp.layers.0.post_attention_layernorm.weight", hidden)?,
+            mlp_gate: value("mtp.layers.0.mlp.gate_proj.weight", mtp_intermediate * hidden)?,
+            mlp_up: value("mtp.layers.0.mlp.up_proj.weight", mtp_intermediate * hidden)?,
+            mlp_down: value("mtp.layers.0.mlp.down_proj.weight", hidden * mtp_intermediate)?,
+            out_norm: value("mtp.norm.weight", hidden)?,
+            hidden,
+            heads,
+            kv_heads,
+            head_dim,
+            mtp_intermediate,
+            kv_k: Vec::new(),
+            kv_v: Vec::new(),
+            kv_len: 0,
+            eps,
+        })
+    }
+
+    /// The family's offset RMSNorm (`x/rms · (1 + w)`) — the qwen3.5 norms
+    /// carry the gemma flavor (locked from the HF modeling source).
+    fn offset_norm(&self, x: &mut [f32], weight: &[f32]) {
+        let inv = 1.0 / (mean_square(x) + self.eps).sqrt();
+        for (index, value) in x.iter_mut().enumerate() {
+            *value *= inv * (1.0 + weight[index]);
+        }
+    }
+
+    /// The per-round reset: the draft KV restarts every speculative round.
+    pub(crate) fn reset_kv(&mut self) {
+        self.kv_k.clear();
+        self.kv_v.clear();
+        self.kv_len = 0;
+    }
+
+    /// One MTP draft step at the given span position: the compress
+    /// (`fc([norm(h); norm(emb)])`) → the block (gated attention over the
+    /// round's causal draft KV → the MLP) → the offset output norm. Returns
+    /// the next round-hidden the loop lm-heads.
+    pub(crate) fn step(
+        &mut self,
+        target_hidden: &[f32],
+        token_emb: &[f32],
+        position: usize,
+    ) -> Result<Vec<f32>, String> {
+        if target_hidden.len() != self.hidden || token_emb.len() != self.hidden {
+            return Err(format!(
+                "MTP draft: the inputs are {}/{} wide, expected {} each.",
+                target_hidden.len(),
+                token_emb.len(),
+                self.hidden
+            ));
+        }
+        let dot = crate::chat::native::ops::dot_f32;
+        let gemv = |weights: &[f32], out: usize, inp: usize, input: &[f32]| -> Vec<f32> {
+            (0..out)
+                .map(|row| dot(&weights[row * inp..(row + 1) * inp], input))
+                .collect()
+        };
+        // The compress: [norm(h); norm(emb)] → fc → [hidden].
+        let mut h_n = target_hidden.to_vec();
+        self.offset_norm(&mut h_n, &self.pre_fc_norm_hidden);
+        let mut e_n = token_emb.to_vec();
+        self.offset_norm(&mut e_n, &self.pre_fc_norm_embedding);
+        let mut concat = Vec::with_capacity(2 * self.hidden);
+        concat.extend_from_slice(&h_n);
+        concat.extend_from_slice(&e_n);
+        let mut x = gemv(&self.fc, self.hidden, 2 * self.hidden, &concat);
+        let residual = x.clone();
+        // The block: input norm → gated attention → residual → post norm →
+        // MLP → residual.
+        self.offset_norm(&mut x, &self.input_norm);
+        // The gated attention: the per-head [value | gate] split, the offset
+        // q/k norms, the causal attention over the round's draft KV, then the
+        // sigmoid gate on the attention output.
+        let mut q = vec![0.0f32; 2 * self.heads * self.head_dim];
+        for (index, value) in q.iter_mut().enumerate() {
+            let row = index / (self.heads * self.head_dim);
+            let _ = row;
+            *value = dot(
+                &self.q_proj[index * self.hidden..(index + 1) * self.hidden],
+                &x,
+            );
+        }
+        // The per-head [value | gate] split: head h's rows are
+        // [h·2·head_dim .. h·2·head_dim + head_dim] = value, the next
+        // head_dim = gate.
+        let mut query = vec![0.0f32; self.heads * self.head_dim];
+        let mut gate = vec![0.0f32; self.heads * self.head_dim];
+        for head in 0..self.heads {
+            let src = head * 2 * self.head_dim;
+            let dst = head * self.head_dim;
+            query[dst..dst + self.head_dim]
+                .copy_from_slice(&q[src..src + self.head_dim]);
+            gate[dst..dst + self.head_dim]
+                .copy_from_slice(&q[src + self.head_dim..src + 2 * self.head_dim]);
+        }
+        for head in 0..self.heads {
+            let start = head * self.head_dim;
+            qk_norm_offset_slice(&mut query[start..start + self.head_dim], &self.q_norm, self.eps);
+        }
+        let mut keys = gemv(&self.k_proj, self.kv_heads * self.head_dim, self.hidden, &x);
+        for head in 0..self.kv_heads {
+            let start = head * self.head_dim;
+            qk_norm_offset_slice(&mut keys[start..start + self.head_dim], &self.k_norm, self.eps);
+        }
+        // RoPE over the draft positions (the same half-split pairing the
+        // family uses; the draft span's positions continue the committed
+        // sequence — the caller passes the absolute position).
+        crate::chat::native::ops::rope_heads_scaled(
+            &mut query,
+            self.heads,
+            self.head_dim,
+            self.head_dim,
+            position,
+            10_000_000.0,
+            &crate::chat::native::ops::RopeScaling::None,
+        );
+        crate::chat::native::ops::rope_heads_scaled(
+            &mut keys,
+            self.kv_heads,
+            self.head_dim,
+            self.head_dim,
+            position,
+            10_000_000.0,
+            &crate::chat::native::ops::RopeScaling::None,
+        );
+        let values = gemv(&self.v_proj, self.kv_heads * self.head_dim, self.hidden, &x);
+        // The causal draft KV append (GQA repeat: each kv head serves
+        // heads/kv_heads query heads — the attention reads through the
+        // shared KV).
+        self.kv_k.extend_from_slice(&keys);
+        self.kv_v.extend_from_slice(&values);
+        self.kv_len += 1;
+        let mut attn_out = vec![0.0f32; self.heads * self.head_dim];
+        let group = self.heads / self.kv_heads;
+        for head in 0..self.heads {
+            let kv_head = head / group.max(1);
+            let q_base = head * self.head_dim;
+            let kv_base = kv_head * self.head_dim;
+            let mut scores = vec![0.0f32; self.kv_len];
+            for key in 0..self.kv_len {
+                let k_base = key * self.kv_heads * self.head_dim + kv_base;
+                scores[key] = dot(&query[q_base..q_base + self.head_dim], &self.kv_k[k_base..k_base + self.head_dim]) / (self.head_dim as f32).sqrt();
+            }
+            crate::chat::native::ops::softmax(&mut scores);
+            for (key, score) in scores.iter().enumerate() {
+                let v_base = key * self.kv_heads * self.head_dim + kv_base;
+                for dim in 0..self.head_dim {
+                    attn_out[q_base + dim] += score * self.kv_v[v_base + dim];
+                }
+            }
+        }
+        let mut projected = gemv(&self.o_proj, self.hidden, self.heads * self.head_dim, &attn_out);
+        // The gate lands after attention (the family convention).
+        for head in 0..self.heads {
+            let start = head * self.head_dim;
+            let gate_scale = 1.0 / (1.0 + (-gate[start]).exp());
+            for dim in 0..self.head_dim {
+                projected[start + dim] *= gate_scale;
+            }
+        }
+        let mut x2 = residual.clone();
+        for (value, add) in x2.iter_mut().zip(&projected) {
+            *value += add;
+        }
+        self.offset_norm(&mut x2, &self.post_norm);
+        let gated = gemv(&self.mlp_gate, self.mtp_intermediate, self.hidden, &x2);
+        let upped = gemv(&self.mlp_up, self.mtp_intermediate, self.hidden, &x2);
+        let mut mlp = vec![0.0f32; self.hidden];
+        for row in 0..self.mtp_intermediate {
+            let g = gated[row];
+            let product = (g / (1.0 + (-g).exp())) * upped[row];
+            for (col, value) in mlp.iter_mut().enumerate() {
+                *value += self.mlp_down[col * self.mtp_intermediate + row] * product;
+            }
+        }
+        let mut out = x2.clone();
+        for (value, add) in out.iter_mut().zip(&mlp) {
+            *value += add;
+        }
+        self.offset_norm(&mut out, &self.out_norm);
+        Ok(out)
+    }
+}
+
+/// The offset per-head norm over one head's slice.
+fn qk_norm_offset_slice(slice: &mut [f32], weight: &[f32], eps: f32) {
+    let mean_sq = slice.iter().map(|value| value * value).sum::<f32>() / slice.len() as f32;
+    let inv = 1.0 / (mean_sq + eps).sqrt();
+    for (index, value) in slice.iter_mut().enumerate() {
+        *value *= inv * (1.0 + weight[index]);
+    }
+}
+
+fn mean_square(x: &[f32]) -> f32 {
+    x.iter().map(|value| value * value).sum::<f32>() / x.len() as f32
+}
+
+/// The drafter abstraction the speculative loop drives: the trained MLP
+/// head (2.0, stateless) and the target's own MTP block (2.1.2, the
+/// per-round draft KV) share the contract — per-step hidden approximation,
+/// a per-round reset, and the fingerprint width.
+pub(crate) trait HeadDrafter {
+    /// The drafter's hidden width (the fingerprint check).
+    fn config_hidden(&self) -> usize;
+    /// The per-round reset (a no-op for the stateless head).
+    fn reset_round(&mut self);
+    /// One draft step: `[target_hidden, token_emb]` → the approximated
+    /// next pre-norm hidden. `position` is the draft token's absolute
+    /// sequence position (the MTP block's rope needs it; the stateless
+    /// head ignores it).
+    fn step_at(&mut self, target_hidden: &[f32], token_emb: &[f32], position: usize)
+        -> Result<Vec<f32>, String>;
+}
+
+impl HeadDrafter for DraftHeadExecutor {
+    fn config_hidden(&self) -> usize {
+        self.config.hidden_size
+    }
+    fn reset_round(&mut self) {}
+    fn step_at(&mut self, target_hidden: &[f32], token_emb: &[f32], _position: usize)
+        -> Result<Vec<f32>, String>
+    {
+        self.step(target_hidden, token_emb)
+    }
+}
+
+impl HeadDrafter for MtpDraftExecutor {
+    fn config_hidden(&self) -> usize {
+        self.hidden
+    }
+    fn reset_round(&mut self) {
+        self.reset_kv();
+    }
+    fn step_at(&mut self, target_hidden: &[f32], token_emb: &[f32], position: usize)
+        -> Result<Vec<f32>, String>
+    {
+        self.step(target_hidden, token_emb, position)
+    }
+}

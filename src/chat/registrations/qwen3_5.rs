@@ -222,20 +222,43 @@ impl Qwen35Native {
     /// recurrence (the delta rule has no chunked fast path on this backend;
     /// the math is the exact per-token form HF's chunked kernel computes).
     fn run_forward(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
-        self.ctx.validate_tokens(tokens)?;
-        self.ctx.reserve_kv(offset + tokens.len());
+        let last_hidden = self.run_stack(tokens, offset)?;
         let hidden = self.cfg.hidden_size;
         let vocab = self.cfg.vocab_size;
         let prefix = self.cfg.unit_prefix.to_string();
-        let embed_unit = format!("{prefix}.embed_tokens.weight");
         let head_unit = if self.cfg.tie_word_embeddings {
-            embed_unit.clone()
+            format!("{prefix}.embed_tokens.weight")
         } else {
             "lm_head.weight".to_string()
         };
+        let mut normed = last_hidden;
+        self.ctx.rmsnorm_offset(&format!("{prefix}.norm"), &mut normed)?;
+        let mut logits = vec![0.0f32; vocab];
+        self.ctx.lm_head_into(head_unit.as_str(), &normed, &mut logits)?;
+        Ok(logits)
+    }
+
+    /// The layer stack: embedding → every layer (the per-layer Ant page
+    /// release) → the LAST position's PRE-FINAL-NORM residual — the final
+    /// norm and the lm head are the callers' (the draft head's input
+    /// contract, 2.0).
+    fn run_stack(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
+        let all_hiddens = self.run_stack_all(tokens, offset)?;
+        let hidden = self.cfg.hidden_size;
+        Ok(all_hiddens[all_hiddens.len().saturating_sub(hidden)..].to_vec())
+    }
+
+    /// The layer stack over ALL positions: the per-position PRE-FINAL-NORM
+    /// residuals, flattened `[rows, hidden]` — the verify-with-hidden's
+    /// payload (the per-position acceptance hiddens).
+    fn run_stack_all(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
+        self.ctx.validate_tokens(tokens)?;
+        self.ctx.reserve_kv(offset + tokens.len());
+        let hidden = self.cfg.hidden_size;
+        let prefix = self.cfg.unit_prefix.to_string();
+        let embed_unit = format!("{prefix}.embed_tokens.weight");
         let num_layers = self.cfg.num_layers;
-        let mut logits = std::mem::take(&mut self.logits_scratch);
-        let mut final_logits = Vec::new();
+        let mut all_hiddens: Vec<f32> = Vec::with_capacity(tokens.len() * hidden);
         for (step, &token) in tokens.iter().enumerate() {
             let mut hidden_state = vec![0.0f32; hidden];
             self.ctx
@@ -260,19 +283,41 @@ impl Qwen35Native {
                     eprintln!("rust layer {layer} ({:?}): {norm:.4}", self.kinds.get(layer));
                 }
             }
-            self.ctx
-                .rmsnorm_offset(&format!("{prefix}.norm"), &mut hidden_state)?;
-            logits.clear();
-            logits.resize(vocab, 0.0);
-            self.ctx
-                .lm_head_into(head_unit.as_str(), &hidden_state, &mut logits)?;
-            if step + 1 == tokens.len() {
-                final_logits = logits.clone();
-            }
+            all_hiddens.extend_from_slice(&hidden_state);
         }
-        self.logits_scratch = logits;
         self.ctx.drop_disk_units_of_layer(0);
-        Ok(final_logits)
+        Ok(all_hiddens)
+    }
+
+    /// The verify-with-hidden forward (2.0's speculative contract): ONE
+    /// pass over the span, returning the flattened per-position logits AND
+    /// the flattened per-position pre-norm hiddens (the next round's draft
+    /// inputs). The KV appends once per position.
+    fn forward_verify_with_hidden(
+        &mut self,
+        tokens: &[u32],
+        offset: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let hiddens_flat = self.run_stack_all(tokens, offset)?;
+        let hidden = self.cfg.hidden_size;
+        let rows = hiddens_flat.len() / hidden;
+        let prefix = self.cfg.unit_prefix.to_string();
+        let head_unit = if self.cfg.tie_word_embeddings {
+            format!("{prefix}.embed_tokens.weight")
+        } else {
+            "lm_head.weight".to_string()
+        };
+        let mut flat_logits = Vec::with_capacity(rows * self.cfg.vocab_size);
+        for row in 0..rows {
+            let mut normed =
+                hiddens_flat[row * hidden..(row + 1) * hidden].to_vec();
+            self.ctx
+                .rmsnorm_offset(&format!("{prefix}.norm"), &mut normed)?;
+            let mut logits = vec![0.0f32; self.cfg.vocab_size];
+            self.ctx.lm_head_into(head_unit.as_str(), &normed, &mut logits)?;
+            flat_logits.extend_from_slice(&logits);
+        }
+        Ok((flat_logits, hiddens_flat))
     }
 
     /// One linear-attention (KDA) layer: conv → SiLU → the gated delta step
@@ -762,8 +807,77 @@ impl ModelForward for Qwen35Native {
         true
     }
 
+    fn forward_last_hidden(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<f32>, String> {
+        self.run_stack(tokens, offset)
+    }
+
+    fn forward_verify_with_hidden(
+        &mut self,
+        tokens: &[u32],
+        offset: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        self.forward_verify_with_hidden(tokens, offset)
+    }
+
+    /// The drafter's chain input: one embedding row (the speculative loop
+    /// re-feeds the accepted/drafted token's embedding, 2.0's contract).
+    fn embedding_row(&mut self, token: usize) -> Result<Vec<f32>, String> {
+        let mut row = Vec::new();
+        self.ctx.embedding_row_into_unit(
+            &format!("{}.embed_tokens.weight", self.cfg.unit_prefix),
+            token,
+            &mut row,
+        )?;
+        Ok(row)
+    }
+
+    /// The drafter's per-step scoring: the pre-norm hidden → the offset
+    /// final norm → the lm head (the speculative loop's per-draft-token
+    /// argmax input, 2.0's contract).
+    fn lm_head_score(&mut self, hidden: &[f32]) -> Result<Vec<f32>, String> {
+        let head_unit = if self.cfg.tie_word_embeddings {
+            format!("{}.embed_tokens.weight", self.cfg.unit_prefix)
+        } else {
+            "lm_head.weight".to_string()
+        };
+        let mut normed = hidden.to_vec();
+        self.ctx
+            .rmsnorm_offset(&format!("{}.norm", self.cfg.unit_prefix), &mut normed)?;
+        let mut logits = vec![0.0f32; self.cfg.vocab_size];
+        self.ctx.lm_head_into(head_unit.as_str(), &normed, &mut logits)?;
+        Ok(logits)
+    }
+
     fn device_name(&self) -> &'static str {
         "native-cpu"
+    }
+
+    #[cfg(feature = "speculative")]
+    fn mtp_draft(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::chat::draft_head::MtpDraftExecutor>>>
+    {
+        // The auto-wiring probe: the checkpoint ships the `mtp.*` units —
+        // build the drafter from the family's own head layout (the MTP
+        // block mirrors a full layer: the gated attention + the dense MLP).
+        if !self.ctx.store().contains("mtp.fc.weight") {
+            return None;
+        }
+        match crate::chat::draft_head::MtpDraftExecutor::open_from_store(
+            self.ctx.store(),
+            self.cfg.hidden_size,
+            self.cfg.q_heads,
+            self.cfg.kv_heads,
+            self.cfg.head_dim,
+            self.cfg.intermediate_size,
+            self.cfg.rms_eps,
+        ) {
+            Ok(executor) => Some(std::sync::Arc::new(std::sync::Mutex::new(executor))),
+            Err(error) => {
+                eprintln!("cheetah: the MTP draft block did not attach: {error}");
+                None
+            }
+        }
     }
 
     fn as_ant_tier_control(&mut self) -> Option<&mut dyn AntTierControl> {

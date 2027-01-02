@@ -143,6 +143,19 @@ pub(crate) trait ModelForward: ModelForwardClone + Send {
         let _ = (tokens, images);
         Err("this model does not declare the image capability".to_string())
     }
+    /// The target's own MTP draft block (2.1.2): the auto-wiring probe —
+    /// `Some` when the checkpoint ships the `mtp.*` units and the family
+    /// implemented the draft executor. Default: none (the plain families).
+    /// Gated behind the speculative capability (the draft executor lives in
+    /// the same module as the trained head).
+    #[cfg(feature = "speculative")]
+    fn mtp_draft(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::chat::draft_head::MtpDraftExecutor>>>
+    {
+        None
+    }
+
     /// Drops the runtime's KV state between generations.
     fn clear_cache(&mut self);
     /// Backend label for the startup banner and log lines.
