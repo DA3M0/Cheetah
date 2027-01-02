@@ -3701,6 +3701,19 @@ impl OpsToolbox {
     /// Per-head RMSNorm on q/k states (qwen3): each `head_dim` slice of
     /// `values` is normalized against `{unit}.weight`. A no-op when the unit
     /// is absent, so a family can call it unconditionally.
+    /// Pure per-head RMSNorm (no affine scale) — the Muse Glimmer qk norm.
+    pub(crate) fn qk_norm_pure(&self, values: &mut [f32], heads: usize, head_dim: usize) {
+        for head in 0..heads {
+            let start = head * head_dim;
+            let slice = &mut values[start..start + head_dim];
+            let mean_sq = slice.iter().map(|value| value * value).sum::<f32>() / head_dim as f32;
+            let inv = 1.0 / (mean_sq + self.cfg.rms_eps).sqrt();
+            for value in slice.iter_mut() {
+                *value *= inv;
+            }
+        }
+    }
+
     pub(crate) fn qk_norm(
         &self,
         values: &mut [f32],

@@ -111,6 +111,15 @@ pub struct DecoderConfig {
     pub linear_head_k_dim: usize,
     pub linear_head_v_dim: usize,
     pub linear_conv_kernel: usize,
+    /// The Muse Glimmer family's per-layer rope thetas (0 = NoPE).
+    pub layer_rope_thetas: Option<Vec<f32>>,
+    /// The Muse Glimmer attention scale override (replaces 1/√dim — the
+    /// query is pre-multiplied by this after the pure qk norm).
+    pub qk_scale: Option<f32>,
+    /// The Muse Glimmer logit softcap (the tanh bound).
+    pub logit_softcapping: Option<f32>,
+    /// The Muse Glimmer output multiplier (applied pre-softcap).
+    pub output_multiplier: Option<f32>,
 }
 
 /// Sparse-MoE expert naming layout. Mixtral-compatible defaults; other
@@ -861,6 +870,12 @@ impl DecoderConfig {
             linear_head_k_dim: field_u("linear_key_head_dim").unwrap_or(0),
             linear_head_v_dim: field_u("linear_value_head_dim").unwrap_or(0),
             linear_conv_kernel: field_u("linear_conv_kernel_dim").unwrap_or(0),
+            layer_rope_thetas: get_field("layer_rope_theta").and_then(Value::as_array).map(|entries| {
+                entries.iter().map(|value| value.as_f64().unwrap_or(0.0) as f32).collect()
+            }),
+            qk_scale: get_field("qk_scale_factor").and_then(Value::as_f64).map(|value| value as f32),
+            logit_softcapping: get_field("final_logit_softcapping").and_then(Value::as_f64).map(|value| value as f32),
+            output_multiplier: get_field("output_multiplier").and_then(Value::as_f64).map(|value| value as f32),
             tie_word_embeddings: field_b("tie_word_embeddings")
                 .unwrap_or(family.tie_word_embeddings),
             sliding_window,
@@ -1249,6 +1264,10 @@ mod forward_tests {
             num_experts_per_tok: 0,
             moe_layout: MoEExpertLayout::MIXTRAL,
             features: DenseFeatures::default(),
+            layer_rope_thetas: None,
+            qk_scale: None,
+            logit_softcapping: None,
+            output_multiplier: None,
         }
     }
 
@@ -1259,6 +1278,10 @@ mod forward_tests {
             layer_types: None,
             num_local_experts: 2,
             num_experts_per_tok,
+            layer_rope_thetas: None,
+            qk_scale: None,
+            logit_softcapping: None,
+            output_multiplier: None,
             ..dense_config(0)
         }
     }
@@ -1895,6 +1918,10 @@ mod forward_tests {
     fn gemma_config() -> DecoderConfig {
         DecoderConfig {
             features: GEMMA_FEATURES,
+            layer_rope_thetas: None,
+            qk_scale: None,
+            logit_softcapping: None,
+            output_multiplier: None,
             ..dense_config(0)
         }
     }
@@ -1926,6 +1953,10 @@ mod forward_tests {
             num_local_experts: 0,
             num_experts_per_tok: 0,
             moe_layout: MoEExpertLayout::MIXTRAL,
+            layer_rope_thetas: None,
+            qk_scale: None,
+            logit_softcapping: None,
+            output_multiplier: None,
             features: DenseFeatures {
                 layer_norm: true,
                 parallel_residual: true,
