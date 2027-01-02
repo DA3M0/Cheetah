@@ -175,7 +175,7 @@ every later family a free rider.
 | hyper-connections | Qwen4 family, GLM-5.3-Flash |
 | sigmoid / noaux_tc MoE | DeepSeek, GLM, Kimi, MiniMax |
 | clamp-SwiGLU | gpt-oss, MiniMax |
-| FP4 loaders (mxfp4-pack g32 / mxfp4 native / NVFP4 / the q4_0 QAT line) | Kimi, gpt-oss, MiniMax M3.1, **the QAT checkpoints as the validation set** — Meta (Glimmer NVFP4/INT4) and Google (Gemma 3/4 qat-q4_0 across the whole line) both ship quantization-AWARE-trained 4-bit weights: the loaders' acceptance checkpoints of choice, first-class accuracy |
+| FP4 loaders (mxfp4-pack g32 / mxfp4 native / NVFP4 / the q4_0 + w4a16-ct QAT lines) | Kimi, gpt-oss, MiniMax M3.1, **the QAT checkpoints as the validation set** — Meta (Glimmer NVFP4/INT4) and Google (Gemma 3/4 across the whole line, including the unified omni cup) both ship quantization-AWARE-trained 4-bit weights: the loaders' acceptance checkpoints of choice, first-class accuracy. **Google's QAT release posture is the industry's most complete**: four formats per model (q4_0-gguf / q4_0-unquantized / w4a16-ct / mobile-transformers) — the same weights in four encodings make a natural **cross-format parity harness** (load each encoding, assert the same logits) once the format matrix lands |
 | YaRN rope scaling | gpt-oss first; DeepSeek V4 (×16) at absorption 1 |
 
 The standing rule holds: no absorption stage is built for a single
