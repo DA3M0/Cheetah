@@ -120,7 +120,7 @@ select_version() {
     releases="$1"
     latest=$(printf '%s' "$releases" | head -n 1)
     if [ -z "$latest" ]; then
-        latest="${CHEETAH_VERSION:-v2.1.0}"
+        latest="${CHEETAH_VERSION:-v2.1.1}"
         log "cheetah installer: the releases query failed — falling back to ${latest}"
         CHEETAH_VERSION="$latest"
         return 0

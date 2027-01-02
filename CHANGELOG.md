@@ -3,7 +3,7 @@
 The user-facing version history. The per-release pages live on the GitHub
 releases.
 
-## Unreleased — 2.1.1
+## v2.1.1 — the hybrid linear-attention family, gemma3 and the rope resolver (2027-01-02)
 
 - **The gemma3 registration (native + vulkan)**: the gemma2/3 block topology
   over the gemma offset-norm machinery — the sandwich residual flow
